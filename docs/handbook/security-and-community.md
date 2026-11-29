@@ -26,6 +26,6 @@ A security fix stays private until its release, so it is developed in the tempor
 | Green CI before merge | GitHub Actions does not run in temporary private forks. The pull request records the output of `cargo xtask ci` (engine) or `pnpm check` (adapters) and of the full test suite on every supported PostgreSQL major version. CI on `main` must be green before the release is tagged and the advisory is published |
 | Aim for 400 changed lines or fewer | A fix may be larger when splitting it would leave an unsafe intermediate state. It is one commit per advisory |
 
-Everything else stays the same: two maintainers for `spec/` and `.github/workflows/`, nobody approves their own pull request, agents never approve or merge, and the spec changelog marks breaking changes as `BREAKING`.
+Everything else stays the same: one maintainer for `spec/` and `.github/workflows/`, nobody approves their own pull request, agents never approve or merge, and the spec changelog marks breaking changes as `BREAKING`.
 
-Two maintainers approve each use of this exception. The approval is recorded in the private advisory with the rules replaced, the reason, the names and the date, and the record is published with the advisory.
+One maintainer approves each use of this exception. The approval is recorded in the private advisory with the rules replaced, the reason, the name and the date, and the record is published with the advisory.
