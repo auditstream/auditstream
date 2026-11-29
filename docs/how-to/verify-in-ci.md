@@ -34,7 +34,7 @@ Use `--fix` in scheduled maintenance jobs with a role authorized to create parti
 
 ## Least-privilege verification role
 
-For read-only CI checks (without `--fix`) on Auditstream `v0.1.1+`, create a dedicated PostgreSQL role that can read system catalogs and `auditstream.changes` without write access:
+For read-only CI checks (without `--fix`) on Auditstream `v0.2.0+`, create a dedicated PostgreSQL role that can read system catalogs and `auditstream.changes` without write access:
 
 ```sql
 CREATE ROLE auditstream_verify
@@ -47,7 +47,7 @@ GRANT SELECT ON auditstream.changes TO auditstream_verify;
 ```
 
 - Run the `GRANT USAGE` and `GRANT SELECT` statements as a PostgreSQL superuser, or on managed PostgreSQL (`CREATEROLE` non-superuser such as RDS, Cloud SQL, Neon, or Supabase) inside a transaction that temporarily elevates to the database's owner role and revokes the temporary membership before committing (so `verify` does not report `unsafe_privileges` on the owner role).
-- Parent-only `SELECT` on `auditstream.changes` requires CLI `v0.1.1+` (`v0.1.0` queried `ONLY auditstream.changes_default` directly).
+- Parent-only `SELECT` on `auditstream.changes` requires CLI `v0.2.0+` (`v0.1.0` queried `ONLY auditstream.changes_default` directly).
 - Do **not** grant `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `WITH GRANT OPTION`, or owner role membership to `auditstream_verify`.
 - Keep the name `auditstream_verify`: migrations keep `USAGE` and `SELECT` for `auditstream_verify` and `auditstream_exporter`, and revoke privileges of roles that are neither these nor in `capture.app_roles` or `capture.reader_roles`.
 - `verify` lists the Row-Level Security policies on `auditstream.changes` as `info` findings for review; they never fail the check.
@@ -84,9 +84,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: auditstream/auditstream/actions/setup@auditstream-v0.1.1 # pin to a release tag (>= auditstream-v0.1.1) or full commit SHA
+      - uses: auditstream/auditstream/actions/setup@auditstream-v0.2.0 # pin to a release tag (>= auditstream-v0.2.0) or full commit SHA
         with:
-          version: "0.1.1"
+          version: "0.2.0"
       - name: Verify triggers and monthly partitions
         env:
           AUDITSTREAM_DATABASE_URL: ${{ secrets.AUDITSTREAM_VERIFY_URL }}

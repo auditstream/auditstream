@@ -32,45 +32,10 @@ Give each database its own migration role, and let each run its own `auditstream
   On PostgreSQL 15, `verify` reports every member of the owner role, and `capture.migrator_roles` has no effect.
 - On PostgreSQL 15, any `CREATEROLE` role can grant itself any other database's roles, so every `CREATEROLE` role on the server is trusted with every database's history.
 
-## Upgrade from v0.1
+## Coming from 0.1.0
 
-Since v0.2, each database has its own owner role instead of the `auditstream_owner` role of v0.1.
-Before upgrading, list the roles that use the history in `auditstream.toml`: in `capture.app_roles` the roles that call `log_event`, and in `capture.reader_roles` the roles that only read it.
-Rerun `auditstream init` with v0.2 and apply the new migration in each database.
-Apply it as the role that installed v0.1, which holds `ADMIN OPTION` on `auditstream_owner`, or as a superuser.
-The migration moves the schema and its objects to the database's own owner role and keeps every row.
-It leaves `auditstream_owner` unchanged for databases not yet upgraded.
-It moves only the objects Auditstream creates.
-It stops before changing anything when the audit schema holds other objects, or triggers or rules on the history tables, and names them.
-Inspect them, drop them or move them to another schema, and rerun the migration.
-It also stops, naming their OIDs, when `auditstream_owner` owns large objects in the database; Auditstream creates none and neither moves nor drops them.
-Remove them (`SELECT lo_unlink(<oid>)`) or give them another owner (`ALTER LARGE OBJECT <oid> OWNER TO <role>`), and rerun the migration.
-Like every later migration, it then resets the history tables, functions and privileges to the generated definition:
-
-- Column defaults, `NOT NULL`, the `id` identity and its sequence, storage parameters, `UNLOGGED` tables, `REPLICA IDENTITY`, `FORCE ROW LEVEL SECURITY` and the `CHECK` constraints go back to what Auditstream creates.
-- Privileges on the audit schema, `changes` and `log_event()` go back to the generated ones: the owner role's, those of the roles in `capture.app_roles`, `USAGE` and `SELECT` for the roles in `capture.reader_roles`, and `USAGE` and `SELECT` that you granted to `auditstream_exporter` and `auditstream_verify`.
-  Every other privilege, grant option and column privilege is revoked, as are the owner role's default privileges and those of `auditstream_owner` in the schema.
-- It stops, naming them, on changes it cannot reset: columns or constraints it does not create, a changed column type, policies on partitions, membership in a publication, or indexes that use functions or operators outside `pg_catalog`.
-
-It keeps Row-Level Security and every policy on `changes`, because you may have created them.
-**Review the policies after the upgrade:** `auditstream verify` lists each policy on `changes` as `rls_policy` (`info`).
-On a server where several databases shared `auditstream_owner`, drop any policy you did not create.
-It locks the history tables until it commits; rerun it after a lock timeout.
-
-- **Migration role that does not own the database:** unless `capture.migrator_roles` is set, `auditstream verify` trusts only the database owner.
-  Migrations may run as a separate role, for example a `CREATEROLE` role migrating a database owned by `postgres`.
-  Then add `migrator_roles = ["<migration role>"]` to the `[capture]` section of `auditstream.toml` before running `auditstream verify`.
-  Otherwise `verify` reports that role as `ADMIN, not a trusted migration role`.
-- **Copies of a database:** a database created with `CREATE DATABASE ... TEMPLATE`, or restored under another name on the same server, shares the source's owner role.
-  Migrate the copy with its own migration (it then gets its own owner role) or drop it.
-  Until then, migrations and `verify` in the source report the shared role.
-- **Renamed database:** after `ALTER DATABASE ... RENAME`, apply the latest Auditstream migration again (for example with `psql -f`) so the objects move to the owner role of the new name.
-- **After every database is upgraded:** `auditstream_owner` owns nothing.
-  Revoke its remaining memberships (`REVOKE auditstream_owner FROM <role>`) or drop it with `DROP ROLE auditstream_owner`.
-
-Run migrations and `auditstream verify --fix` using your direct (non-pooled) migration connection string with a transactional migrator (such as Drizzle's Neon WebSocket `neon-serverless` migrator, `node-postgres`, `postgres.js`, Prisma Migrate, or `psql`).
-Stateless per-statement runners such as the Drizzle Neon HTTP migrator are not supported for applying migrations because migrations require a single transaction for lock bounds, DDL atomicity, and revoking the temporary owner role self-grant; generated migrations stop before DDL if executed outside a transaction.
-See [Migration lock waits](../reference/cli/init.md#migration-lock-waits).
+Upgrading a 0.1.0 installation in place is not supported. [Reinstall](../reference/cli/init.md#validation-and-re-run-behavior) instead.
+Since 0.2.0, each database has its own owner role; drop `auditstream_owner` when no database on the server uses it any more.
 
 ## Connection poolers
 

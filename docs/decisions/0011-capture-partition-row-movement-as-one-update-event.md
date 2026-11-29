@@ -148,7 +148,23 @@ Reading the numbers:
 * An `UPDATE` that moves one row costs about 1.6 to 1.7 ms in its own transaction: four `capture_move()` calls, the marker table that each moving transaction creates and drops (about 6.5 KB of WAL), and the joining; bulk moves cost about 0.2 ms per row, and single-row moves in a long transaction 0.8 to 1.3 ms each. A session's first moving transaction also creates the state (about 20 ms), which connection-per-request applications and poolers that reset sessions pay on every moving transaction.
 * Non-partitioned tables get no new triggers and run the same statements as before.
 
+### Measured again before 0.2.0
+
+2026-11-29, PostgreSQL 16, 17 and 19 (the three agree within 1 point unless noted), an idle 8-core machine, `synchronous_commit = off`, `pgbench -M prepared`, one client, medians of five interleaved 3-second runs, partitioned table, the commit before this change against the one with it:
+
+| Transaction | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| `INSERT` of one row | 59 to 62 µs | 64 to 67 µs | +8 % |
+| `UPDATE` of one row in place | 79 to 82 µs | 83 to 85 µs | +4 to 5 % |
+| `INSERT` and `DELETE` of one row (PostgreSQL 16 and 17; 19 too noisy to tell) | 151 to 155 µs | 162 to 164 µs | +6 to 7 % |
+| Two moving `UPDATE`s | 65 µs (not recorded) | 1.0 ms | |
+| Two moves with 20 in-place `UPDATE`s between them | 1.3 ms | 3.2 ms | |
+
+In the last row the in-place `UPDATE`s themselves cost about 80 % more than before the change: after a transaction has moved a row, its later statements on that table run the statement-level row-movement triggers. That is more than the figures above suggest.
+
 ### Upgrades and rollback
+
+Upgrading or rolling back through 0.1.0 is not supported ([init](../reference/cli/init.md#validation-and-re-run-behavior)): since each database has its own owner role, the 0.1.0 migration can no longer write to the audit schema. The notes below describe what was tested while this change was developed.
 
 * `auditstream verify` reports the five triggers as `missing` on installations set up by earlier releases, row-movement triggers of earlier development versions as `outdated`, and `auditstream.capture()` as `outdated`. Running `auditstream init` writes a refresh migration because the generated definitions changed; it replaces the functions, drops the obsolete triggers, adds or replaces the five triggers with `CREATE OR REPLACE TRIGGER`, which takes a `SHARE ROW EXCLUSIVE` lock on each partitioned table and its partitions until the migration commits, and grants `TEMPORARY` on the database to the owner role when needed; it fails with `42501` when the migrating role cannot grant it. Generated migrations wait at most `lock_timeout` (5 seconds unless the connection sets one) for each lock.
 * After partition DDL that changes which columns partition an audited table (attaching a partition with its own partition key, for example), run `auditstream init` again and apply its migration; `auditstream verify` reports the row-movement trigger as `outdated` until then.
