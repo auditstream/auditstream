@@ -31,7 +31,7 @@ It does not replace host hardening, application authentication, or external immu
 | Area | Engine guarantees (in scope) | Operator responsibilities | Database / runtime limits |
 | --- | --- | --- | --- |
 | History immutability | Dedicated `NOLOGIN` owner role per database; application roles hold no write or `GRANT OPTION` privileges on `auditstream.changes` | Restrict `SUPERUSER`, `CREATEROLE`, and owner role membership; list trusted migration roles in `capture.migrator_roles`; export incrementally to external WORM storage | Superusers, owner role admins, OS root, and on PostgreSQL 15 every `CREATEROLE` role can disable triggers or mutate partitions |
-| Capture integrity | `SECURITY DEFINER` functions with pinned `search_path`, revoked `capture()` `EXECUTE`, partition-ancestor validation, and stateless actor parsing | Run `auditstream verify` in CI and on a schedule; avoid direct writes to child partitions of audited user tables | Direct child-partition writes, DDL (`DROP TABLE`, `DETACH PARTITION`, `ALTER TABLE`), and `session_replication_role = replica` bypass triggers |
+| Capture integrity | `SECURITY DEFINER` functions with pinned `search_path`, revoked `capture()` and `capture_move()` `EXECUTE`, partition-ancestor validation, stateless actor parsing, and private per-session row-movement state | Run `auditstream verify` in CI and on a schedule; avoid direct writes to child partitions of audited user tables | Direct child-partition writes, DDL (`DROP TABLE`, `DETACH PARTITION`, `ALTER TABLE`), and `session_replication_role = replica` bypass triggers |
 | Actor attribution | Strict precedence (`set_config` > trailing SQL comment > JWT `sub`); malformed payloads never abort SQL writes (`actor_source = 'invalid'`) | Authenticate users server-side, strip untrusted proxy headers, keep actors to opaque IDs only, and bound context inside 512 bytes | Only `db_user` (`session_user`) is PostgreSQL-authenticated; actors are application assertions |
 | Tenant isolation | `--tenant` and `audit.query()` `tenant` filter; `verify` RLS checks; fail-closed `export` RLS guard | Enforce authorization server-side; project BFF DTOs; enable PostgreSQL RLS with dedicated `auditstream_verify` / `auditstream_exporter` roles when needed | `--tenant` filters self-asserted metadata and omits `actor IS NULL`, `'invalid'`, and `'jwt'` rows |
 | Secrets and PII | `capture.exclude` drops columns before insert; `[[export.redaction.rules]]` masks or removes top-level keys in `export` and `history` (fail-closed exit `5`) | Put credentials, tokens, and PANs in `capture.exclude`; use surrogate PKs and opaque `target` IDs | v0.1 redaction covers top-level `before`/`after` keys only; `record_id` and nested JSONB paths are untouched |
@@ -43,11 +43,11 @@ It does not replace host hardening, application authentication, or external immu
 
 Auditstream isolates audit storage behind a dedicated `NOLOGIN` owner role in each database.
 
-- **Dedicated ownership:** the owner role owns the audit schema, `auditstream.changes`, all child partitions (`changes_YYYY_MM` and `changes_default`), `changes_id_seq`, and helper functions.
+- **Dedicated ownership:** the owner role owns the audit schema, `auditstream.changes`, all child partitions (`changes_YYYY_MM` and `changes_default`), `changes_id_seq`, the per-session row-movement state, and helper functions.
   It owns nothing in any other database; see [Several databases on one server](#several-databases-on-one-server).
 - **Least-privilege application roles:** Application roles, listed in `capture.app_roles`, receive only `USAGE` on the audit schema, `SELECT` on `auditstream.changes`, and `EXECUTE` on `auditstream.log_event()`.
   They receive no `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, or `GRANT OPTION` privileges.
-  They also receive no non-owner grants on child partitions or `changes_id_seq`.
+  They also receive no non-owner grants on child partitions, `changes_id_seq`, or the row-movement state.
   `EXECUTE` on `auditstream.capture()` and `auditstream.resolve_actor()` is revoked from `PUBLIC` and all non-owner roles.
   Non-owners with `TRIGGER` privilege or table ownership therefore cannot attach `capture()` to arbitrary tables.
 - **Read-only roles:** roles in `capture.reader_roles` receive `USAGE` on the audit schema and `SELECT` on `auditstream.changes` only.
@@ -118,7 +118,7 @@ Each database has its own owner role.
 
 ### Trigger and function isolation
 
-- **Hardened `SECURITY DEFINER`:** `auditstream.capture()`, `auditstream.resolve_actor()`, and `auditstream.log_event()` run as `SECURITY DEFINER`.
+- **Hardened `SECURITY DEFINER`:** `auditstream.capture()`, `auditstream.capture_move()`, `auditstream.resolve_actor()`, and `auditstream.log_event()` run as `SECURITY DEFINER`.
   Each pins `SET search_path = pg_catalog, pg_temp` and uses schema-qualified calls to prevent search-path hijacking.
 - **Pinned `search_path` in migrations and the CLI:** Every generated migration sets `search_path = pg_catalog, pg_temp` for its own statements as its first statement, inside the migration transaction, and restores the runner's `search_path` as its last.
   When the pin is not in effect, its second statement pins `search_path` for the session and ends the session where it can (resetting `role` for the session first, so a `role` setting cannot prevent it), so a runner that sends each statement in its own transaction and ignores errors stops before any change or, when the session cannot be ended, runs the rest without one transaction but, on a direct connection, only with the pinned `search_path`.
@@ -130,12 +130,18 @@ Each database has its own owner role.
   An unrelated trigger cannot spoof `source = 'db'` rows attributed to another table.
 - **Stateless actor resolution:** Per [ADR-0010](../decisions/0010-no-guc-actor-caching-in-capture-trigger.md), `capture()` never caches parsed actors in custom PostgreSQL placeholder GUCs.
   Custom GUCs are `PGC_USERSET`, so any application session could poison a cache to abort writes, bypass validation, or leak state across PgBouncer.
+- **Private row-movement state:** On partitioned tables, `capture_move()` joins the two halves of a row that an `UPDATE` moves to another partition ([ADR-0011](../decisions/0011-capture-partition-row-movement-as-one-update-event.md)).
+  The state lives in temporary tables of the session that the owner role creates, the first time a transaction changes a partition key, and that no other role can read or write; `capture_move()` and `capture()` check them before each use and fail the statement when another role created objects under their names or when they were dropped while the transaction still needed them.
+  A transaction-local setting (`auditstream.move`) only decides which row events PostgreSQL queues: whatever value the session gives it, it cannot create, suppress or change an event or make a statement fail, and an `UPDATE` event for a moved row needs a note that only the genuine `BEFORE UPDATE` trigger writes, used only by the statement that wrote it.
+  The `BEFORE UPDATE` trigger fires when the binary image of a column a partition key uses changes, so a key whose collation, operator class or expression tells apart values that the column's `=` calls equal cannot move a row unnoticed; a `BEFORE UPDATE` row trigger that fires after it is reported by `auditstream verify` as a `late_trigger` error.
+  Statements through the parent that do not update a partitioned table do not produce `UPDATE` events this way, and an `UPDATE` through the parent that removes a row records an event. Statements that name a partition directly are outside this guarantee, like other direct partition writes, but never produce `UPDATE` events.
+  Code that the table owner runs inside the table's own `BEFORE` row triggers can change that setting between the note and the queueing of the halves and so leave a move unrecorded, like the table owner can disable the triggers.
 
 ### Continuous drift, privilege, and RLS verification
 
 [`auditstream verify`](../reference/cli/verify.md) inspects live PostgreSQL catalogs inside a `READ ONLY` transaction and reports 14 finding kinds:
 
-- **Capture integrity:** `missing`, `disabled`, `outdated`, `invalid_exclusion`, `default_partition_rows`, `insufficient_partitions`, and advisory `partitioned_table`.
+- **Capture integrity:** `missing`, `disabled`, `outdated`, `late_trigger`, `invalid_exclusion`, `default_partition_rows`, `insufficient_partitions`, and advisory `partitioned_table`.
 - **Privilege and tamper detection:** `unsafe_privileges`, `invalid_ownership`, and `tampered_history`.
   `unsafe_privileges` detects unexpected grants, unsafe owner role attributes, untrusted owner role members and `ADMIN` holders, owner roles shared with another database, recursive PostgreSQL 16+ `ADMIN` memberships, and `session_replication_role = replica` overrides or non-superuser grants.
   `tampered_history` detects unexpected triggers (including internal RI triggers), rewrite rules, child-partition RLS policies, and unexpected helper overloads.
@@ -251,8 +257,9 @@ A compromised application server with valid database credentials can emit any sc
 Auditstream captures changes through PostgreSQL `AFTER` DML triggers ([ADR-0002](../decisions/0002-capture-changes-with-generated-triggers.md)).
 Several PostgreSQL and distributed-SQL behaviors sit outside trigger execution:
 
-- **Partitioned user tables:** `INSERT`, `DELETE`, and `TRUNCATE` statement triggers attach to the partitioned parent table.
-  Writes targeting a child partition directly bypass parent statement triggers.
+- **Partitioned user tables:** Statement triggers attach to the partitioned parent table.
+  Statements that name a partition directly bypass them: `INSERT`, `DELETE`, and `TRUNCATE` on a partition, and `UPDATE` statements on a sub-partitioned partition that move rows between its own partitions, are not recorded.
+  `UPDATE` statements through the parent that move rows between partitions are recorded ([ADR-0011](../decisions/0011-capture-partition-row-movement-as-one-update-event.md)).
   `auditstream verify` flags partitioned audited tables with a `partitioned_table` warning; route writes through the parent table.
 - **DDL operations:** Schema and table DDL — including `DROP TABLE`, `DETACH PARTITION`, and `ALTER TABLE` — does not fire DML triggers.
   `TRUNCATE` on an audited table is captured by its dedicated statement trigger, but dropping or detaching tables is not.

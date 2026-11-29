@@ -1073,6 +1073,419 @@ async fn upgrades_a_v0_1_0_installation_in_place() {
         .expect("drop role");
 }
 
+/// Trigger definitions the `auditstream-v0.1.0` engine generated for a LIST-partitioned
+/// `public.orders (id, region)` table.
+const V0_1_0_PARTITIONED_TRIGGERS: [&str; 4] = [
+    "CREATE OR REPLACE TRIGGER auditstream_insert AFTER INSERT ON \"public\".\"orders\" \
+     REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT \
+     EXECUTE FUNCTION \"auditstream\".capture('[\"id\",\"region\"]', '[]', 'public', 'orders')",
+    "CREATE OR REPLACE TRIGGER auditstream_update AFTER UPDATE ON \"public\".\"orders\" \
+     FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) \
+     EXECUTE FUNCTION \"auditstream\".capture('[\"id\",\"region\"]', '[]', 'public', 'orders')",
+    "CREATE OR REPLACE TRIGGER auditstream_delete AFTER DELETE ON \"public\".\"orders\" \
+     REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT \
+     EXECUTE FUNCTION \"auditstream\".capture('[\"id\",\"region\"]', '[]', 'public', 'orders')",
+    "CREATE OR REPLACE TRIGGER auditstream_truncate AFTER TRUNCATE ON \"public\".\"orders\" \
+     FOR EACH STATEMENT \
+     EXECUTE FUNCTION \"auditstream\".capture('[\"id\",\"region\"]', '[]', 'public', 'orders')",
+];
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn refresh_of_a_v0_1_0_installation_records_partition_moves() {
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let db = TestDb::new().await.expect("create TestDb");
+    let admin_url = db.admin_url().to_owned();
+    let app_role = format!("upgrade_{}", db.database_name());
+    let legacy = V0_1_0_PLAIN_SQL.replace("app_user", &app_role);
+    let dir = ScratchDir::new("v0_1_0_partitioned_upgrade");
+    fs::write(dir.path().join("20261124123000_auditstream.sql"), &legacy)
+        .expect("save v0.1.0 migration");
+
+    let mut admin = PgConnection::connect(db.url()).await.expect("connect");
+    admin
+        .execute(AssertSqlSafe(format!(
+            "CREATE ROLE {} NOLOGIN",
+            quote_ident(&app_role)
+        )))
+        .await
+        .expect("create role");
+    admin
+        .execute(
+            "CREATE TABLE public.invoice (id int PRIMARY KEY, status text, password_hash text); \
+             CREATE TABLE public.line_item (id int PRIMARY KEY, invoice_id int, qty int); \
+             CREATE TABLE public.orders (id int NOT NULL, region text NOT NULL, status text, \
+               PRIMARY KEY (id, region)) PARTITION BY LIST (region); \
+             CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu'); \
+             CREATE TABLE public.orders_us PARTITION OF public.orders FOR VALUES IN ('us');",
+        )
+        .await
+        .expect("create tables");
+    admin
+        .execute(AssertSqlSafe(legacy))
+        .await
+        .expect("install v0.1.0");
+    for stmt in V0_1_0_PARTITIONED_TRIGGERS {
+        admin
+            .execute(stmt)
+            .await
+            .expect("install v0.1.0 partitioned triggers");
+    }
+    admin
+        .execute(
+            "INSERT INTO public.orders VALUES (1, 'eu', 'new'); \
+             UPDATE public.orders SET region = 'us' WHERE id = 1;",
+        )
+        .await
+        .expect("v0.1.0 writes");
+    let legacy_ops: Vec<String> = sqlx::query_scalar(
+        "SELECT op FROM auditstream.changes WHERE table_name = 'orders' ORDER BY id",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .expect("read v0.1.0 history");
+    assert_eq!(legacy_ops, ["INSERT"], "v0.1.0 does not record the move");
+
+    let mut tables = fixture_tables();
+    tables.push(
+        TableTriggerSpec::new(
+            "public",
+            "orders",
+            vec!["id".to_owned(), "region".to_owned()],
+            Vec::new(),
+        )
+        .partitioned(),
+    );
+    let options = MigrationOptions::new(
+        MigrationFormat::Sql,
+        dir.path(),
+        fixed_time() + time::Duration::days(1),
+        DdlOptions::new(DEFAULT_SCHEMA, vec![app_role.clone()]),
+        tables.clone(),
+    );
+    let verify_options =
+        VerifyOptions::new(DEFAULT_SCHEMA, tables.clone()).with_app_roles(vec![app_role.clone()]);
+    let before = verify::check_with_options(db.pool(), &verify_options)
+        .await
+        .expect("verify before refresh");
+    for object in [
+        "public.orders.zz_auditstream_move_begin",
+        "public.orders.auditstream_move_insert",
+        "public.orders.auditstream_move_end",
+        "public.orders.auditstream_move_reset",
+    ] {
+        assert!(
+            before
+                .findings
+                .iter()
+                .any(|f| f.kind == verify::FindingKind::Missing && f.object == object),
+            "expected missing {object} before refresh, got: {:?}",
+            before.findings
+        );
+    }
+    let WriteOutcome::Written { files, .. } = migrations::write(&options).expect("write refresh")
+    else {
+        panic!("a v0.1.0 manifest must produce a refresh migration");
+    };
+    let refresh = fs::read_to_string(&files[0]).expect("read refresh");
+    admin
+        .execute(AssertSqlSafe(refresh))
+        .await
+        .expect("apply refresh");
+
+    let report = verify::check_with_options(db.pool(), &verify_options)
+        .await
+        .expect("verify");
+    assert!(!report.has_errors(), "{:?}", report.findings);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.kind == verify::FindingKind::PartitionedTable),
+        "{:?}",
+        report.findings
+    );
+    admin
+        .execute("UPDATE public.orders SET region = 'eu', status = 'back' WHERE id = 1")
+        .await
+        .expect("move after the refresh");
+    let ops: Vec<(String, Option<Vec<String>>)> = sqlx::query_as(
+        "SELECT op, changed FROM auditstream.changes WHERE table_name = 'orders' ORDER BY id",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .expect("read history");
+    assert_eq!(
+        ops,
+        [
+            ("INSERT".to_owned(), None),
+            (
+                "UPDATE".to_owned(),
+                Some(vec!["region".to_owned(), "status".to_owned()])
+            ),
+        ]
+    );
+    assert!(matches!(
+        migrations::write(&options).expect("re-run"),
+        WriteOutcome::UpToDate { .. }
+    ));
+
+    admin.close().await.expect("close admin");
+    drop(db);
+    let mut cleanup = PgConnection::connect(&admin_url)
+        .await
+        .expect("cleanup connect");
+    cleanup
+        .execute(AssertSqlSafe(format!(
+            "DROP ROLE IF EXISTS {}",
+            quote_ident(&app_role)
+        )))
+        .await
+        .expect("drop role");
+}
+
+/// Applies the v0.1.0 migration and its triggers for the partitioned `orders` table.
+async fn apply_v0_1_0(admin: &mut PgConnection, legacy: &str) {
+    admin
+        .execute(AssertSqlSafe(legacy.to_owned()))
+        .await
+        .expect("apply the v0.1.0 migration");
+    for stmt in V0_1_0_PARTITIONED_TRIGGERS {
+        admin
+            .execute(stmt)
+            .await
+            .expect("apply the v0.1.0 partitioned triggers");
+    }
+}
+
+/// Reads `(op, record_id, changed)` of the `orders` history written after `after`.
+async fn orders_history_since(
+    conn: &mut PgConnection,
+    after: i64,
+) -> Vec<(String, Option<String>, Option<Vec<String>>)> {
+    sqlx::query_as(
+        "SELECT op, record_id::text, changed FROM auditstream.changes \
+          WHERE table_name = 'orders' AND id > $1 ORDER BY id",
+    )
+    .bind(after)
+    .fetch_all(conn)
+    .await
+    .expect("read orders history")
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn an_earlier_capture_over_row_movement_triggers_changes_every_row_and_forges_nothing() {
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let db = TestDb::new().await.expect("create TestDb");
+    let admin_url = db.admin_url().to_owned();
+    let app_role = format!("downgrade_{}", db.database_name());
+    let legacy = V0_1_0_PLAIN_SQL.replace("app_user", &app_role);
+    let dir = ScratchDir::new("v0_1_0_downgrade");
+    fs::write(dir.path().join("20261124123000_auditstream.sql"), &legacy)
+        .expect("save v0.1.0 migration");
+
+    let mut admin = PgConnection::connect(db.url()).await.expect("connect");
+    admin
+        .execute(AssertSqlSafe(format!(
+            "CREATE ROLE {} NOLOGIN",
+            quote_ident(&app_role)
+        )))
+        .await
+        .expect("create role");
+    admin
+        .execute(
+            "CREATE TABLE public.invoice (id int PRIMARY KEY, status text, password_hash text); \
+             CREATE TABLE public.line_item (id int PRIMARY KEY, invoice_id int, qty int); \
+             CREATE TABLE public.orders (id int NOT NULL, region text NOT NULL, status text, \
+               PRIMARY KEY (id, region)) PARTITION BY LIST (region); \
+             CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu'); \
+             CREATE TABLE public.orders_us PARTITION OF public.orders FOR VALUES IN ('us');",
+        )
+        .await
+        .expect("create tables");
+    apply_v0_1_0(&mut admin, &legacy).await;
+
+    // Upgrade to this release.
+    let mut tables = fixture_tables();
+    tables.push(
+        TableTriggerSpec::new(
+            "public",
+            "orders",
+            vec!["id".to_owned(), "region".to_owned()],
+            Vec::new(),
+        )
+        .partitioned()
+        .with_partition_key_columns(vec!["region".to_owned()]),
+    );
+    let options = MigrationOptions::new(
+        MigrationFormat::Sql,
+        dir.path(),
+        fixed_time() + time::Duration::days(1),
+        DdlOptions::new(DEFAULT_SCHEMA, vec![app_role.clone()]),
+        tables.clone(),
+    );
+    let WriteOutcome::Written { files, .. } = migrations::write(&options).expect("write refresh")
+    else {
+        panic!("a v0.1.0 manifest must produce a refresh migration");
+    };
+    let refresh = fs::read_to_string(&files[0]).expect("read refresh");
+    admin
+        .execute(AssertSqlSafe(refresh.clone()))
+        .await
+        .expect("apply refresh");
+    admin
+        .execute(
+            "INSERT INTO public.orders VALUES (1, 'eu', 'new'), (2, 'eu', 'new'), (3, 'us', 'new'); \
+             UPDATE public.orders SET region = 'us' WHERE id = 1;",
+        )
+        .await
+        .expect("writes after the upgrade");
+
+    // Roll back the wrong way: replace capture() with the definition of a release that does not
+    // know the row-movement triggers, without dropping them, as that release's migration would.
+    // (Applying the v0.1.0 migration itself over this release breaks every write, because it
+    // gives the functions back to the role v0.1 shared between databases, which has no access to
+    // this database's audit schema; the release before this one stops with 55000 on
+    // capture_move().)
+    let current: String = sqlx::query_scalar(
+        "SELECT pg_catalog.pg_get_functiondef('auditstream.capture()'::pg_catalog.regprocedure)",
+    )
+    .fetch_one(&mut admin)
+    .await
+    .expect("read capture()");
+    let earlier = current.replacen("-- auditstream:row-movement-protocol:1\n", "", 1);
+    assert_ne!(
+        earlier, current,
+        "capture() starts with the protocol marker"
+    );
+    admin
+        .execute(AssertSqlSafe(earlier))
+        .await
+        .expect("replace capture() with an earlier definition");
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT t.tgname::text || ':' || p.proname FROM pg_catalog.pg_trigger t \
+           JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid \
+          WHERE t.tgrelid = 'public.orders'::regclass AND t.tgname LIKE '%move%' \
+          ORDER BY 1",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .expect("list triggers");
+    assert_eq!(
+        left,
+        [
+            "auditstream_move_delete:capture_move",
+            "auditstream_move_end:capture_move",
+            "auditstream_move_insert:capture_move",
+            "auditstream_move_reset:capture_move",
+            "zz_auditstream_move_begin:capture_move",
+        ]
+    );
+    let step: i64 = sqlx::query_scalar("SELECT coalesce(max(id), 0) FROM auditstream.changes")
+        .fetch_one(&mut admin)
+        .await
+        .expect("max id");
+
+    // Every key-changing UPDATE still changes its rows; moves are recorded as v0.1.0 recorded
+    // them (not at all), with no other event; in-place updates (row 3 below), inserts and
+    // deletes are recorded as before.
+    for sql in [
+        "UPDATE public.orders SET region = 'eu' WHERE id = 1",
+        "UPDATE public.orders SET region = 'us', status = 'both' WHERE id IN (2, 3)",
+        "MERGE INTO public.orders AS t USING (VALUES (2, 'eu')) AS s(id, r) ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET region = s.r",
+        "WITH d AS (DELETE FROM public.orders WHERE id = 3 RETURNING id) \
+         UPDATE public.orders SET region = 'us' WHERE id = 1",
+        "UPDATE public.orders SET status = 'in place' WHERE id = 2",
+        "INSERT INTO public.orders VALUES (4, 'eu', 'new')",
+        "DELETE FROM public.orders WHERE id = 4",
+    ] {
+        admin
+            .execute(AssertSqlSafe(sql.to_owned()))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT id || ':' || region || ':' || status FROM public.orders ORDER BY id",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .expect("read orders");
+    assert_eq!(rows, ["1:us:new", "2:eu:in place"]);
+    let state: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_class \
+          WHERE relnamespace = pg_catalog.pg_my_temp_schema() AND relname = 'auditstream_move_tx'",
+    )
+    .fetch_one(&mut admin)
+    .await
+    .expect("read marker");
+    assert_eq!(
+        state, 0,
+        "no transaction state is started with an earlier capture()"
+    );
+    let history = orders_history_since(&mut admin, step).await;
+    let ops: Vec<(&str, Option<Vec<String>>)> = history
+        .iter()
+        .map(|(op, _, changed)| (op.as_str(), changed.clone()))
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            ("UPDATE", Some(vec!["status".to_owned()])),
+            ("DELETE", None),
+            ("UPDATE", Some(vec!["status".to_owned()])),
+            ("INSERT", None),
+            ("DELETE", None),
+        ],
+        "{history:?}"
+    );
+    assert!(history.iter().all(|(_, record_id, _)| record_id.is_some()));
+
+    // A flag set by the session itself still changes nothing.
+    admin
+        .execute(
+            "SELECT pg_catalog.set_config('auditstream.move', '0123', false); \
+             INSERT INTO public.orders VALUES (5, 'eu', 'flag'); \
+             UPDATE public.orders SET region = 'us' WHERE id = 5; \
+             DELETE FROM public.orders WHERE id = 5; \
+             RESET auditstream.move;",
+        )
+        .await
+        .expect("writes with a stray flag");
+
+    // Upgrading again records moves again.
+    admin
+        .execute(AssertSqlSafe(refresh))
+        .await
+        .expect("re-apply refresh");
+    let step: i64 = sqlx::query_scalar("SELECT coalesce(max(id), 0) FROM auditstream.changes")
+        .fetch_one(&mut admin)
+        .await
+        .expect("max id");
+    admin
+        .execute("UPDATE public.orders SET region = 'eu' WHERE id = 1")
+        .await
+        .expect("move after the second upgrade");
+    let history = orders_history_since(&mut admin, step).await;
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(history[0].0, "UPDATE");
+    assert_eq!(history[0].2.as_deref(), Some(&["region".to_owned()][..]));
+
+    admin.close().await.expect("close admin");
+    drop(db);
+    let mut cleanup = PgConnection::connect(&admin_url)
+        .await
+        .expect("cleanup connect");
+    cleanup
+        .execute(AssertSqlSafe(format!(
+            "DROP ROLE IF EXISTS {}",
+            quote_ident(&app_role)
+        )))
+        .await
+        .expect("drop role");
+}
+
 #[test]
 fn snapshot_prisma_migration() {
     let now = fixed_time();

@@ -62,12 +62,23 @@ BEGIN
 END
 $$";
 
-/// Trigger names installed by [`crate::triggers::generate`] on each audited table.
-const AUDIT_TRIGGER_NAMES: [&str; 4] = [
+/// Trigger names installed by [`crate::triggers::generate`] on each audited table (the
+/// row-movement triggers exist only on partitioned tables, and the last three only on
+/// installations of earlier development versions of ADR-0011; dropping them is a no-op
+/// elsewhere).
+const AUDIT_TRIGGER_NAMES: [&str; 12] = [
     "auditstream_insert",
     "auditstream_update",
     "auditstream_delete",
     "auditstream_truncate",
+    triggers::PARTITION_MOVE_TRIGGERS[0].name,
+    triggers::PARTITION_MOVE_TRIGGERS[1].name,
+    triggers::PARTITION_MOVE_TRIGGERS[2].name,
+    triggers::PARTITION_MOVE_TRIGGERS[3].name,
+    triggers::PARTITION_MOVE_TRIGGERS[4].name,
+    triggers::OBSOLETE_MOVE_TRIGGERS[0],
+    triggers::OBSOLETE_MOVE_TRIGGERS[1],
+    triggers::OBSOLETE_MOVE_TRIGGERS[2],
 ];
 
 /// Target migration output format.

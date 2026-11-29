@@ -67,6 +67,8 @@ impl Drop for AppRoleGuard {
 /// so parallel tests that recreate `auditstream_owner` never race with live databases.
 struct CaptureFixture {
     app_conn: PgConnection,
+    app_url: String,
+    app_role: String,
     db: TestDb,
     app_role_guard: AppRoleGuard,
     _cluster_lock: ClusterLock,
@@ -139,6 +141,7 @@ impl CaptureFixture {
                     .await
                     .unwrap_or_else(|e| panic!("schema statement failed: {e}\nSQL: {stmt}"));
             }
+            let specs = with_live_partition_keys(db.pool(), specs).await;
 
             let ddl_stmts = ddl::generate(&DdlOptions::new(DEFAULT_SCHEMA, vec![app_role.clone()]));
             {
@@ -192,6 +195,8 @@ impl CaptureFixture {
 
         Self {
             app_conn,
+            app_url,
+            app_role: app_role.clone(),
             db,
             app_role_guard: AppRoleGuard {
                 admin_url,
@@ -206,6 +211,27 @@ impl CaptureFixture {
             .execute(AssertSqlSafe(sql.to_owned()))
             .await
             .unwrap_or_else(|e| panic!("app SQL failed: {e}\nSQL: {sql}"));
+    }
+
+    /// Asserts that the row-movement state stays private: every `auditstream_move_*` relation in
+    /// the database is a temporary relation owned by the owner role without grants.
+    async fn assert_move_state_empty(&self) {
+        let leaked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_catalog.pg_class c \
+              WHERE c.relname LIKE 'auditstream\\_move%' AND c.relkind IN ('r', 'S') \
+                AND (c.relpersistence <> 't' \
+                     OR pg_catalog.pg_get_userbyid(c.relowner) <> $1 \
+                     OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(c.relacl) a \
+                                 WHERE a.grantee <> c.relowner))",
+        )
+        .bind(ddl::default_owner_role(self.db.database_name()))
+        .fetch_one(self.db.pool())
+        .await
+        .expect("inspect row-movement state relations");
+        assert_eq!(
+            leaked, 0,
+            "row-movement state must be private temporary relations"
+        );
     }
 
     async fn max_change_id(&mut self) -> i64 {
@@ -345,24 +371,18 @@ impl CaptureFixture {
     /// types, and full `before`/`after` key sets are checked.
     async fn assert_changes_since(&mut self, after_id: i64, specs: &[&str]) {
         let actual = self.changes_since(after_id).await;
-        let expected: Vec<CapturedChange> = specs
-            .iter()
-            .map(|line| {
-                let p: Vec<&str> = line.split('|').collect();
-                assert_eq!(p.len(), 7, "bad change spec: {line}");
-                CapturedChange {
-                    table: p[0].to_owned(),
-                    op: p[1].to_owned(),
-                    record_id: Some(parse_json(p[2])),
-                    before: (p[3] != "-").then(|| parse_json(p[3])),
-                    after: (p[4] != "-").then(|| parse_json(p[4])),
-                    changed: (p[5] != "-").then(|| p[5].split(',').map(str::to_owned).collect()),
-                    actor_id: Some(p[6].to_owned()),
-                    actor_source: Some("comment".to_owned()),
-                }
-            })
-            .collect();
-        assert_eq!(actual, expected);
+        assert_eq!(actual, expected_changes(specs));
+    }
+
+    /// Like [`Self::assert_changes_since`], but ignores the order of rows written by one
+    /// multi-row statement (partition scan order is physical, not logical).
+    async fn assert_change_set_since(&mut self, after_id: i64, specs: &[&str]) {
+        let sort = |mut changes: Vec<CapturedChange>| {
+            changes.sort_by_cached_key(|c| format!("{c:?}"));
+            changes
+        };
+        let actual = sort(self.changes_since(after_id).await);
+        assert_eq!(actual, sort(expected_changes(specs)));
     }
 
     async fn assert_invalid_exclusion(
@@ -462,6 +482,63 @@ fn parse_json(raw: &str) -> Value {
     serde_json::from_str(raw).expect("valid jsonb text")
 }
 
+/// Parses compact `table|op|record_id|before|after|changed|actor` specs (`-` means NULL).
+fn expected_changes(specs: &[&str]) -> Vec<CapturedChange> {
+    specs
+        .iter()
+        .map(|line| {
+            let p: Vec<&str> = line.split('|').collect();
+            assert_eq!(p.len(), 7, "bad change spec: {line}");
+            CapturedChange {
+                table: p[0].to_owned(),
+                op: p[1].to_owned(),
+                record_id: (p[2] != "-").then(|| parse_json(p[2])),
+                before: (p[3] != "-").then(|| parse_json(p[3])),
+                after: (p[4] != "-").then(|| parse_json(p[4])),
+                changed: (p[5] != "-").then(|| p[5].split(',').map(str::to_owned).collect()),
+                actor_id: Some(p[6].to_owned()),
+                actor_source: Some("comment".to_owned()),
+            }
+        })
+        .collect()
+}
+
+/// Fills the partition key columns of partitioned specs that have none from the live catalog, as
+/// `auditstream init` does.
+async fn with_live_partition_keys(
+    pool: &sqlx::PgPool,
+    specs: Vec<TableTriggerSpec>,
+) -> Vec<TableTriggerSpec> {
+    let mut schemas: Vec<&str> = specs
+        .iter()
+        .filter(|s| s.is_partitioned && s.partition_key_columns.is_none())
+        .map(|s| s.schema.as_str())
+        .collect();
+    schemas.sort_unstable();
+    schemas.dedup();
+    if schemas.is_empty() {
+        return specs;
+    }
+    let infos = introspect::tables(pool, &schemas)
+        .await
+        .expect("introspect partition keys");
+    specs
+        .into_iter()
+        .map(|spec| {
+            let keys = infos
+                .iter()
+                .find(|t| t.schema == spec.schema && t.name == spec.table)
+                .and_then(|t| t.partition_key_columns.clone());
+            match keys {
+                Some(keys) if spec.is_partitioned && spec.partition_key_columns.is_none() => {
+                    spec.with_partition_key_columns(keys)
+                }
+                _ => spec,
+            }
+        })
+        .collect()
+}
+
 fn public_spec(table: &str, pk: &[&str], ex: &[&str]) -> TableTriggerSpec {
     TableTriggerSpec::new(
         "public",
@@ -469,6 +546,12 @@ fn public_spec(table: &str, pk: &[&str], ex: &[&str]) -> TableTriggerSpec {
         pk.iter().map(|s| (*s).to_owned()).collect(),
         ex.iter().map(|s| (*s).to_owned()).collect(),
     )
+}
+
+fn sqlstate(err: &sqlx::Error) -> Option<String> {
+    err.as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .map(std::borrow::Cow::into_owned)
 }
 
 fn role_url(db: &TestDb, role: &str, password: &str) -> String {
@@ -1127,7 +1210,8 @@ async fn partitioned_table_captures_parent_writes_and_pins_direct_partition_inse
         vec!["id".to_owned(), "bucket".to_owned()],
         vec![],
     )
-    .partitioned();
+    .partitioned()
+    .with_partition_key_columns(vec!["bucket".to_owned()]);
     let mut fx = CaptureFixture::with_schema(
         &schema_sql,
         vec![spec.clone()],
@@ -1233,7 +1317,8 @@ async fn partitioned_table_in_private_schema_captures_dml_without_public_usage()
         vec!["id".to_owned(), "bucket".to_owned()],
         vec![],
     )
-    .partitioned();
+    .partitioned()
+    .with_partition_key_columns(vec!["bucket".to_owned()]);
     let mut fx = CaptureFixture::with_schema(
         &schema_sql,
         vec![spec.clone()],
@@ -1273,6 +1358,2086 @@ async fn partitioned_table_in_private_schema_captures_dml_without_public_usage()
             ("billing".into(), "ledger".into(), "TRUNCATE".into()),
         ]
     );
+}
+
+const ORDERS_LIST_SCHEMA: [&str; 3] = [
+    "CREATE TABLE public.orders (\
+        id int NOT NULL, \
+        region text NOT NULL, \
+        status text NOT NULL, \
+        PRIMARY KEY (id, region)\
+     ) PARTITION BY LIST (region)",
+    "CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu')",
+    "CREATE TABLE public.orders_us PARTITION OF public.orders FOR VALUES IN ('us')",
+];
+
+#[tokio::test]
+async fn list_partitioned_update_moving_rows_records_one_update_event_per_moved_row() {
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&ORDERS_LIST_SCHEMA, vec![spec], &[]).await;
+
+    let start = fx.max_change_id().await;
+    fx.run_dml(&[
+        "U: INSERT INTO orders VALUES (1, 'eu', 'new'), (2, 'eu', 'new'), (3, 'us', 'new')",
+        "K: UPDATE orders SET status = 'paid' WHERE id = 1",
+        "A: UPDATE orders SET region = 'us' WHERE id = 1",
+        "U: UPDATE orders SET region = 'eu', status = 'x' WHERE id = 1",
+    ])
+    .await;
+    fx.assert_changes_since(start, &[
+        r#"orders|INSERT|{"id":1,"region":"eu"}|-|{"id":1,"region":"eu","status":"new"}|-|usr_42"#,
+        r#"orders|INSERT|{"id":2,"region":"eu"}|-|{"id":2,"region":"eu","status":"new"}|-|usr_42"#,
+        r#"orders|INSERT|{"id":3,"region":"us"}|-|{"id":3,"region":"us","status":"new"}|-|usr_42"#,
+        r#"orders|UPDATE|{"id":1,"region":"eu"}|{"id":1,"region":"eu","status":"new"}|{"id":1,"region":"eu","status":"paid"}|status|key_9"#,
+        r#"orders|UPDATE|{"id":1,"region":"us"}|{"id":1,"region":"eu","status":"paid"}|{"id":1,"region":"us","status":"paid"}|region|billing-agent"#,
+        r#"orders|UPDATE|{"id":1,"region":"eu"}|{"id":1,"region":"us","status":"paid"}|{"id":1,"region":"eu","status":"x"}|region,status|usr_42"#,
+    ])
+    .await;
+
+    // One statement moving one row and updating two others in place.
+    let multi = fx.max_change_id().await;
+    fx.run_dml(&[
+        "K: UPDATE orders SET region = CASE WHEN id = 2 THEN 'us' ELSE region END, status = status || '!'",
+    ])
+    .await;
+    fx.assert_change_set_since(multi, &[
+        r#"orders|UPDATE|{"id":1,"region":"eu"}|{"id":1,"region":"eu","status":"x"}|{"id":1,"region":"eu","status":"x!"}|status|key_9"#,
+        r#"orders|UPDATE|{"id":2,"region":"us"}|{"id":2,"region":"eu","status":"new"}|{"id":2,"region":"us","status":"new!"}|region,status|key_9"#,
+        r#"orders|UPDATE|{"id":3,"region":"us"}|{"id":3,"region":"us","status":"new"}|{"id":3,"region":"us","status":"new!"}|status|key_9"#,
+    ])
+    .await;
+
+    let tail = fx.max_change_id().await;
+    fx.run_dml(&[
+        "A: MERGE INTO orders AS t USING (VALUES (3, 'eu')) AS s(id, region) ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET region = s.region",
+        "U: DELETE FROM orders WHERE id = 1",
+        "K: TRUNCATE orders",
+    ])
+    .await;
+    fx.assert_changes_since(tail, &[
+        r#"orders|UPDATE|{"id":3,"region":"eu"}|{"id":3,"region":"us","status":"new!"}|{"id":3,"region":"eu","status":"new!"}|region|billing-agent"#,
+        r#"orders|DELETE|{"id":1,"region":"eu"}|{"id":1,"region":"eu","status":"x!"}|-|-|usr_42"#,
+        "orders|TRUNCATE|-|-|-|-|key_9",
+    ])
+    .await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn range_and_multi_level_partition_moves_are_captured_once_when_nested_or_rolled_back() {
+    let schema_sql = [
+        "CREATE TABLE public.ledger (\
+            id int NOT NULL, \
+            bucket int NOT NULL, \
+            kind text NOT NULL, \
+            amount int NOT NULL, \
+            note text, \
+            PRIMARY KEY (id, bucket, kind)\
+         ) PARTITION BY RANGE (bucket)",
+        "CREATE TABLE public.ledger_low PARTITION OF public.ledger \
+         FOR VALUES FROM (0) TO (100) PARTITION BY LIST (kind)",
+        "CREATE TABLE public.ledger_low_a PARTITION OF public.ledger_low FOR VALUES IN ('a')",
+        "CREATE TABLE public.ledger_low_b PARTITION OF public.ledger_low FOR VALUES IN ('b')",
+        "CREATE TABLE public.ledger_high PARTITION OF public.ledger FOR VALUES FROM (100) TO (200)",
+        "CREATE TABLE public.ledger_cmd (id int NOT NULL, target int NOT NULL)",
+        "CREATE FUNCTION public.ledger_cmd_apply() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           UPDATE public.ledger SET bucket = NEW.target WHERE id = NEW.id; \
+           RETURN NULL; \
+         END $$",
+        "CREATE TRIGGER ledger_cmd_apply AFTER INSERT ON public.ledger_cmd \
+         FOR EACH ROW EXECUTE FUNCTION public.ledger_cmd_apply()",
+        "CREATE FUNCTION public.ledger_reshuffle() RETURNS void LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           UPDATE public.ledger SET bucket = 170 WHERE id = 1; \
+           UPDATE public.ledger SET bucket = 180 WHERE id = 1; \
+           DELETE FROM public.ledger WHERE id = 2; \
+           INSERT INTO public.ledger VALUES (3, 199, 'b', 1, 'n3'); \
+         END $$",
+    ];
+    let spec = public_spec("ledger", &["id", "bucket", "kind"], &["note"]).partitioned();
+    let mut fx = CaptureFixture::with_schema(
+        &schema_sql,
+        vec![spec],
+        &["GRANT INSERT ON public.ledger_cmd TO {app_role}"],
+    )
+    .await;
+
+    let start = fx.max_change_id().await;
+    fx.run_dml(&[
+        "U: INSERT INTO ledger VALUES (1, 10, 'a', 100, 'n1'), (2, 20, 'a', 200, 'n2')",
+        // RANGE move between top-level partitions.
+        "K: UPDATE ledger SET bucket = 150 WHERE id = 1",
+        // Move between leaves of the LIST sub-partitioned `ledger_low`, also changing a
+        // regular column and an excluded column.
+        "A: UPDATE ledger SET kind = 'b', amount = 250, note = 'moved' WHERE id = 2",
+        // Move made by an UPDATE inside another table's trigger (`pg_trigger_depth() = 1`).
+        "U: INSERT INTO ledger_cmd VALUES (1, 50)",
+    ])
+    .await;
+    fx.assert_changes_since(start, &[
+        r#"ledger|INSERT|{"id":1,"bucket":10,"kind":"a"}|-|{"id":1,"bucket":10,"kind":"a","amount":100}|-|usr_42"#,
+        r#"ledger|INSERT|{"id":2,"bucket":20,"kind":"a"}|-|{"id":2,"bucket":20,"kind":"a","amount":200}|-|usr_42"#,
+        r#"ledger|UPDATE|{"id":1,"bucket":150,"kind":"a"}|{"id":1,"bucket":10,"kind":"a","amount":100}|{"id":1,"bucket":150,"kind":"a","amount":100}|bucket|key_9"#,
+        r#"ledger|UPDATE|{"id":2,"bucket":20,"kind":"b"}|{"id":2,"bucket":20,"kind":"a","amount":200}|{"id":2,"bucket":20,"kind":"b","amount":250}|amount,kind|billing-agent"#,
+        r#"ledger|UPDATE|{"id":1,"bucket":50,"kind":"a"}|{"id":1,"bucket":150,"kind":"a","amount":100}|{"id":1,"bucket":50,"kind":"a","amount":100}|bucket|usr_42"#,
+    ])
+    .await;
+
+    // A move rolled back to a savepoint leaves no event; the retried move records one.
+    let savepoint = fx.max_change_id().await;
+    let mut tx = fx.app_conn.begin().await.expect("begin savepoint tx");
+    tx.execute("SAVEPOINT before_move")
+        .await
+        .expect("savepoint");
+    tx.execute(AssertSqlSafe(format!(
+        "UPDATE ledger SET bucket = 120 WHERE id = 2 {COMMENT_API_KEY_9}"
+    )))
+    .await
+    .expect("move rolled back later");
+    tx.execute("ROLLBACK TO SAVEPOINT before_move")
+        .await
+        .expect("rollback to savepoint");
+    tx.execute(AssertSqlSafe(format!(
+        "UPDATE ledger SET bucket = 130 WHERE id = 2 {COMMENT_API_KEY_9}"
+    )))
+    .await
+    .expect("move kept");
+    tx.commit().await.expect("commit savepoint tx");
+    fx.assert_changes_since(savepoint, &[
+        r#"ledger|UPDATE|{"id":2,"bucket":130,"kind":"b"}|{"id":2,"bucket":20,"kind":"b","amount":250}|{"id":2,"bucket":130,"kind":"b","amount":250}|bucket|key_9"#,
+    ])
+    .await;
+
+    // Statements run one after another at the same trigger depth: a move, an in-partition
+    // key change, a DELETE and an INSERT each record exactly one event.
+    let function = fx.max_change_id().await;
+    fx.run_dml(&["A: SELECT public.ledger_reshuffle()"]).await;
+    fx.assert_changes_since(function, &[
+        r#"ledger|UPDATE|{"id":1,"bucket":170,"kind":"a"}|{"id":1,"bucket":50,"kind":"a","amount":100}|{"id":1,"bucket":170,"kind":"a","amount":100}|bucket|billing-agent"#,
+        r#"ledger|UPDATE|{"id":1,"bucket":180,"kind":"a"}|{"id":1,"bucket":170,"kind":"a","amount":100}|{"id":1,"bucket":180,"kind":"a","amount":100}|bucket|billing-agent"#,
+        r#"ledger|DELETE|{"id":2,"bucket":130,"kind":"b"}|{"id":2,"bucket":130,"kind":"b","amount":250}|-|-|billing-agent"#,
+        r#"ledger|INSERT|{"id":3,"bucket":199,"kind":"b"}|-|{"id":3,"bucket":199,"kind":"b","amount":1}|-|billing-agent"#,
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn partition_move_discarded_by_a_destination_trigger_is_recorded_as_a_delete() {
+    // ADR-0010's counterexample for statement-level UPDATE capture: a BEFORE INSERT trigger on
+    // the destination partition discards one of the moved rows.
+    let schema_sql = [
+        "CREATE TABLE public.ledger (\
+            id int NOT NULL, \
+            bucket int NOT NULL, \
+            amount int NOT NULL, \
+            PRIMARY KEY (id, bucket)\
+         ) PARTITION BY RANGE (bucket)",
+        "CREATE TABLE public.ledger_low PARTITION OF public.ledger FOR VALUES FROM (0) TO (100)",
+        "CREATE TABLE public.ledger_high PARTITION OF public.ledger FOR VALUES FROM (100) TO (200)",
+        "CREATE FUNCTION public.discard_negative() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.amount < 0 THEN RETURN NULL; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER discard_negative BEFORE INSERT ON public.ledger_high \
+         FOR EACH ROW EXECUTE FUNCTION public.discard_negative()",
+    ];
+    let spec = public_spec("ledger", &["id", "bucket"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&schema_sql, vec![spec], &[]).await;
+
+    fx.run_dml(&["U: INSERT INTO ledger VALUES (10, 10, -1), (11, 20, 5), (12, 30, 7)"])
+        .await;
+    let start = fx.max_change_id().await;
+    fx.run_dml(&["K: UPDATE ledger SET bucket = bucket + 100"])
+        .await;
+
+    // Rows 11 and 12 pair with their own source images; row 10, which the user trigger kept out
+    // of `ledger_high`, is recorded as a DELETE by the same actor.
+    fx.assert_change_set_since(start, &[
+        r#"ledger|UPDATE|{"id":11,"bucket":120}|{"id":11,"bucket":20,"amount":5}|{"id":11,"bucket":120,"amount":5}|bucket|key_9"#,
+        r#"ledger|UPDATE|{"id":12,"bucket":130}|{"id":12,"bucket":30,"amount":7}|{"id":12,"bucket":130,"amount":7}|bucket|key_9"#,
+        r#"ledger|DELETE|{"id":10,"bucket":10}|{"id":10,"bucket":10,"amount":-1}|-|-|key_9"#,
+    ])
+    .await;
+
+    // A role without DELETE privilege cannot remove a row without a history event either.
+    fx.exec_ddl(&[&format!(
+        "REVOKE DELETE ON public.ledger FROM {}",
+        quote_ident(&fx.app_role)
+    )])
+    .await;
+    fx.run_dml(&["U: INSERT INTO ledger VALUES (13, 40, 1)"])
+        .await;
+    let revoked = fx.max_change_id().await;
+    fx.run_dml(&["A: UPDATE ledger SET bucket = 140, amount = -1 WHERE id = 13"])
+        .await;
+    fx.assert_changes_since(revoked, &[
+        r#"ledger|DELETE|{"id":13,"bucket":40}|{"id":13,"bucket":40,"amount":1}|-|-|billing-agent"#,
+    ])
+    .await;
+    let denied = fx
+        .app_conn
+        .execute(AssertSqlSafe(format!(
+            "DELETE FROM ledger WHERE id = 11 {COMMENT_USER_42}"
+        )))
+        .await
+        .expect_err("the role has no DELETE privilege");
+    assert_eq!(sqlstate(&denied).as_deref(), Some("42501"), "{denied}");
+
+    // MERGE: a discarded move followed by an inserted row records a DELETE and an INSERT, never
+    // an UPDATE linking the two rows.
+    fx.exec_ddl(&[&format!(
+        "GRANT DELETE ON public.ledger TO {}",
+        quote_ident(&fx.app_role)
+    )])
+    .await;
+    fx.run_dml(&["U: INSERT INTO ledger VALUES (14, 50, 3)"])
+        .await;
+    let merge = fx.max_change_id().await;
+    fx.run_dml(&[
+        "K: MERGE INTO ledger AS t USING (VALUES (14, 150, -2), (15, 60, 1)) AS s(id, b, a) \
+         ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET bucket = s.b, amount = s.a \
+         WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.b, s.a)",
+    ])
+    .await;
+    fx.assert_change_set_since(
+        merge,
+        &[
+            r#"ledger|DELETE|{"id":14,"bucket":50}|{"id":14,"bucket":50,"amount":3}|-|-|key_9"#,
+            r#"ledger|INSERT|{"id":15,"bucket":60}|-|{"id":15,"bucket":60,"amount":1}|-|key_9"#,
+        ],
+    )
+    .await;
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn session_settings_and_statements_without_an_update_never_produce_move_events() {
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&ORDERS_LIST_SCHEMA, vec![spec], &[]).await;
+    fx.run_dml(&["U: INSERT INTO orders VALUES (1, 'eu', 'new')"])
+        .await;
+    let start = fx.max_change_id().await;
+
+    // 1. Settings planted by an INSERT, in the shape the 0.1 development branch used for its
+    //    row-movement state, write nothing but the INSERT.
+    fx.run_dml(&[
+        "U: INSERT INTO orders (id, region, status) SELECT 6, 'us', CASE \
+           WHEN pg_catalog.set_config('auditstream._mv0', pg_catalog.encode(\
+             pg_catalog.timestamptz_send(pg_catalog.statement_timestamp()), 'hex') || ':1', true) IS NOT NULL \
+            AND pg_catalog.set_config('auditstream._mvs0', pg_catalog.encode(\
+             pg_catalog.timestamptz_send(pg_catalog.statement_timestamp()), 'hex') \
+             || '|6:public|6:orders|1|{\"id\":6,\"region\":\"eu\",\"status\":\"FORGED\"}', true) IS NOT NULL \
+           THEN 'new' END",
+    ])
+    .await;
+    fx.assert_changes_since(start, &[
+        r#"orders|INSERT|{"id":6,"region":"us"}|-|{"id":6,"region":"us","status":"new"}|-|usr_42"#,
+    ])
+    .await;
+
+    // 2. An upsert opens an UPDATE window but cannot move rows: planted settings change nothing.
+    let upsert = fx.max_change_id().await;
+    fx.run_dml(&[
+        "K: INSERT INTO orders VALUES (6, 'us', 'again'), (7, 'us', 'new') \
+         ON CONFLICT (id, region) DO UPDATE SET status = CASE \
+           WHEN pg_catalog.set_config('auditstream._mvs0', '{\"id\":99}', true) IS NOT NULL THEN 'upd' END",
+    ])
+    .await;
+    fx.assert_changes_since(upsert, &[
+        r#"orders|UPDATE|{"id":6,"region":"us"}|{"id":6,"region":"us","status":"new"}|{"id":6,"region":"us","status":"upd"}|status|key_9"#,
+        r#"orders|INSERT|{"id":7,"region":"us"}|-|{"id":7,"region":"us","status":"new"}|-|key_9"#,
+    ])
+    .await;
+
+    // 3. Settings cleared and restored around a genuine move change nothing either.
+    let moved = fx.max_change_id().await;
+    fx.exec_app(&format!(
+        "UPDATE orders SET region = 'us' WHERE id = 1 \
+           AND pg_catalog.length(\
+             pg_catalog.set_config('auditstream._mv0', '', true) \
+             || pg_catalog.set_config('auditstream._mvs0', '{{\"id\":99}}', true)\
+           ) >= 0 \
+         RETURNING pg_catalog.set_config('auditstream._mv0', 'x', true) \
+         {COMMENT_API_KEY_9}"
+    ))
+    .await;
+    fx.assert_changes_since(moved, &[
+        r#"orders|UPDATE|{"id":1,"region":"us"}|{"id":1,"region":"eu","status":"new"}|{"id":1,"region":"us","status":"new"}|region|key_9"#,
+    ])
+    .await;
+
+    // 4. Session-level values left on a pooled connection never link a DELETE to an INSERT.
+    fx.exec_app("SET auditstream._mv0 = '1:1'").await;
+    fx.exec_app(r#"SET auditstream._mvs0 = '1|{"id":99}'"#)
+        .await;
+    let pooled = fx.max_change_id().await;
+    fx.run_dml(&[
+        "U: WITH d AS (DELETE FROM orders WHERE id = 1 RETURNING id) \
+            INSERT INTO orders SELECT id + 1, 'eu', 'new' FROM d",
+    ])
+    .await;
+    fx.assert_change_set_since(pooled, &[
+        r#"orders|DELETE|{"id":1,"region":"us"}|{"id":1,"region":"us","status":"new"}|-|-|usr_42"#,
+        r#"orders|INSERT|{"id":2,"region":"eu"}|-|{"id":2,"region":"eu","status":"new"}|-|usr_42"#,
+    ])
+    .await;
+    fx.exec_app("RESET ALL").await;
+
+    // 5. The application role can neither read nor write the row-movement state of its own
+    //    session, which the move above created in its temporary schema.
+    for sql in [
+        "SELECT * FROM pg_temp.auditstream_move",
+        "INSERT INTO pg_temp.auditstream_move (tx, rel, depth, kind) \
+         VALUES (pg_catalog.pg_current_xact_id(), 'public.orders'::regclass, 1, 'H')",
+        "UPDATE pg_temp.auditstream_move SET image = '{}'",
+        "DELETE FROM pg_temp.auditstream_move",
+        "TRUNCATE pg_temp.auditstream_move",
+        "SELECT pg_catalog.nextval('pg_temp.auditstream_move_seq')",
+        "SELECT pg_catalog.setval('pg_temp.auditstream_move_seq', 1)",
+        "DROP TABLE pg_temp.auditstream_move",
+        "ALTER TABLE pg_temp.auditstream_move ADD COLUMN x int",
+        "CREATE TRIGGER t BEFORE INSERT ON pg_temp.auditstream_move \
+           FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+    ] {
+        let err = fx
+            .app_conn
+            .execute(AssertSqlSafe(sql.to_owned()))
+            .await
+            .expect_err("application roles have no privileges on the row-movement state");
+        assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{sql}: {err}");
+    }
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn foreign_key_actions_on_partitioned_tables_are_recorded_with_and_without_moves() {
+    let schema_sql = [
+        "CREATE TABLE public.customers (id int PRIMARY KEY)",
+        "CREATE TABLE public.regions (code text PRIMARY KEY)",
+        "CREATE TABLE public.kids (id int PRIMARY KEY)",
+        "CREATE TABLE public.owners (id int PRIMARY KEY)",
+        "CREATE TABLE public.orders (\
+            id int NOT NULL, \
+            region text NOT NULL REFERENCES public.regions ON UPDATE CASCADE, \
+            customer_id int REFERENCES public.customers ON UPDATE CASCADE ON DELETE SET NULL, \
+            kid int DEFAULT 0 REFERENCES public.kids ON DELETE SET DEFAULT, \
+            owner_id int REFERENCES public.owners ON DELETE CASCADE, \
+            PRIMARY KEY (id, region)\
+         ) PARTITION BY LIST (region)",
+        "CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu')",
+        "CREATE TABLE public.orders_rest PARTITION OF public.orders DEFAULT",
+        "INSERT INTO public.customers VALUES (1), (2)",
+        "INSERT INTO public.regions VALUES ('eu'), ('apac')",
+        "INSERT INTO public.kids VALUES (0), (1)",
+        "INSERT INTO public.owners VALUES (1), (2)",
+    ];
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(
+        &schema_sql,
+        vec![spec],
+        &[
+            "GRANT SELECT, UPDATE, DELETE ON public.customers, public.regions, public.kids, \
+         public.owners TO {app_role}",
+        ],
+    )
+    .await;
+    fx.run_dml(&[
+        "U: INSERT INTO orders VALUES (1, 'eu', 1, 1, 1), (2, 'apac', 2, 1, 2), (3, 'eu', 2, 0, 2)",
+    ])
+    .await;
+
+    // ON UPDATE CASCADE without a move.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["K: UPDATE customers SET id = 20 WHERE id = 2"])
+        .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|UPDATE|{"id":2,"region":"apac"}|{"id":2,"region":"apac","customer_id":2,"kid":1,"owner_id":2}|{"id":2,"region":"apac","customer_id":20,"kid":1,"owner_id":2}|customer_id|key_9"#,
+        r#"orders|UPDATE|{"id":3,"region":"eu"}|{"id":3,"region":"eu","customer_id":2,"kid":0,"owner_id":2}|{"id":3,"region":"eu","customer_id":20,"kid":0,"owner_id":2}|customer_id|key_9"#,
+    ])
+    .await;
+
+    // ON DELETE SET NULL, two rows in different partitions.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["A: DELETE FROM customers WHERE id = 20"])
+        .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|UPDATE|{"id":2,"region":"apac"}|{"id":2,"region":"apac","customer_id":20,"kid":1,"owner_id":2}|{"id":2,"region":"apac","customer_id":null,"kid":1,"owner_id":2}|customer_id|billing-agent"#,
+        r#"orders|UPDATE|{"id":3,"region":"eu"}|{"id":3,"region":"eu","customer_id":20,"kid":0,"owner_id":2}|{"id":3,"region":"eu","customer_id":null,"kid":0,"owner_id":2}|customer_id|billing-agent"#,
+    ])
+    .await;
+
+    // ON UPDATE CASCADE on the partition key: rows 1 and 3 move from `orders_eu` to the DEFAULT
+    // partition and are recorded as one UPDATE each.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["U: UPDATE regions SET code = 'eu2' WHERE code = 'eu'"])
+        .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|UPDATE|{"id":1,"region":"eu2"}|{"id":1,"region":"eu","customer_id":1,"kid":1,"owner_id":1}|{"id":1,"region":"eu2","customer_id":1,"kid":1,"owner_id":1}|region|usr_42"#,
+        r#"orders|UPDATE|{"id":3,"region":"eu2"}|{"id":3,"region":"eu","customer_id":null,"kid":0,"owner_id":2}|{"id":3,"region":"eu2","customer_id":null,"kid":0,"owner_id":2}|region|usr_42"#,
+    ])
+    .await;
+
+    // ON DELETE SET DEFAULT.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["K: DELETE FROM kids WHERE id = 1"]).await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|UPDATE|{"id":1,"region":"eu2"}|{"id":1,"region":"eu2","customer_id":1,"kid":1,"owner_id":1}|{"id":1,"region":"eu2","customer_id":1,"kid":0,"owner_id":1}|kid|key_9"#,
+        r#"orders|UPDATE|{"id":2,"region":"apac"}|{"id":2,"region":"apac","customer_id":null,"kid":1,"owner_id":2}|{"id":2,"region":"apac","customer_id":null,"kid":0,"owner_id":2}|kid|key_9"#,
+    ])
+    .await;
+
+    // ON DELETE CASCADE.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["A: DELETE FROM owners WHERE id = 2"]).await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|DELETE|{"id":2,"region":"apac"}|{"id":2,"region":"apac","customer_id":null,"kid":0,"owner_id":2}|-|-|billing-agent"#,
+        r#"orders|DELETE|{"id":3,"region":"eu2"}|{"id":3,"region":"eu2","customer_id":null,"kid":0,"owner_id":2}|-|-|billing-agent"#,
+    ])
+    .await;
+
+    // A direct move back into `orders_eu` after the cascades: one UPDATE event, nothing left over.
+    let step = fx.max_change_id().await;
+    fx.exec_ddl(&["INSERT INTO public.regions VALUES ('eu')"])
+        .await;
+    fx.run_dml(&["K: UPDATE orders SET region = 'eu' WHERE id = 1"])
+        .await;
+    fx.assert_changes_since(step, &[
+        r#"orders|UPDATE|{"id":1,"region":"eu"}|{"id":1,"region":"eu2","customer_id":1,"kid":0,"owner_id":1}|{"id":1,"region":"eu","customer_id":1,"kid":0,"owner_id":1}|region|key_9"#,
+    ])
+    .await;
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn foreign_key_diamonds_cascades_in_ctes_and_multi_level_cascades_are_recorded() {
+    // `oa` gets its FK to users before carts' FK to users, `ob` after: the two trigger orders.
+    let schema_sql = [
+        "CREATE TABLE public.users (id int PRIMARY KEY, \
+           parent_id int REFERENCES public.users ON DELETE CASCADE)",
+        "CREATE TABLE public.oa (id int NOT NULL, region text NOT NULL, created_by int, \
+           cart_id int, PRIMARY KEY (id, region)) PARTITION BY LIST (region)",
+        "CREATE TABLE public.oa_eu PARTITION OF public.oa FOR VALUES IN ('eu')",
+        "CREATE TABLE public.oa_us PARTITION OF public.oa FOR VALUES IN ('us')",
+        "ALTER TABLE public.oa ADD FOREIGN KEY (created_by) REFERENCES public.users \
+           ON DELETE SET NULL ON UPDATE CASCADE",
+        "CREATE TABLE public.carts (id int PRIMARY KEY, \
+           user_id int REFERENCES public.users ON DELETE CASCADE ON UPDATE CASCADE)",
+        "ALTER TABLE public.oa ADD FOREIGN KEY (cart_id) REFERENCES public.carts ON DELETE SET NULL",
+        "CREATE TABLE public.ob (id int NOT NULL, region text NOT NULL, created_by int, \
+           cart_id int, PRIMARY KEY (id, region)) PARTITION BY LIST (region)",
+        "CREATE TABLE public.ob_eu PARTITION OF public.ob FOR VALUES IN ('eu')",
+        "CREATE TABLE public.ob_us PARTITION OF public.ob FOR VALUES IN ('us')",
+        "ALTER TABLE public.ob ADD FOREIGN KEY (cart_id) REFERENCES public.carts ON DELETE SET NULL",
+        "ALTER TABLE public.ob ADD FOREIGN KEY (created_by) REFERENCES public.users \
+           ON DELETE SET NULL ON UPDATE CASCADE",
+        "INSERT INTO public.users VALUES (1, NULL), (2, NULL), (3, NULL), (4, NULL), (5, NULL), \
+           (6, 5), (7, 6)",
+        "INSERT INTO public.carts VALUES (10, 1), (20, 2)",
+    ];
+    let specs = vec![
+        public_spec("oa", &["id", "region"], &[]).partitioned(),
+        public_spec("ob", &["id", "region"], &[]).partitioned(),
+    ];
+    let mut fx = CaptureFixture::with_schema(
+        &schema_sql,
+        specs,
+        &["GRANT SELECT, UPDATE, DELETE ON public.users, public.carts TO {app_role}"],
+    )
+    .await;
+    fx.run_dml(&[
+        "U: INSERT INTO oa VALUES (1, 'eu', 1, 10), (2, 'us', 2, 20), (3, 'eu', 3, NULL), \
+            (4, 'eu', NULL, NULL), (5, 'eu', 4, NULL), (6, 'us', 7, NULL)",
+        "U: INSERT INTO ob VALUES (1, 'eu', 1, 10), (2, 'us', 2, 20)",
+    ])
+    .await;
+
+    // Diamond: the user's row in oa/ob is set to NULL directly and, one trigger pass later,
+    // through the cart that the user's deletion cascades to.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["A: DELETE FROM users WHERE id = 1"]).await;
+    fx.assert_change_set_since(step, &[
+        r#"oa|UPDATE|{"id":1,"region":"eu"}|{"id":1,"region":"eu","created_by":1,"cart_id":10}|{"id":1,"region":"eu","created_by":null,"cart_id":10}|created_by|billing-agent"#,
+        r#"oa|UPDATE|{"id":1,"region":"eu"}|{"id":1,"region":"eu","created_by":null,"cart_id":10}|{"id":1,"region":"eu","created_by":null,"cart_id":null}|cart_id|billing-agent"#,
+        r#"ob|UPDATE|{"id":1,"region":"eu"}|{"id":1,"region":"eu","created_by":1,"cart_id":10}|{"id":1,"region":"eu","created_by":null,"cart_id":10}|created_by|billing-agent"#,
+        r#"ob|UPDATE|{"id":1,"region":"eu"}|{"id":1,"region":"eu","created_by":null,"cart_id":10}|{"id":1,"region":"eu","created_by":null,"cart_id":null}|cart_id|billing-agent"#,
+    ])
+    .await;
+
+    // ON UPDATE CASCADE through both paths (carts are not audited).
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["K: UPDATE users SET id = 22 WHERE id = 2"])
+        .await;
+    fx.assert_change_set_since(step, &[
+        r#"oa|UPDATE|{"id":2,"region":"us"}|{"id":2,"region":"us","created_by":2,"cart_id":20}|{"id":2,"region":"us","created_by":22,"cart_id":20}|created_by|key_9"#,
+        r#"ob|UPDATE|{"id":2,"region":"us"}|{"id":2,"region":"us","created_by":2,"cart_id":20}|{"id":2,"region":"us","created_by":22,"cart_id":20}|created_by|key_9"#,
+    ])
+    .await;
+
+    // A moving UPDATE of oa in a CTE whose DELETE of a referenced user sets oa rows to NULL.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "U: WITH d AS (DELETE FROM users WHERE id = 4 RETURNING id) \
+            UPDATE oa SET region = 'us' WHERE id = 4",
+    ])
+    .await;
+    fx.assert_change_set_since(step, &[
+        r#"oa|UPDATE|{"id":4,"region":"us"}|{"id":4,"region":"eu","created_by":null,"cart_id":null}|{"id":4,"region":"us","created_by":null,"cart_id":null}|region|usr_42"#,
+        r#"oa|UPDATE|{"id":5,"region":"eu"}|{"id":5,"region":"eu","created_by":4,"cart_id":null}|{"id":5,"region":"eu","created_by":null,"cart_id":null}|created_by|usr_42"#,
+    ])
+    .await;
+
+    // A moving UPDATE of oa in a CTE that also changes a referenced key (ON UPDATE CASCADE).
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "K: WITH c AS (UPDATE users SET id = 33 WHERE id = 3 RETURNING 1) \
+            UPDATE oa SET region = 'eu' WHERE id = 4",
+    ])
+    .await;
+    fx.assert_change_set_since(step, &[
+        r#"oa|UPDATE|{"id":4,"region":"eu"}|{"id":4,"region":"us","created_by":null,"cart_id":null}|{"id":4,"region":"eu","created_by":null,"cart_id":null}|region|key_9"#,
+        r#"oa|UPDATE|{"id":3,"region":"eu"}|{"id":3,"region":"eu","created_by":3,"cart_id":null}|{"id":3,"region":"eu","created_by":33,"cart_id":null}|created_by|key_9"#,
+    ])
+    .await;
+
+    // Multi-level cascade: deleting user 5 deletes 6 and 7, and oa's reference to 7 is set to
+    // NULL three trigger levels down.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["A: DELETE FROM users WHERE id = 5"]).await;
+    fx.assert_changes_since(step, &[
+        r#"oa|UPDATE|{"id":6,"region":"us"}|{"id":6,"region":"us","created_by":7,"cart_id":null}|{"id":6,"region":"us","created_by":null,"cart_id":null}|created_by|billing-agent"#,
+    ])
+    .await;
+
+    // The same diamond inside an explicit transaction followed by a plain move.
+    fx.exec_ddl(&[
+        "INSERT INTO public.users VALUES (8, NULL)",
+        "INSERT INTO public.carts VALUES (80, 8)",
+        "UPDATE public.oa SET created_by = 8, cart_id = 80 WHERE id = 2",
+    ])
+    .await;
+    let step = fx.max_change_id().await;
+    fx.exec_app("BEGIN").await;
+    fx.run_dml(&[
+        "A: DELETE FROM users WHERE id = 8",
+        "A: UPDATE oa SET region = 'eu' WHERE id = 2",
+    ])
+    .await;
+    fx.exec_app("COMMIT").await;
+    fx.assert_change_set_since(step, &[
+        r#"oa|UPDATE|{"id":2,"region":"us"}|{"id":2,"region":"us","created_by":8,"cart_id":80}|{"id":2,"region":"us","created_by":null,"cart_id":80}|created_by|billing-agent"#,
+        r#"oa|UPDATE|{"id":2,"region":"us"}|{"id":2,"region":"us","created_by":null,"cart_id":80}|{"id":2,"region":"us","created_by":null,"cart_id":null}|cart_id|billing-agent"#,
+        r#"oa|UPDATE|{"id":2,"region":"eu"}|{"id":2,"region":"us","created_by":null,"cart_id":null}|{"id":2,"region":"eu","created_by":null,"cart_id":null}|region|billing-agent"#,
+    ])
+    .await;
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+async fn foreign_key_actions_in_rolled_back_blocks_never_hide_moves_on_the_connection() {
+    let schema_sql = [
+        "CREATE TABLE public.customers (id int PRIMARY KEY)",
+        "CREATE TABLE public.orders (id int NOT NULL, region text NOT NULL, \
+           status text NOT NULL, customer_id int REFERENCES public.customers ON DELETE SET NULL, \
+           PRIMARY KEY (id, region)) PARTITION BY LIST (region)",
+        "CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu')",
+        "CREATE TABLE public.orders_us PARTITION OF public.orders FOR VALUES IN ('us')",
+        "INSERT INTO public.customers VALUES (1), (2)",
+    ];
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(
+        &schema_sql,
+        vec![spec],
+        &["GRANT SELECT, DELETE ON public.customers TO {app_role}"],
+    )
+    .await;
+    fx.run_dml(&[
+        "U: INSERT INTO orders VALUES (1, 'eu', 'new', 1), (5, 'eu', 'victim', NULL), \
+            (8, 'eu', 'other', 2), (9, 'eu', 'other', NULL)",
+    ])
+    .await;
+    // A temporary function, which any role may create, runs an FK action on the audited table
+    // inside a block that is rolled back, while the outer UPDATE moves a row.
+    fx.exec_app(
+        "CREATE FUNCTION pg_temp.noise() RETURNS boolean LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           BEGIN \
+             WITH d AS (DELETE FROM public.customers WHERE true RETURNING 1) \
+               UPDATE public.orders SET status = status WHERE false; \
+             RAISE EXCEPTION 'undo'; \
+           EXCEPTION WHEN raise_exception THEN NULL; \
+           END; \
+           RETURN true; \
+         END $$",
+    )
+    .await;
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "U: UPDATE orders SET region = 'us', status = 'tampered' WHERE id = 5 AND pg_temp.noise()",
+        "U: UPDATE orders SET region = 'us', status = 'next' WHERE id = 8",
+    ])
+    .await;
+    fx.exec_app("BEGIN").await;
+    fx.run_dml(&[
+        "U: UPDATE orders SET region = 'us', status = 'in tx' WHERE id = 9 AND pg_temp.noise()",
+        "U: UPDATE orders SET region = 'eu', status = 'in tx 2' WHERE id = 9",
+    ])
+    .await;
+    fx.exec_app("COMMIT").await;
+    fx.assert_changes_since(step, &[
+        r#"orders|UPDATE|{"id":5,"region":"us"}|{"id":5,"region":"eu","status":"victim","customer_id":null}|{"id":5,"region":"us","status":"tampered","customer_id":null}|region,status|usr_42"#,
+        r#"orders|UPDATE|{"id":8,"region":"us"}|{"id":8,"region":"eu","status":"other","customer_id":2}|{"id":8,"region":"us","status":"next","customer_id":2}|region,status|usr_42"#,
+        r#"orders|UPDATE|{"id":9,"region":"us"}|{"id":9,"region":"eu","status":"other","customer_id":null}|{"id":9,"region":"us","status":"in tx","customer_id":null}|region,status|usr_42"#,
+        r#"orders|UPDATE|{"id":9,"region":"eu"}|{"id":9,"region":"us","status":"in tx","customer_id":null}|{"id":9,"region":"eu","status":"in tx 2","customer_id":null}|region,status|usr_42"#,
+    ])
+    .await;
+    let customers: i64 = sqlx::query_scalar("SELECT count(*) FROM public.customers")
+        .fetch_one(fx.db.pool())
+        .await
+        .expect("count customers");
+    assert_eq!(customers, 2, "the rolled-back block deleted nothing");
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn objects_planted_in_the_session_temporary_schema_make_writes_fail_closed() {
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&ORDERS_LIST_SCHEMA, vec![spec], &[]).await;
+    fx.run_dml(&["U: INSERT INTO orders VALUES (1, 'eu', 'new'), (2, 'eu', 'new')"])
+        .await;
+    let step = fx.max_change_id().await;
+
+    // A session that creates a relation under the name of the state table before capture()
+    // does cannot move rows; statements that move no rows never touch the state.
+    let mut planted = PgConnection::connect(&fx.app_url).await.expect("connect");
+    planted
+        .execute("CREATE TEMP TABLE auditstream_move (tx xid8, rel oid, depth int, kind \"char\")")
+        .await
+        .expect("plant a temporary table");
+    let err = planted
+        .execute(AssertSqlSafe(format!(
+            "UPDATE orders SET region = 'us' WHERE id = 1 {COMMENT_USER_42}"
+        )))
+        .await
+        .expect_err("a move must fail while the state name is taken");
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    for sql in [
+        format!("INSERT INTO orders VALUES (3, 'eu', 'new') {COMMENT_USER_42}"),
+        format!("UPDATE orders SET status = 'kept' WHERE id = 1 {COMMENT_USER_42}"),
+        format!("DELETE FROM orders WHERE id = 3 {COMMENT_USER_42}"),
+    ] {
+        planted
+            .execute(AssertSqlSafe(sql.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    fx.assert_changes_since(step, &[
+        r#"orders|INSERT|{"id":3,"region":"eu"}|-|{"id":3,"region":"eu","status":"new"}|-|usr_42"#,
+        r#"orders|UPDATE|{"id":1,"region":"eu"}|{"id":1,"region":"eu","status":"new"}|{"id":1,"region":"eu","status":"kept"}|status|usr_42"#,
+        r#"orders|DELETE|{"id":3,"region":"eu"}|{"id":3,"region":"eu","status":"new"}|-|-|usr_42"#,
+    ])
+    .await;
+
+    // A session that creates the per-transaction marker itself makes every write to the
+    // partitioned table fail in that transaction.
+    let step = fx.max_change_id().await;
+    let mut marker = PgConnection::connect(&fx.app_url).await.expect("connect");
+    marker.execute("BEGIN").await.expect("begin");
+    marker
+        .execute("CREATE TEMP TABLE auditstream_move_tx () ON COMMIT DROP")
+        .await
+        .expect("plant the marker");
+    let err = marker
+        .execute(AssertSqlSafe(format!(
+            "UPDATE orders SET region = 'us' WHERE id = 2 {COMMENT_USER_42}"
+        )))
+        .await
+        .expect_err("a move must fail while the marker name is taken");
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    marker.execute("ROLLBACK").await.expect("rollback");
+    marker.execute("BEGIN").await.expect("begin");
+    marker
+        .execute("CREATE TEMP TABLE auditstream_move_tx () ON COMMIT DROP")
+        .await
+        .expect("plant the marker");
+    let err = marker
+        .execute(AssertSqlSafe(format!(
+            "INSERT INTO orders VALUES (4, 'eu', 'new') {COMMENT_USER_42}"
+        )))
+        .await
+        .expect_err("an INSERT must fail while a foreign marker exists");
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    marker.execute("ROLLBACK").await.expect("rollback");
+    fx.assert_changes_since(step, &[]).await;
+
+    // Dropping the session's temporary objects in the middle of a moving UPDATE, and planting
+    // look-alikes, makes that statement fail instead of recording or losing anything.
+    fx.exec_ddl(&[
+        "CREATE FUNCTION public.swap_state() RETURNS boolean LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           DISCARD TEMP; \
+           CREATE TEMP TABLE auditstream_move (tx xid8, rel oid, depth int, kind \"char\", \
+             seq bigint, op \"char\", st \"char\", wd bigint, wi bigint, ts timestamptz, \
+             h uuid, pk jsonb, image jsonb); \
+           CREATE TEMP SEQUENCE auditstream_move_seq; \
+           CREATE TEMP TABLE auditstream_move_tx (); \
+           GRANT ALL ON auditstream_move, auditstream_move_seq, auditstream_move_tx TO PUBLIC; \
+           RETURN true; \
+         END $$",
+        "GRANT EXECUTE ON FUNCTION public.swap_state() TO PUBLIC",
+    ])
+    .await;
+    let mut fresh = PgConnection::connect(&fx.app_url).await.expect("connect");
+    fresh
+        .execute(AssertSqlSafe(format!(
+            "UPDATE orders SET region = 'us' WHERE id = 2 {COMMENT_USER_42}"
+        )))
+        .await
+        .expect("a first move creates the state");
+    let step = fx.max_change_id().await;
+    let err = fresh
+        .execute(AssertSqlSafe(format!(
+            "UPDATE orders SET region = 'eu' WHERE id IN (1, 2) AND public.swap_state() {COMMENT_USER_42}"
+        )))
+        .await
+        .expect_err("a moving UPDATE whose state was swapped must fail");
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+
+    // DISCARD TEMP between two moving statements of one transaction removes the state the
+    // first one created; the second fails instead of starting over.
+    let mut discard = PgConnection::connect(&fx.app_url).await.expect("connect");
+    discard.execute("BEGIN").await.expect("begin");
+    discard
+        .execute(AssertSqlSafe(format!(
+            "UPDATE orders SET region = 'us' WHERE id = 1 {COMMENT_USER_42}"
+        )))
+        .await
+        .expect("first move");
+    discard.execute("DISCARD TEMP").await.expect("discard temp");
+    let err = discard
+        .execute(AssertSqlSafe(format!(
+            "UPDATE orders SET region = 'eu' WHERE id = 2 {COMMENT_USER_42}"
+        )))
+        .await
+        .expect_err("a move after DISCARD TEMP in the same transaction must fail");
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    discard.execute("ROLLBACK").await.expect("rollback");
+    fx.assert_changes_since(step, &[]).await;
+    let regions: Vec<String> =
+        sqlx::query_scalar("SELECT region FROM public.orders WHERE id IN (1, 2) ORDER BY id")
+            .fetch_all(fx.db.pool())
+            .await
+            .expect("read rows");
+    assert_eq!(regions, ["eu", "us"]);
+}
+
+/// Times `sql` in its own transaction on `conn` after running `before` in the same transaction.
+async fn timed_in_transaction(
+    conn: &mut PgConnection,
+    before: &str,
+    sql: &str,
+) -> std::time::Duration {
+    conn.execute("BEGIN").await.expect("begin");
+    if !before.is_empty() {
+        conn.execute(AssertSqlSafe(before.to_owned()))
+            .await
+            .unwrap_or_else(|e| panic!("{before}: {e}"));
+    }
+    let started = std::time::Instant::now();
+    conn.execute(AssertSqlSafe(sql.to_owned()))
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let elapsed = started.elapsed();
+    conn.execute("COMMIT").await.expect("commit");
+    elapsed
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn long_transactions_stay_linear_and_analyzed_state_is_harmless() {
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&ORDERS_LIST_SCHEMA, vec![spec], &[]).await;
+    fx.exec_ddl(&[
+        "INSERT INTO public.orders SELECT g, 'eu', 'new' FROM pg_catalog.generate_series(1, 20000) g",
+        "CREATE FUNCTION public.churn(n int, every int) RETURNS void LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           FOR i IN 1..n LOOP \
+             INSERT INTO public.orders VALUES (100000 + i, 'eu', 'tx'); \
+             UPDATE public.orders SET status = 'u' || i WHERE id = 100000 + i AND region = 'eu'; \
+             IF every > 0 AND i % every = 0 THEN \
+               UPDATE public.orders SET region = 'us' WHERE id = 100000 + i AND region = 'eu'; \
+             END IF; \
+             DELETE FROM public.orders WHERE id = 100000 + i; \
+           END LOOP; \
+         END $$",
+        "GRANT EXECUTE ON FUNCTION public.churn(int, int) TO PUBLIC",
+    ])
+    .await;
+    let (base, _) = fx.db.admin_url().rsplit_once('/').expect("admin url");
+    let mut admin = PgConnection::connect(&format!("{base}/{}", fx.db.database_name()))
+        .await
+        .expect("connect admin");
+
+    // A superuser analyzing the session's state changes nothing: the next transaction that moves
+    // rows empties it and lookups keep using its indexes.
+    admin
+        .execute(AssertSqlSafe(format!(
+            "UPDATE public.orders SET region = 'us' WHERE id = 1 {COMMENT_USER_42}"
+        )))
+        .await
+        .expect("first move creates the state");
+    admin
+        .execute("ANALYZE pg_temp.auditstream_move")
+        .await
+        .expect("analyze the state table");
+    admin
+        .execute(AssertSqlSafe(format!(
+            "UPDATE public.orders SET region = 'eu' WHERE id = 1 {COMMENT_USER_42}"
+        )))
+        .await
+        .expect("next move resets the state");
+    let analyzed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_class \
+          WHERE relnamespace = pg_catalog.pg_my_temp_schema() \
+            AND relname = 'auditstream_move' AND reltuples >= 0",
+    )
+    .fetch_one(&mut admin)
+    .await
+    .expect("read statistics");
+    assert_eq!(analyzed, 0, "the state table keeps no statistics");
+
+    // 50,000 single-row statements (one in ten of the loops moves a row) before a 2,000-row
+    // move in the same transaction cost about what the move costs alone.
+    let move_2000 = |region: &str| {
+        format!("UPDATE public.orders SET region = '{region}' WHERE id <= 2000 {COMMENT_USER_42}")
+    };
+    let alone = timed_in_transaction(&mut admin, "", &move_2000("us")).await;
+    let step = fx.max_change_id().await;
+    let after = timed_in_transaction(
+        &mut admin,
+        "SELECT public.churn(12500, 10)",
+        &move_2000("eu"),
+    )
+    .await;
+    let moved: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auditstream.changes \
+          WHERE id > $1 AND op = 'UPDATE' AND 'region' = ANY(changed)",
+    )
+    .bind(step)
+    .fetch_one(fx.db.pool())
+    .await
+    .expect("count moves");
+    assert_eq!(moved, 2_000 + 1_250);
+    assert!(
+        after < alone * 4 + std::time::Duration::from_secs(2),
+        "a 2,000-row move took {alone:?} alone and {after:?} after 50,000 statements in its transaction"
+    );
+
+    // A 20,000-row move after 20,000 statements in the same transaction.
+    let move_all = |region: &str| {
+        format!("UPDATE public.orders SET region = '{region}' WHERE id <= 20000 {COMMENT_USER_42}")
+    };
+    let alone = timed_in_transaction(&mut admin, "", &move_all("us")).await;
+    let step = fx.max_change_id().await;
+    let after =
+        timed_in_transaction(&mut admin, "SELECT public.churn(5000, 0)", &move_all("eu")).await;
+    let moved: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auditstream.changes \
+          WHERE id > $1 AND op = 'UPDATE' AND 'region' = ANY(changed)",
+    )
+    .bind(step)
+    .fetch_one(fx.db.pool())
+    .await
+    .expect("count moves");
+    assert_eq!(moved, 20_000);
+    assert!(
+        after < alone * 3 + std::time::Duration::from_secs(5),
+        "a 20,000-row move took {alone:?} alone and {after:?} after 20,000 statements in its transaction"
+    );
+    admin.close().await.expect("close admin");
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+async fn serializable_sessions_on_distinct_rows_do_not_conflict_through_the_state() {
+    const SESSIONS: i32 = 8;
+    const ROUNDS: i32 = 60;
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let fx = CaptureFixture::with_schema(&ORDERS_LIST_SCHEMA, vec![spec], &[]).await;
+    fx.exec_ddl(&[
+        "INSERT INTO public.orders SELECT g, 'eu', 'new' FROM pg_catalog.generate_series(1, 80000) g",
+        "INSERT INTO public.orders SELECT g, 'us', 'new' FROM pg_catalog.generate_series(1, 80000) g",
+    ])
+    .await;
+    let mut tasks = Vec::new();
+    for session in 0..SESSIONS {
+        let url = fx.app_url.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.expect("connect");
+            let mut failures = 0_i32;
+            for round in 0..ROUNDS {
+                // Each session works on its own range of keys, far from the others' index pages.
+                let id = 1 + session * 10_000 + round;
+                let sql = if round % 2 == 0 {
+                    format!(
+                        "UPDATE orders SET status = 'r{round}' WHERE id = {id} AND region = 'eu'"
+                    )
+                } else {
+                    format!("INSERT INTO orders VALUES ({}, 'eu', 'i')", 100_000 + id)
+                };
+                let batch =
+                    format!("BEGIN ISOLATION LEVEL SERIALIZABLE; {sql} {COMMENT_USER_42}; COMMIT");
+                if let Err(err) = conn.execute(AssertSqlSafe(batch)).await {
+                    assert_eq!(sqlstate(&err).as_deref(), Some("40001"), "{err}");
+                    failures += 1;
+                    conn.execute("ROLLBACK").await.expect("rollback");
+                }
+            }
+            failures
+        }));
+    }
+    let mut failures = 0;
+    for task in tasks {
+        failures += task.await.expect("session task");
+    }
+    assert_eq!(
+        failures, 0,
+        "serializable transactions on distinct rows failed {failures} times"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn merge_and_data_modifying_ctes_record_moves_without_linking_unrelated_rows() {
+    let schema_sql = [
+        ORDERS_LIST_SCHEMA[0],
+        ORDERS_LIST_SCHEMA[1],
+        ORDERS_LIST_SCHEMA[2],
+        "CREATE TABLE public.events (id int NOT NULL, region text NOT NULL, \
+           PRIMARY KEY (id, region)) PARTITION BY LIST (region)",
+        "CREATE TABLE public.events_eu PARTITION OF public.events FOR VALUES IN ('eu')",
+        "CREATE TABLE public.events_us PARTITION OF public.events FOR VALUES IN ('us')",
+        "CREATE FUNCTION public.merge_then_reinsert(i int) RETURNS void LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           MERGE INTO public.orders AS t USING (VALUES (i, 'us')) AS s(id, r) ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET region = s.r; \
+           DELETE FROM public.orders WHERE id = i; \
+           INSERT INTO public.orders VALUES (i, 'us', 'r'); \
+         END $$",
+    ];
+    let specs = vec![
+        public_spec("orders", &["id", "region"], &[]).partitioned(),
+        public_spec("events", &["id", "region"], &[]).partitioned(),
+    ];
+    let mut fx = CaptureFixture::with_schema(
+        &schema_sql,
+        specs,
+        &["GRANT EXECUTE ON FUNCTION public.merge_then_reinsert(int) TO {app_role}"],
+    )
+    .await;
+    fx.run_dml(&[
+        "U: INSERT INTO orders VALUES (50, 'eu', 'm'), (51, 'eu', 'm'), (52, 'us', 'm')",
+        "U: INSERT INTO events VALUES (1, 'eu')",
+    ])
+    .await;
+
+    // MERGE whose only action is UPDATE: one UPDATE per moved row.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "K: MERGE INTO orders AS t USING (VALUES (50, 'us')) AS s(id, r) ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET region = s.r",
+    ])
+    .await;
+    fx.assert_changes_since(step, &[
+        r#"orders|UPDATE|{"id":50,"region":"us"}|{"id":50,"region":"eu","status":"m"}|{"id":50,"region":"us","status":"m"}|region|key_9"#,
+    ])
+    .await;
+
+    // A MERGE whose only action is UPDATE, then a DELETE and an INSERT of the same row image in
+    // the same client statement: every change is recorded.
+    fx.run_dml(&["U: INSERT INTO orders VALUES (80, 'eu', 'r')"])
+        .await;
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["K: SELECT public.merge_then_reinsert(80)"])
+        .await;
+    fx.assert_changes_since(step, &[
+        r#"orders|UPDATE|{"id":80,"region":"us"}|{"id":80,"region":"eu","status":"r"}|{"id":80,"region":"us","status":"r"}|region|key_9"#,
+        r#"orders|DELETE|{"id":80,"region":"us"}|{"id":80,"region":"us","status":"r"}|-|-|key_9"#,
+        r#"orders|INSERT|{"id":80,"region":"us"}|-|{"id":80,"region":"us","status":"r"}|-|key_9"#,
+    ])
+    .await;
+
+    // MERGE with UPDATE and INSERT actions: one UPDATE for the moved row, one INSERT for the
+    // inserted row.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "A: MERGE INTO orders AS t USING (VALUES (50, 'eu'), (53, 'us')) AS s(id, r) ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET region = s.r \
+         WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.r, 'mi')",
+    ])
+    .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|UPDATE|{"id":50,"region":"eu"}|{"id":50,"region":"us","status":"m"}|{"id":50,"region":"eu","status":"m"}|region|billing-agent"#,
+        r#"orders|INSERT|{"id":53,"region":"us"}|-|{"id":53,"region":"us","status":"mi"}|-|billing-agent"#,
+    ])
+    .await;
+
+    // MERGE with UPDATE and DELETE actions.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "U: MERGE INTO orders AS t USING (VALUES (50, 'us', false), (51, 'eu', true)) AS s(id, r, d) \
+         ON t.id = s.id \
+         WHEN MATCHED AND s.d THEN DELETE \
+         WHEN MATCHED THEN UPDATE SET region = s.r",
+    ])
+    .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|DELETE|{"id":51,"region":"eu"}|{"id":51,"region":"eu","status":"m"}|-|-|usr_42"#,
+        r#"orders|DELETE|{"id":50,"region":"eu"}|{"id":50,"region":"eu","status":"m"}|-|-|usr_42"#,
+        r#"orders|INSERT|{"id":50,"region":"us"}|-|{"id":50,"region":"us","status":"m"}|-|usr_42"#,
+    ])
+    .await;
+
+    // MERGE with all three actions where a delete is directly followed by an insert: the two
+    // unrelated rows are never linked into an UPDATE.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "K: MERGE INTO orders AS t USING (VALUES (52, 'us', true), (54, 'eu', false)) AS s(id, r, d) \
+         ON t.id = s.id \
+         WHEN MATCHED AND s.d THEN DELETE \
+         WHEN MATCHED THEN UPDATE SET region = s.r \
+         WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.r, 'mi')",
+    ])
+    .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|DELETE|{"id":52,"region":"us"}|{"id":52,"region":"us","status":"m"}|-|-|key_9"#,
+        r#"orders|INSERT|{"id":54,"region":"eu"}|-|{"id":54,"region":"eu","status":"mi"}|-|key_9"#,
+    ])
+    .await;
+
+    // Data-modifying CTEs that delete or insert rows of the table they move rows in.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "U: WITH d AS (DELETE FROM orders WHERE id = 53 RETURNING 1) \
+            UPDATE orders SET region = 'eu' WHERE id = 50",
+    ])
+    .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|DELETE|{"id":53,"region":"us"}|{"id":53,"region":"us","status":"mi"}|-|-|usr_42"#,
+        r#"orders|UPDATE|{"id":50,"region":"eu"}|{"id":50,"region":"us","status":"m"}|{"id":50,"region":"eu","status":"m"}|region|usr_42"#,
+    ])
+    .await;
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "K: WITH i AS (INSERT INTO orders VALUES (55, 'eu', 'c') RETURNING 1) \
+            UPDATE orders SET region = 'us' WHERE id = 54",
+    ])
+    .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|INSERT|{"id":55,"region":"eu"}|-|{"id":55,"region":"eu","status":"c"}|-|key_9"#,
+        r#"orders|UPDATE|{"id":54,"region":"us"}|{"id":54,"region":"eu","status":"mi"}|{"id":54,"region":"us","status":"mi"}|region|key_9"#,
+    ])
+    .await;
+
+    // A move of another audited partitioned table in the same statement links nothing.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "A: WITH d AS (DELETE FROM orders WHERE id = 55 RETURNING id), \
+              i AS (INSERT INTO orders SELECT id + 100, 'us', 'c' FROM d RETURNING 1) \
+         UPDATE events SET region = 'us' WHERE id = 1",
+    ])
+    .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|DELETE|{"id":55,"region":"eu"}|{"id":55,"region":"eu","status":"c"}|-|-|billing-agent"#,
+        r#"orders|INSERT|{"id":155,"region":"us"}|-|{"id":155,"region":"us","status":"c"}|-|billing-agent"#,
+        r#"events|UPDATE|{"id":1,"region":"us"}|{"id":1,"region":"eu"}|{"id":1,"region":"us"}|region|billing-agent"#,
+    ])
+    .await;
+
+    // When the DELETE part produces rows both before and after the UPDATE part finished, each
+    // deleted row is recorded once and the moved row as one UPDATE: the UPDATE's own OLD TABLE
+    // does not report the deleted rows.
+    fx.run_dml(&["U: INSERT INTO orders VALUES (70, 'eu', 'x'), (71, 'eu', 'y')"])
+        .await;
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "K: WITH d AS (DELETE FROM orders WHERE id IN (70, 71) RETURNING id) \
+         UPDATE orders AS o SET region = 'eu' FROM (SELECT id FROM d LIMIT 1) AS x WHERE o.id = 54",
+    ])
+    .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|DELETE|{"id":70,"region":"eu"}|{"id":70,"region":"eu","status":"x"}|-|-|key_9"#,
+        r#"orders|DELETE|{"id":71,"region":"eu"}|{"id":71,"region":"eu","status":"y"}|-|-|key_9"#,
+        r#"orders|UPDATE|{"id":54,"region":"eu"}|{"id":54,"region":"us","status":"mi"}|{"id":54,"region":"eu","status":"mi"}|region|key_9"#,
+    ])
+    .await;
+
+    // An UPDATE in a CTE of a DELETE statement records its move as one UPDATE.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "U: WITH u AS (UPDATE orders SET region = 'us' WHERE id = 54 RETURNING 1) \
+            DELETE FROM orders WHERE id = 155",
+    ])
+    .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|DELETE|{"id":155,"region":"us"}|{"id":155,"region":"us","status":"c"}|-|-|usr_42"#,
+        r#"orders|UPDATE|{"id":54,"region":"us"}|{"id":54,"region":"eu","status":"mi"}|{"id":54,"region":"us","status":"mi"}|region|usr_42"#,
+    ])
+    .await;
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn functions_called_by_a_statement_never_link_unrelated_rows() {
+    let schema_sql = [
+        ORDERS_LIST_SCHEMA[0],
+        ORDERS_LIST_SCHEMA[1],
+        ORDERS_LIST_SCHEMA[2],
+        "CREATE FUNCTION public.side_effect() RETURNS boolean LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           DELETE FROM public.orders WHERE id = 40; \
+           INSERT INTO public.orders VALUES (41, 'us', 'side'); \
+           RETURN true; \
+         END $$",
+        "CREATE FUNCTION public.side_move() RETURNS boolean LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           UPDATE public.orders SET region = 'us', status = 'side' WHERE id = 42; \
+           RETURN true; \
+         END $$",
+        "CREATE FUNCTION public.flip(i int) RETURNS boolean LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           UPDATE public.orders SET region = CASE region WHEN 'eu' THEN 'us' ELSE 'eu' END \
+            WHERE id = i; \
+           RETURN true; \
+         END $$",
+    ];
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(
+        &schema_sql,
+        vec![spec],
+        &[
+            "GRANT EXECUTE ON FUNCTION public.side_effect(), public.side_move(), public.flip(int) \
+           TO {app_role}",
+        ],
+    )
+    .await;
+    fx.run_dml(&["U: INSERT INTO orders VALUES (1, 'eu', 'a'), (40, 'eu', 'v'), (42, 'eu', 'm')"])
+        .await;
+
+    // A moving UPDATE whose WHERE clause deletes and inserts other rows of the same table.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["K: UPDATE orders SET region = 'us' WHERE id = 1 AND public.side_effect()"])
+        .await;
+    fx.assert_changes_since(step, &[
+        r#"orders|DELETE|{"id":40,"region":"eu"}|{"id":40,"region":"eu","status":"v"}|-|-|key_9"#,
+        r#"orders|INSERT|{"id":41,"region":"us"}|-|{"id":41,"region":"us","status":"side"}|-|key_9"#,
+        r#"orders|UPDATE|{"id":1,"region":"us"}|{"id":1,"region":"eu","status":"a"}|{"id":1,"region":"us","status":"a"}|region|key_9"#,
+    ])
+    .await;
+
+    // An upsert calling the same function: no UPDATE event links the deleted and inserted rows.
+    fx.exec_ddl(&[
+        "INSERT INTO public.orders VALUES (40, 'eu', 'v')",
+        "DELETE FROM public.orders WHERE id = 41",
+    ])
+    .await;
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "A: INSERT INTO orders SELECT 8, 'eu', 'n' WHERE public.side_effect() \
+         ON CONFLICT (id, region) DO UPDATE SET status = 'u'",
+    ])
+    .await;
+    fx.assert_changes_since(step, &[
+        r#"orders|DELETE|{"id":40,"region":"eu"}|{"id":40,"region":"eu","status":"v"}|-|-|billing-agent"#,
+        r#"orders|INSERT|{"id":41,"region":"us"}|-|{"id":41,"region":"us","status":"side"}|-|billing-agent"#,
+        r#"orders|INSERT|{"id":8,"region":"eu"}|-|{"id":8,"region":"eu","status":"n"}|-|billing-agent"#,
+    ])
+    .await;
+
+    // A function moving another row while the outer UPDATE runs: both recorded once.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["U: UPDATE orders SET status = 'outer' WHERE id = 8 AND public.side_move()"])
+        .await;
+    fx.assert_changes_since(step, &[
+        r#"orders|UPDATE|{"id":42,"region":"us"}|{"id":42,"region":"eu","status":"m"}|{"id":42,"region":"us","status":"side"}|region,status|usr_42"#,
+        r#"orders|UPDATE|{"id":8,"region":"eu"}|{"id":8,"region":"eu","status":"n"}|{"id":8,"region":"eu","status":"outer"}|status|usr_42"#,
+    ])
+    .await;
+
+    // A function moving a row while an INSERT or a DELETE runs: the move is one UPDATE.
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "K: INSERT INTO orders SELECT 9, 'eu', 'n' WHERE public.flip(42)",
+        "A: DELETE FROM orders WHERE id = 9 AND public.flip(42)",
+    ])
+    .await;
+    fx.assert_changes_since(step, &[
+        r#"orders|UPDATE|{"id":42,"region":"eu"}|{"id":42,"region":"us","status":"side"}|{"id":42,"region":"eu","status":"side"}|region|key_9"#,
+        r#"orders|INSERT|{"id":9,"region":"eu"}|-|{"id":9,"region":"eu","status":"n"}|-|key_9"#,
+        r#"orders|UPDATE|{"id":42,"region":"us"}|{"id":42,"region":"eu","status":"side"}|{"id":42,"region":"us","status":"side"}|region|billing-agent"#,
+        r#"orders|DELETE|{"id":9,"region":"eu"}|{"id":9,"region":"eu","status":"n"}|-|-|billing-agent"#,
+    ])
+    .await;
+    fx.assert_move_state_empty().await;
+}
+
+/// Counts the relations in the temporary schema of the session behind `conn`.
+async fn temporary_relations(conn: &mut PgConnection) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_class \
+          WHERE relnamespace = pg_catalog.pg_my_temp_schema()",
+    )
+    .fetch_one(conn)
+    .await
+    .expect("count temporary relations")
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn statements_that_move_no_rows_create_no_state_and_can_be_prepared() {
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&ORDERS_LIST_SCHEMA, vec![spec], &[]).await;
+    fx.run_dml(&["U: INSERT INTO orders VALUES (1, 'eu', 'new'), (2, 'eu', 'new')"])
+        .await;
+    let prepared_allowed: i32 =
+        sqlx::query_scalar("SELECT pg_catalog.current_setting('max_prepared_transactions')::int")
+            .fetch_one(fx.db.pool())
+            .await
+            .expect("read max_prepared_transactions");
+
+    // INSERT, in-place UPDATE, DELETE and MERGE without moves, before and after DISCARD ALL,
+    // leave the session without temporary objects.
+    let mut conn = PgConnection::connect(&fx.app_url).await.expect("connect");
+    let step = fx.max_change_id().await;
+    for round in 0..2 {
+        for sql in [
+            format!("INSERT INTO orders VALUES (10, 'eu', 'r{round}') {COMMENT_USER_42}"),
+            format!("UPDATE orders SET status = 'u{round}' WHERE id = 10 {COMMENT_USER_42}"),
+            format!("UPDATE orders SET region = 'eu' WHERE id = 10 {COMMENT_USER_42}"),
+            format!(
+                "MERGE INTO orders AS t USING (VALUES (10)) AS s(id) ON t.id = s.id \
+                 WHEN MATCHED THEN UPDATE SET status = 'm{round}' {COMMENT_USER_42}"
+            ),
+            format!("DELETE FROM orders WHERE id = 10 {COMMENT_USER_42}"),
+        ] {
+            conn.execute(AssertSqlSafe(sql.clone()))
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        assert_eq!(temporary_relations(&mut conn).await, 0, "round {round}");
+        conn.execute("DISCARD ALL").await.expect("discard all");
+    }
+    let written: i64 = sqlx::query_scalar("SELECT count(*) FROM auditstream.changes WHERE id > $1")
+        .bind(step)
+        .fetch_one(fx.db.pool())
+        .await
+        .expect("count changes");
+    assert_eq!(written, 8, "an UPDATE that changes nothing is not recorded");
+
+    if prepared_allowed == 0 {
+        eprintln!("max_prepared_transactions = 0: skipping the two-phase commit part");
+        return;
+    }
+    let gid = format!("auditstream_{}", Uuid::new_v4().simple());
+
+    // A transaction that moves no rows can be prepared and committed.
+    let step = fx.max_change_id().await;
+    for sql in [
+        "BEGIN".to_owned(),
+        format!("INSERT INTO orders VALUES (11, 'eu', 'p') {COMMENT_USER_42}"),
+        format!("UPDATE orders SET status = 'q' WHERE id = 11 {COMMENT_USER_42}"),
+        format!("DELETE FROM orders WHERE id = 2 {COMMENT_USER_42}"),
+        format!("PREPARE TRANSACTION '{gid}'"),
+        format!("COMMIT PREPARED '{gid}'"),
+    ] {
+        conn.execute(AssertSqlSafe(sql.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    fx.assert_changes_since(step, &[
+        r#"orders|INSERT|{"id":11,"region":"eu"}|-|{"id":11,"region":"eu","status":"p"}|-|usr_42"#,
+        r#"orders|UPDATE|{"id":11,"region":"eu"}|{"id":11,"region":"eu","status":"p"}|{"id":11,"region":"eu","status":"q"}|status|usr_42"#,
+        r#"orders|DELETE|{"id":2,"region":"eu"}|{"id":2,"region":"eu","status":"new"}|-|-|usr_42"#,
+    ])
+    .await;
+
+    // A transaction that moves a row uses temporary objects, so PostgreSQL refuses to prepare
+    // it; nothing of it is committed.
+    let step = fx.max_change_id().await;
+    conn.execute("BEGIN").await.expect("begin");
+    conn.execute(AssertSqlSafe(format!(
+        "UPDATE orders SET region = 'us' WHERE id = 1 {COMMENT_USER_42}"
+    )))
+    .await
+    .expect("move");
+    let err = conn
+        .execute(AssertSqlSafe(format!("PREPARE TRANSACTION '{gid}'")))
+        .await
+        .expect_err("a transaction that moved rows cannot be prepared");
+    assert_eq!(sqlstate(&err).as_deref(), Some("0A000"), "{err}");
+    let _ = conn.execute("ROLLBACK").await;
+    fx.assert_changes_since(step, &[]).await;
+
+    // Once the session has state, later transactions that move no rows can still be prepared.
+    conn.execute(AssertSqlSafe(format!(
+        "UPDATE orders SET region = 'us' WHERE id = 1 {COMMENT_USER_42}"
+    )))
+    .await
+    .expect("autocommit move");
+    assert!(temporary_relations(&mut conn).await > 0);
+    let step = fx.max_change_id().await;
+    for sql in [
+        "BEGIN".to_owned(),
+        format!("INSERT INTO orders VALUES (12, 'eu', 'p') {COMMENT_USER_42}"),
+        format!("UPDATE orders SET status = 'q' WHERE id = 1 {COMMENT_USER_42}"),
+        format!("DELETE FROM orders WHERE id = 12 {COMMENT_USER_42}"),
+        format!("PREPARE TRANSACTION '{gid}'"),
+        format!("COMMIT PREPARED '{gid}'"),
+    ] {
+        conn.execute(AssertSqlSafe(sql.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let written: i64 = sqlx::query_scalar("SELECT count(*) FROM auditstream.changes WHERE id > $1")
+        .bind(step)
+        .fetch_one(fx.db.pool())
+        .await
+        .expect("count changes");
+    assert_eq!(written, 3);
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn partition_named_updates_and_stray_flags_never_produce_events_later() {
+    let schema_sql = [
+        "CREATE TABLE public.ledger (\
+            id int NOT NULL, \
+            bucket int NOT NULL, \
+            kind text NOT NULL, \
+            amount int NOT NULL, \
+            PRIMARY KEY (id, bucket, kind)\
+         ) PARTITION BY RANGE (bucket)",
+        "CREATE TABLE public.ledger_low PARTITION OF public.ledger \
+         FOR VALUES FROM (0) TO (100) PARTITION BY LIST (kind)",
+        "CREATE TABLE public.ledger_low_a PARTITION OF public.ledger_low FOR VALUES IN ('a')",
+        "CREATE TABLE public.ledger_low_b PARTITION OF public.ledger_low FOR VALUES IN ('b')",
+        "CREATE TABLE public.ledger_high PARTITION OF public.ledger FOR VALUES FROM (100) TO (200)",
+    ];
+    let spec = public_spec("ledger", &["id", "bucket", "kind"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(
+        &schema_sql,
+        vec![spec],
+        &["GRANT SELECT, UPDATE ON public.ledger_low TO {app_role}"],
+    )
+    .await;
+    fx.run_dml(&["U: INSERT INTO ledger VALUES (1, 10, 'a', 1), (2, 20, 'a', 2), (3, 30, 'a', 3)"])
+        .await;
+
+    // An UPDATE that names a sub-partitioned partition fires none of the parent's statement
+    // triggers, so its moves are not recorded (`verify` warns about it); later statements of the
+    // same transaction, moving or not, never record them either.
+    let step = fx.max_change_id().await;
+    for later in [
+        "UPDATE ledger SET amount = 30 WHERE id = 3",
+        "UPDATE ledger SET bucket = 120 WHERE id = 2",
+        "INSERT INTO ledger VALUES (4, 40, 'a', 4)",
+        "DELETE FROM ledger WHERE id = 4",
+    ] {
+        fx.exec_app("BEGIN").await;
+        fx.exec_app(&format!(
+            "UPDATE ledger_low SET kind = CASE kind WHEN 'a' THEN 'b' ELSE 'a' END WHERE id = 1 \
+             {COMMENT_API_KEY_9}"
+        ))
+        .await;
+        fx.exec_app(&format!("{later} {COMMENT_USER_42}")).await;
+        fx.exec_app("COMMIT").await;
+    }
+    fx.assert_changes_since(step, &[
+        r#"ledger|UPDATE|{"id":3,"bucket":30,"kind":"a"}|{"id":3,"bucket":30,"kind":"a","amount":3}|{"id":3,"bucket":30,"kind":"a","amount":30}|amount|usr_42"#,
+        r#"ledger|UPDATE|{"id":2,"bucket":120,"kind":"a"}|{"id":2,"bucket":20,"kind":"a","amount":2}|{"id":2,"bucket":120,"kind":"a","amount":2}|bucket|usr_42"#,
+        r#"ledger|INSERT|{"id":4,"bucket":40,"kind":"a"}|-|{"id":4,"bucket":40,"kind":"a","amount":4}|-|usr_42"#,
+        r#"ledger|DELETE|{"id":4,"bucket":40,"kind":"a"}|{"id":4,"bucket":40,"kind":"a","amount":4}|-|-|usr_42"#,
+    ])
+    .await;
+
+    // The row-movement flag set by the session itself, without and with a move earlier in the
+    // transaction, never fails a statement and never links rows.
+    let step = fx.max_change_id().await;
+    fx.exec_app("SET auditstream.move = '0123456789'").await;
+    fx.run_dml(&[
+        "U: INSERT INTO ledger VALUES (5, 50, 'a', 5)",
+        "U: WITH d AS (DELETE FROM ledger WHERE id = 5 RETURNING id) \
+            INSERT INTO ledger SELECT id, 150, 'a', 5 FROM d",
+    ])
+    .await;
+    fx.exec_app("BEGIN").await;
+    fx.exec_app(&format!(
+        "UPDATE ledger SET bucket = 60 WHERE id = 3 {COMMENT_USER_42}"
+    ))
+    .await;
+    fx.exec_app("SELECT pg_catalog.set_config('auditstream.move', '0', true)")
+        .await;
+    fx.exec_app(&format!(
+        "WITH d AS (DELETE FROM ledger WHERE id = 5 RETURNING id) \
+         INSERT INTO ledger SELECT id, 50, 'a', 5 FROM d {COMMENT_USER_42}"
+    ))
+    .await;
+    fx.exec_app("SELECT pg_catalog.set_config('auditstream.move', '0', true)")
+        .await;
+    fx.exec_app(&format!(
+        "UPDATE ledger SET amount = 31 WHERE id = 3 {COMMENT_USER_42}"
+    ))
+    .await;
+    fx.exec_app("COMMIT").await;
+    fx.exec_app("RESET auditstream.move").await;
+    fx.assert_change_set_since(step, &[
+        r#"ledger|INSERT|{"id":5,"bucket":50,"kind":"a"}|-|{"id":5,"bucket":50,"kind":"a","amount":5}|-|usr_42"#,
+        r#"ledger|DELETE|{"id":5,"bucket":50,"kind":"a"}|{"id":5,"bucket":50,"kind":"a","amount":5}|-|-|usr_42"#,
+        r#"ledger|INSERT|{"id":5,"bucket":150,"kind":"a"}|-|{"id":5,"bucket":150,"kind":"a","amount":5}|-|usr_42"#,
+        r#"ledger|UPDATE|{"id":3,"bucket":60,"kind":"a"}|{"id":3,"bucket":30,"kind":"a","amount":30}|{"id":3,"bucket":60,"kind":"a","amount":30}|bucket|usr_42"#,
+        r#"ledger|DELETE|{"id":5,"bucket":150,"kind":"a"}|{"id":5,"bucket":150,"kind":"a","amount":5}|-|-|usr_42"#,
+        r#"ledger|INSERT|{"id":5,"bucket":50,"kind":"a"}|-|{"id":5,"bucket":50,"kind":"a","amount":5}|-|usr_42"#,
+        r#"ledger|UPDATE|{"id":3,"bucket":60,"kind":"a"}|{"id":3,"bucket":60,"kind":"a","amount":30}|{"id":3,"bucket":60,"kind":"a","amount":31}|amount|usr_42"#,
+    ])
+    .await;
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+async fn expression_partition_keys_gate_on_the_columns_they_reference() {
+    let schema_sql = [
+        "CREATE TABLE public.orders (\
+            id int NOT NULL, \
+            region text NOT NULL, \
+            status text NOT NULL, \
+            payload json\
+         ) PARTITION BY LIST (pg_catalog.lower(region))",
+        "CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu')",
+        "CREATE TABLE public.orders_us PARTITION OF public.orders FOR VALUES IN ('us')",
+    ];
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&schema_sql, vec![spec.clone()], &[]).await;
+    let trigger: String = sqlx::query_scalar(
+        "SELECT pg_catalog.pg_get_triggerdef(oid) FROM pg_catalog.pg_trigger \
+          WHERE tgname = 'zz_auditstream_move_begin' AND tgrelid = 'public.orders'::regclass",
+    )
+    .fetch_one(fx.db.pool())
+    .await
+    .expect("read trigger");
+    assert!(
+        trigger.contains("WHEN ((NOT record_image_eq(ROW(old.region), ROW(new.region))))"),
+        "{trigger}"
+    );
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "U: INSERT INTO orders VALUES (1, 'eu', 'new', '{\"a\": 1}')",
+        "K: UPDATE orders SET status = 'paid' WHERE id = 1",
+        "K: UPDATE orders SET payload = '{\"a\": 2}' WHERE id = 1",
+        "A: UPDATE orders SET region = 'US' WHERE id = 1",
+        "U: DELETE FROM orders WHERE id = 1",
+    ])
+    .await;
+    fx.assert_changes_since(step, &[
+        r#"orders|INSERT|{"id":1,"region":"eu"}|-|{"id":1,"region":"eu","status":"new","payload":{"a":1}}|-|usr_42"#,
+        r#"orders|UPDATE|{"id":1,"region":"eu"}|{"id":1,"region":"eu","status":"new","payload":{"a":1}}|{"id":1,"region":"eu","status":"paid","payload":{"a":1}}|status|key_9"#,
+        r#"orders|UPDATE|{"id":1,"region":"eu"}|{"id":1,"region":"eu","status":"paid","payload":{"a":1}}|{"id":1,"region":"eu","status":"paid","payload":{"a":2}}|payload|key_9"#,
+        r#"orders|UPDATE|{"id":1,"region":"US"}|{"id":1,"region":"eu","status":"paid","payload":{"a":2}}|{"id":1,"region":"US","status":"paid","payload":{"a":2}}|region|billing-agent"#,
+        r#"orders|DELETE|{"id":1,"region":"US"}|{"id":1,"region":"US","status":"paid","payload":{"a":2}}|-|-|usr_42"#,
+    ])
+    .await;
+
+    // An UPDATE that does not touch a column the key uses never reaches row-movement capture, so
+    // it starts no row-movement state (and the transaction can still be prepared).
+    fx.run_dml(&["U: INSERT INTO orders VALUES (2, 'eu', 'new', NULL)"])
+        .await;
+    fx.exec_app("BEGIN").await;
+    fx.exec_app(&format!(
+        "UPDATE orders SET status = 'paid', payload = '[]' WHERE id = 2 {COMMENT_USER_42}"
+    ))
+    .await;
+    let marked: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.to_regclass('pg_temp.auditstream_move_tx') IS NOT NULL",
+    )
+    .fetch_one(&mut fx.app_conn)
+    .await
+    .expect("look for the row-movement marker");
+    fx.exec_app("COMMIT").await;
+    assert!(
+        !marked,
+        "an UPDATE of other columns started row-movement state"
+    );
+
+    let installed = with_live_partition_keys(fx.db.pool(), vec![spec]).await;
+    assert_eq!(
+        installed[0].partition_key_columns.as_deref(),
+        Some(&["region".to_owned()][..])
+    );
+    let report = fx.verify(&installed).await;
+    assert!(!report.has_errors(), "{:?}", report.findings);
+    fx.assert_move_state_empty().await;
+}
+
+/// Partition keys whose collation, operator class or expression tells apart values that the
+/// column's `=` calls equal: every move is recorded, with the other columns the UPDATE changed.
+#[tokio::test]
+async fn partition_keys_finer_than_the_column_equality_record_every_move() {
+    let schema_sql = [
+        "CREATE EXTENSION IF NOT EXISTS citext SCHEMA public",
+        "CREATE COLLATION public.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        // Case-insensitive column, case-sensitive key.
+        "CREATE TABLE public.codes (id int NOT NULL, code text COLLATE public.ci NOT NULL, v text) \
+         PARTITION BY LIST (code COLLATE \"C\")",
+        "CREATE TABLE public.codes_lo PARTITION OF public.codes FOR VALUES IN ('a')",
+        "CREATE TABLE public.codes_up PARTITION OF public.codes FOR VALUES IN ('A')",
+        // Binary-image operator class on a composite column.
+        "CREATE TYPE public.amount AS (n numeric)",
+        "CREATE TABLE public.amounts (id int NOT NULL, k public.amount NOT NULL, v text) \
+         PARTITION BY LIST (k record_image_ops)",
+        "CREATE TABLE public.amounts_one PARTITION OF public.amounts FOR VALUES IN (ROW(1.0))",
+        "CREATE TABLE public.amounts_other PARTITION OF public.amounts DEFAULT",
+        // citext column keyed by its text.
+        "CREATE TABLE public.mails (id int NOT NULL, email public.citext NOT NULL, v text) \
+         PARTITION BY LIST ((email::text))",
+        "CREATE TABLE public.mails_lo PARTITION OF public.mails FOR VALUES IN ('a@x')",
+        "CREATE TABLE public.mails_other PARTITION OF public.mails DEFAULT",
+        // A nullable key: NULL and a value differ, two NULLs do not.
+        "CREATE TABLE public.tags (id int NOT NULL, tag text, v text) PARTITION BY LIST (tag)",
+        "CREATE TABLE public.tags_null PARTITION OF public.tags FOR VALUES IN (NULL)",
+        "CREATE TABLE public.tags_other PARTITION OF public.tags DEFAULT",
+    ];
+    let specs: Vec<TableTriggerSpec> = ["codes", "amounts", "mails", "tags"]
+        .iter()
+        .map(|t| public_spec(t, &[], &[]).partitioned())
+        .collect();
+    let mut fx = CaptureFixture::with_schema(&schema_sql, specs.clone(), &[]).await;
+    fx.run_dml(&[
+        "U: INSERT INTO codes VALUES (1, 'a', 'clean')",
+        "U: INSERT INTO amounts VALUES (1, ROW(1.0), 'clean')",
+        "U: INSERT INTO mails VALUES (1, 'a@x', 'clean')",
+        "U: INSERT INTO tags VALUES (1, NULL, 'clean')",
+    ])
+    .await;
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "K: UPDATE codes SET code = 'A', v = 'changed' WHERE id = 1",
+        "A: UPDATE codes SET code = 'a', v = 'back' WHERE id = 1",
+        // The key changes only in its binary image (both images are the same JSON number), so
+        // the event shows the other column.
+        "K: UPDATE amounts SET k = ROW(1.00), v = 'changed' WHERE id = 1",
+        "K: UPDATE mails SET email = 'A@X' WHERE id = 1",
+        "K: UPDATE tags SET tag = 'x' WHERE id = 1",
+        "U: UPDATE tags SET tag = NULL, v = 'back' WHERE id = 1",
+    ])
+    .await;
+    fx.assert_changes_since(step, &[
+        r#"codes|UPDATE|-|{"id":1,"code":"a","v":"clean"}|{"id":1,"code":"A","v":"changed"}|code,v|key_9"#,
+        r#"codes|UPDATE|-|{"id":1,"code":"A","v":"changed"}|{"id":1,"code":"a","v":"back"}|code,v|billing-agent"#,
+        r#"amounts|UPDATE|-|{"id":1,"k":{"n":1.0},"v":"clean"}|{"id":1,"k":{"n":1.00},"v":"changed"}|v|key_9"#,
+        r#"mails|UPDATE|-|{"id":1,"email":"a@x","v":"clean"}|{"id":1,"email":"A@X","v":"clean"}|email|key_9"#,
+        r#"tags|UPDATE|-|{"id":1,"tag":null,"v":"clean"}|{"id":1,"tag":"x","v":"clean"}|tag|key_9"#,
+        r#"tags|UPDATE|-|{"id":1,"tag":"x","v":"clean"}|{"id":1,"tag":null,"v":"back"}|tag,v|usr_42"#,
+    ])
+    .await;
+    // Two NULL keys have the same image: an UPDATE of another column starts no row-movement state.
+    fx.exec_app("BEGIN").await;
+    fx.exec_app(&format!(
+        "UPDATE tags SET tag = NULL, v = 'same key' WHERE id = 1 {COMMENT_USER_42}"
+    ))
+    .await;
+    let marked: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.to_regclass('pg_temp.auditstream_move_tx') IS NOT NULL",
+    )
+    .fetch_one(&mut fx.app_conn)
+    .await
+    .expect("look for the row-movement marker");
+    fx.exec_app("COMMIT").await;
+    assert!(
+        !marked,
+        "an UPDATE keeping a NULL key started row-movement state"
+    );
+    let placed: Vec<String> = sqlx::query_scalar(
+        "SELECT tableoid::regclass::text FROM public.codes \
+         UNION ALL SELECT tableoid::regclass::text FROM public.amounts \
+         UNION ALL SELECT tableoid::regclass::text FROM public.mails \
+         UNION ALL SELECT tableoid::regclass::text FROM public.tags ORDER BY 1",
+    )
+    .fetch_all(fx.db.pool())
+    .await
+    .expect("read partitions");
+    assert_eq!(
+        placed,
+        ["amounts_other", "codes_lo", "mails_other", "tags_null"]
+    );
+
+    let installed = with_live_partition_keys(fx.db.pool(), specs).await;
+    let report = fx.verify(&installed).await;
+    assert!(!report.has_errors(), "{:?}", report.findings);
+    fx.assert_move_state_empty().await;
+}
+
+/// A partition key expression that references the whole row (a whole-row `Var`, which `pg_depend`
+/// does not record) makes the row-movement trigger compare the whole row, so every move is
+/// recorded: next to a column at the same level, alone, at a sub-level, and inside a function
+/// argument next to a column.
+#[tokio::test]
+async fn whole_row_partition_key_expressions_compare_the_whole_row() {
+    let schema_sql = [
+        "CREATE FUNCTION public.region_of(anyelement) RETURNS text IMMUTABLE LANGUAGE sql \
+         AS $$ SELECT pg_catalog.to_jsonb($1) ->> 'region' $$",
+        "CREATE FUNCTION public.tier_of(anyelement) RETURNS text IMMUTABLE LANGUAGE sql \
+         AS $$ SELECT pg_catalog.to_jsonb($1) ->> 'tier' $$",
+        "CREATE FUNCTION public.mix(anyelement, text) RETURNS text IMMUTABLE LANGUAGE sql \
+         AS $$ SELECT (pg_catalog.to_jsonb($1) ->> 'region') || '-' || $2 $$",
+        "CREATE TABLE public.wr_col (id int NOT NULL, region text NOT NULL, balance int NOT NULL) \
+         PARTITION BY RANGE ((public.region_of(wr_col)), id)",
+        "CREATE TABLE public.wr_col_eu PARTITION OF public.wr_col FOR VALUES FROM ('eu', MINVALUE) TO ('eu', MAXVALUE)",
+        "CREATE TABLE public.wr_col_us PARTITION OF public.wr_col FOR VALUES FROM ('us', MINVALUE) TO ('us', MAXVALUE)",
+        "CREATE TABLE public.wr_alone (id int NOT NULL, region text NOT NULL, balance int NOT NULL) \
+         PARTITION BY LIST ((public.region_of(wr_alone)))",
+        "CREATE TABLE public.wr_alone_eu PARTITION OF public.wr_alone FOR VALUES IN ('eu')",
+        "CREATE TABLE public.wr_alone_us PARTITION OF public.wr_alone FOR VALUES IN ('us')",
+        "CREATE TABLE public.wr_sub (id int NOT NULL, region text NOT NULL, tier text NOT NULL) \
+         PARTITION BY LIST (region)",
+        "CREATE TABLE public.wr_sub_eu PARTITION OF public.wr_sub FOR VALUES IN ('eu') \
+         PARTITION BY RANGE ((public.tier_of(wr_sub_eu)), id)",
+        "CREATE TABLE public.wr_sub_eu_a PARTITION OF public.wr_sub_eu FOR VALUES FROM ('a', MINVALUE) TO ('a', MAXVALUE)",
+        "CREATE TABLE public.wr_sub_eu_b PARTITION OF public.wr_sub_eu FOR VALUES FROM ('b', MINVALUE) TO ('b', MAXVALUE)",
+        "CREATE TABLE public.wr_sub_us PARTITION OF public.wr_sub FOR VALUES IN ('us')",
+        "CREATE TABLE public.wr_fn (id int NOT NULL, region text NOT NULL, code text NOT NULL) \
+         PARTITION BY LIST ((public.mix(wr_fn, code)))",
+        "CREATE TABLE public.wr_fn_eu PARTITION OF public.wr_fn FOR VALUES IN ('eu-x')",
+        "CREATE TABLE public.wr_fn_us PARTITION OF public.wr_fn FOR VALUES IN ('us-x')",
+    ];
+    let specs: Vec<TableTriggerSpec> = ["wr_col", "wr_alone", "wr_sub", "wr_fn"]
+        .iter()
+        .map(|t| public_spec(t, &[], &[]).partitioned())
+        .collect();
+    let mut fx = CaptureFixture::with_schema(&schema_sql, specs.clone(), &[]).await;
+    let gates: Vec<String> = sqlx::query_scalar(
+        "SELECT substring(pg_catalog.pg_get_triggerdef(t.oid) FROM 'WHEN (.*) EXECUTE') \
+           FROM pg_catalog.pg_trigger AS t \
+          WHERE t.tgname = 'zz_auditstream_move_begin' AND t.tgparentid = 0 \
+          ORDER BY t.tgrelid::regclass::text",
+    )
+    .fetch_all(fx.db.pool())
+    .await
+    .expect("read gates");
+    assert_eq!(gates.len(), 4, "{gates:?}");
+    assert!(
+        gates
+            .iter()
+            .all(|g| g == "((NOT record_image_eq(old.*, new.*)))"),
+        "{gates:?}"
+    );
+    fx.run_dml(&[
+        "U: INSERT INTO wr_col VALUES (1, 'eu', 100)",
+        "U: INSERT INTO wr_alone VALUES (1, 'eu', 100)",
+        "U: INSERT INTO wr_sub VALUES (1, 'eu', 'a')",
+        "U: INSERT INTO wr_fn VALUES (1, 'eu', 'x')",
+    ])
+    .await;
+    let step = fx.max_change_id().await;
+    fx.run_dml(&[
+        "K: UPDATE wr_col SET region = 'us', balance = 0 WHERE id = 1",
+        "K: UPDATE wr_alone SET region = 'us', balance = 0 WHERE id = 1",
+        "K: UPDATE wr_sub SET tier = 'b' WHERE id = 1",
+        "K: UPDATE wr_fn SET region = 'us' WHERE id = 1",
+    ])
+    .await;
+    fx.assert_changes_since(step, &[
+        r#"wr_col|UPDATE|-|{"id":1,"region":"eu","balance":100}|{"id":1,"region":"us","balance":0}|balance,region|key_9"#,
+        r#"wr_alone|UPDATE|-|{"id":1,"region":"eu","balance":100}|{"id":1,"region":"us","balance":0}|balance,region|key_9"#,
+        r#"wr_sub|UPDATE|-|{"id":1,"region":"eu","tier":"a"}|{"id":1,"region":"eu","tier":"b"}|tier|key_9"#,
+        r#"wr_fn|UPDATE|-|{"id":1,"region":"eu","code":"x"}|{"id":1,"region":"us","code":"x"}|region|key_9"#,
+    ])
+    .await;
+    let placed: Vec<String> = sqlx::query_scalar(
+        "SELECT tableoid::regclass::text FROM public.wr_col \
+         UNION ALL SELECT tableoid::regclass::text FROM public.wr_alone \
+         UNION ALL SELECT tableoid::regclass::text FROM public.wr_sub \
+         UNION ALL SELECT tableoid::regclass::text FROM public.wr_fn ORDER BY 1",
+    )
+    .fetch_all(fx.db.pool())
+    .await
+    .expect("read partitions");
+    assert_eq!(
+        placed,
+        ["wr_alone_us", "wr_col_us", "wr_fn_us", "wr_sub_eu_b"]
+    );
+
+    let installed = with_live_partition_keys(fx.db.pool(), specs).await;
+    assert!(
+        installed.iter().all(|s| s.partition_key_columns.is_none()),
+        "{installed:?}"
+    );
+    let report = fx.verify(&installed).await;
+    assert!(!report.has_errors(), "{:?}", report.findings);
+    fx.assert_move_state_empty().await;
+}
+
+/// An announcement made by the `BEFORE UPDATE` row trigger only pairs rows of the statement that
+/// made it: a later `DELETE` and an unrelated `INSERT`, even with the row-movement flag set by
+/// the session itself and in the same top-level statement, are recorded as they are.
+#[tokio::test]
+async fn announcements_never_pair_rows_of_a_later_statement() {
+    let schema_sql = [
+        ORDERS_LIST_SCHEMA[0],
+        ORDERS_LIST_SCHEMA[1],
+        ORDERS_LIST_SCHEMA[2],
+        "CREATE FUNCTION public.move_back_then_replace(i int) RETURNS bigint LANGUAGE plpgsql AS $$ \
+         DECLARE n bigint; \
+         BEGIN \
+           UPDATE public.orders SET region = 'us' WHERE id = i; \
+           UPDATE public.orders SET region = 'eu' WHERE id = i; \
+           PERFORM pg_catalog.set_config('auditstream.move', '0', true); \
+           WITH d AS (DELETE FROM public.orders WHERE id = i AND region = 'eu' RETURNING 1), \
+                n AS (INSERT INTO public.orders VALUES (i, 'us', 'replaced') RETURNING 1), \
+                u AS (UPDATE public.orders SET status = status WHERE id = -1 RETURNING 1) \
+           SELECT (SELECT count(*) FROM (SELECT * FROM d LIMIT 1) a) \
+                + (SELECT count(*) FROM (SELECT * FROM n LIMIT 1) b) \
+                + (SELECT count(*) FROM u) INTO n; \
+           RETURN n; \
+         END $$",
+    ];
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&schema_sql, vec![spec], &[]).await;
+    fx.run_dml(&[
+        "U: INSERT INTO orders VALUES (3, 'eu', 'new'), (4, 'eu', 'new'), (99, 'eu', 'pad')",
+    ])
+    .await;
+
+    // Separate statements of one transaction.
+    let step = fx.max_change_id().await;
+    fx.exec_app("BEGIN").await;
+    fx.run_dml(&[
+        "U: UPDATE orders SET region = 'us' WHERE id = 3",
+        "U: UPDATE orders SET region = 'eu' WHERE id = 3",
+    ])
+    .await;
+    fx.exec_app("SELECT pg_catalog.set_config('auditstream.move', '0', true)")
+        .await;
+    fx.run_dml(&[
+        "K: WITH d AS (DELETE FROM orders WHERE id = 3 AND region = 'eu' RETURNING 1), \
+              n AS (INSERT INTO orders VALUES (3, 'us', 'replaced') RETURNING 1), \
+              u AS (UPDATE orders SET status = status WHERE id = -1 RETURNING 1) \
+         SELECT (SELECT count(*) FROM (SELECT * FROM d LIMIT 1) a) \
+              + (SELECT count(*) FROM (SELECT * FROM n LIMIT 1) b) \
+              + (SELECT count(*) FROM u)",
+    ])
+    .await;
+    fx.exec_app("COMMIT").await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|UPDATE|{"id":3,"region":"us"}|{"id":3,"region":"eu","status":"new"}|{"id":3,"region":"us","status":"new"}|region|usr_42"#,
+        r#"orders|UPDATE|{"id":3,"region":"eu"}|{"id":3,"region":"us","status":"new"}|{"id":3,"region":"eu","status":"new"}|region|usr_42"#,
+        r#"orders|DELETE|{"id":3,"region":"eu"}|{"id":3,"region":"eu","status":"new"}|-|-|key_9"#,
+        r#"orders|INSERT|{"id":3,"region":"us"}|-|{"id":3,"region":"us","status":"replaced"}|-|key_9"#,
+    ])
+    .await;
+
+    // The same statements inside one function call (one top-level statement).
+    let step = fx.max_change_id().await;
+    fx.run_dml(&["A: SELECT public.move_back_then_replace(4)"])
+        .await;
+    fx.assert_change_set_since(step, &[
+        r#"orders|UPDATE|{"id":4,"region":"us"}|{"id":4,"region":"eu","status":"new"}|{"id":4,"region":"us","status":"new"}|region|billing-agent"#,
+        r#"orders|UPDATE|{"id":4,"region":"eu"}|{"id":4,"region":"us","status":"new"}|{"id":4,"region":"eu","status":"new"}|region|billing-agent"#,
+        r#"orders|DELETE|{"id":4,"region":"eu"}|{"id":4,"region":"eu","status":"new"}|-|-|billing-agent"#,
+        r#"orders|INSERT|{"id":4,"region":"us"}|-|{"id":4,"region":"us","status":"replaced"}|-|billing-agent"#,
+    ])
+    .await;
+    fx.assert_move_state_empty().await;
+}
+
+/// On a table without a primary key, a statement trigger that runs before the `UPDATE`'s own
+/// row-movement trigger and records a row identical to a moved row never takes that row away from
+/// the `UPDATE`: both rows are recorded.
+#[tokio::test]
+async fn identical_rows_of_tables_without_a_primary_key_are_all_recorded() {
+    let schema_sql = [
+        "CREATE TABLE public.logs (id int NOT NULL, region text NOT NULL, msg text NOT NULL) \
+         PARTITION BY LIST (region)",
+        "CREATE TABLE public.logs_eu PARTITION OF public.logs FOR VALUES IN ('eu')",
+        "CREATE TABLE public.logs_us PARTITION OF public.logs FOR VALUES IN ('us')",
+    ];
+    let spec = public_spec("logs", &[], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&schema_sql, vec![spec], &[]).await;
+    fx.run_dml(&["U: INSERT INTO logs VALUES (5, 'eu', 'clean')"])
+        .await;
+    let step = fx.max_change_id().await;
+    // The UPDATE's statement trigger fires after the INSERT's, which inserted a copy of the
+    // moved row's new version.
+    fx.run_dml(&[
+        "K: WITH u AS (UPDATE logs SET region = 'us', msg = 'changed' WHERE id = 5 RETURNING *) \
+         INSERT INTO logs SELECT * FROM (SELECT * FROM u LIMIT 1) AS s",
+    ])
+    .await;
+    fx.assert_change_set_since(step, &[
+        r#"logs|UPDATE|-|{"id":5,"region":"eu","msg":"clean"}|{"id":5,"region":"us","msg":"changed"}|msg,region|key_9"#,
+        r#"logs|INSERT|-|-|{"id":5,"region":"us","msg":"changed"}|-|key_9"#,
+    ])
+    .await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM public.logs_us WHERE id = 5")
+        .fetch_one(fx.db.pool())
+        .await
+        .expect("count rows");
+    assert_eq!(rows, 2);
+    fx.assert_move_state_empty().await;
+}
+
+/// Ten thousand single-row `MERGE` statements that move rows, in one transaction: the
+/// row-movement state each statement reads stays bounded, so the transaction stays linear.
+#[tokio::test]
+async fn long_transactions_of_moving_merges_stay_linear() {
+    let schema_sql = [
+        ORDERS_LIST_SCHEMA[0],
+        ORDERS_LIST_SCHEMA[1],
+        ORDERS_LIST_SCHEMA[2],
+        // Average number of row-movement state tuples read per statement, per batch.
+        "CREATE FUNCTION public.merge_moves(n int, batch int) RETURNS bigint[] LANGUAGE plpgsql AS $$ \
+         DECLARE res bigint[] := '{}'; w0 bigint := 0; w bigint; \
+         BEGIN \
+           FOR i IN 1..n LOOP \
+             MERGE INTO public.orders AS t USING (VALUES (i)) AS s(id) ON t.id = s.id \
+               WHEN MATCHED THEN UPDATE SET region = CASE t.region WHEN 'eu' THEN 'us' ELSE 'eu' END \
+               WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'eu', 'new'); \
+             IF i % batch = 0 THEN \
+               SELECT COALESCE(pg_catalog.sum(pg_catalog.pg_stat_get_xact_tuples_returned(c.oid) \
+                                            + pg_catalog.pg_stat_get_xact_tuples_fetched(c.oid)), 0) \
+                 INTO w \
+                 FROM pg_catalog.pg_class AS c \
+                WHERE c.relnamespace = pg_catalog.pg_my_temp_schema() \
+                  AND c.relname LIKE 'auditstream\\_move%'; \
+               res := res || ((w - w0) / batch); \
+               w0 := w; \
+             END IF; \
+           END LOOP; \
+           RETURN res; \
+         END $$",
+    ];
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&schema_sql, vec![spec], &[]).await;
+    fx.run_dml(&["U: INSERT INTO orders SELECT g, 'eu', 'new' FROM pg_catalog.generate_series(1, 10000) AS g"])
+        .await;
+    let step = fx.max_change_id().await;
+    let mut tx = fx.app_conn.begin().await.expect("begin");
+    let per_statement: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT public.merge_moves(10000, 1000) {COMMENT_USER_42}"
+    )))
+    .fetch_one(&mut *tx)
+    .await
+    .expect("run moving MERGEs");
+    tx.commit().await.expect("commit");
+    assert_eq!(per_statement.len(), 10, "{per_statement:?}");
+    assert!(
+        per_statement.iter().all(|&n| n <= 100),
+        "row-movement state tuples read per statement grow with the transaction: {per_statement:?}"
+    );
+    let moves: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auditstream.changes \
+          WHERE id > $1 AND op = 'UPDATE' AND changed = ARRAY['region']",
+    )
+    .bind(step)
+    .fetch_one(fx.db.pool())
+    .await
+    .expect("count moves");
+    assert_eq!(moves, 10000);
+    let others: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auditstream.changes WHERE id > $1 AND op <> 'UPDATE'",
+    )
+    .bind(step)
+    .fetch_one(fx.db.pool())
+    .await
+    .expect("count other events");
+    assert_eq!(others, 0);
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+async fn statement_errors_and_savepoints_leave_no_move_state_or_events() {
+    let schema_sql = [
+        "CREATE TABLE public.orders (\
+            id int NOT NULL, \
+            region text NOT NULL, \
+            status text NOT NULL CHECK (status <> 'bad'), \
+            PRIMARY KEY (id, region)\
+         ) PARTITION BY LIST (region)",
+        ORDERS_LIST_SCHEMA[1],
+        ORDERS_LIST_SCHEMA[2],
+    ];
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&schema_sql, vec![spec], &[]).await;
+    fx.run_dml(&["U: INSERT INTO orders VALUES (1, 'eu', 'a'), (2, 'eu', 'b')"])
+        .await;
+    let start = fx.max_change_id().await;
+
+    // The second row fails its CHECK after the first one moved: nothing is recorded or left.
+    fx.app_conn
+        .execute(AssertSqlSafe(format!(
+            "UPDATE orders SET region = 'us', status = CASE WHEN id = 2 THEN 'bad' ELSE status END \
+             {COMMENT_USER_42}"
+        )))
+        .await
+        .expect_err("CHECK violation");
+    fx.assert_changes_since(start, &[]).await;
+    fx.assert_move_state_empty().await;
+
+    // Moves rolled back to a savepoint, inside an open transaction, leave nothing behind.
+    let mut tx = fx.app_conn.begin().await.expect("begin");
+    tx.execute("SAVEPOINT before_move")
+        .await
+        .expect("savepoint");
+    tx.execute(AssertSqlSafe(format!(
+        "UPDATE orders SET region = 'us' WHERE id = 1 {COMMENT_USER_42}"
+    )))
+    .await
+    .expect("move");
+    tx.execute("ROLLBACK TO SAVEPOINT before_move")
+        .await
+        .expect("rollback to savepoint");
+    tx.execute(AssertSqlSafe(format!(
+        "UPDATE orders SET region = 'us', status = 'kept' WHERE id = 2 {COMMENT_API_KEY_9}"
+    )))
+    .await
+    .expect("move kept");
+    tx.commit().await.expect("commit");
+    fx.assert_changes_since(start, &[
+        r#"orders|UPDATE|{"id":2,"region":"us"}|{"id":2,"region":"eu","status":"b"}|{"id":2,"region":"us","status":"kept"}|region,status|key_9"#,
+    ])
+    .await;
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+async fn row_movement_is_recorded_when_statistics_collection_is_off() {
+    let schema_sql = [
+        ORDERS_LIST_SCHEMA[0],
+        ORDERS_LIST_SCHEMA[1],
+        ORDERS_LIST_SCHEMA[2],
+    ];
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&schema_sql, vec![spec], &[]).await;
+    let start = fx.max_change_id().await;
+    let mut admin = PgConnection::connect(fx.db.url()).await.expect("connect");
+    admin
+        .execute("SET track_counts = off")
+        .await
+        .expect("disable track_counts");
+    for sql in [
+        "INSERT INTO public.orders VALUES (1, 'eu', 'a'), (2, 'eu', 'b')",
+        "UPDATE public.orders SET region = 'us' WHERE id = 1",
+        "MERGE INTO public.orders AS t USING (VALUES (2, 'us'), (3, 'eu')) AS s(id, r) ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET region = s.r \
+         WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.r, 'c')",
+        "DELETE FROM public.orders WHERE id = 3",
+    ] {
+        admin
+            .execute(AssertSqlSafe(format!("{sql} {COMMENT_USER_42}")))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    admin.close().await.expect("close");
+    fx.assert_change_set_since(start, &[
+        r#"orders|INSERT|{"id":1,"region":"eu"}|-|{"id":1,"region":"eu","status":"a"}|-|usr_42"#,
+        r#"orders|INSERT|{"id":2,"region":"eu"}|-|{"id":2,"region":"eu","status":"b"}|-|usr_42"#,
+        r#"orders|UPDATE|{"id":1,"region":"us"}|{"id":1,"region":"eu","status":"a"}|{"id":1,"region":"us","status":"a"}|region|usr_42"#,
+        r#"orders|UPDATE|{"id":2,"region":"us"}|{"id":2,"region":"eu","status":"b"}|{"id":2,"region":"us","status":"b"}|region|usr_42"#,
+        r#"orders|INSERT|{"id":3,"region":"eu"}|-|{"id":3,"region":"eu","status":"c"}|-|usr_42"#,
+        r#"orders|DELETE|{"id":3,"region":"eu"}|{"id":3,"region":"eu","status":"c"}|-|-|usr_42"#,
+    ])
+    .await;
+    fx.assert_move_state_empty().await;
+}
+
+#[tokio::test]
+async fn concurrent_sessions_moving_rows_record_one_event_per_change() {
+    const SESSIONS: i32 = 8;
+    const ROUNDS: i32 = 40;
+    let spec = public_spec("orders", &["id", "region"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&ORDERS_LIST_SCHEMA, vec![spec], &[]).await;
+    let start = fx.max_change_id().await;
+
+    let mut tasks = Vec::new();
+    for session in 0..SESSIONS {
+        let url = fx.app_url.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.expect("connect");
+            let id = session + 1;
+            conn.execute(AssertSqlSafe(format!(
+                "INSERT INTO orders VALUES ({id}, 'eu', 's0') {COMMENT_USER_42}"
+            )))
+            .await
+            .expect("insert");
+            for round in 1..=ROUNDS {
+                let sql = match round % 3 {
+                    0 => format!(
+                        "UPDATE orders SET status = 's{round}' WHERE id = {id} {COMMENT_USER_42}"
+                    ),
+                    1 => format!(
+                        "UPDATE orders SET region = CASE region WHEN 'eu' THEN 'us' ELSE 'eu' END \
+                         WHERE id = {id} {COMMENT_USER_42}"
+                    ),
+                    _ => format!(
+                        "UPDATE orders SET region = CASE region WHEN 'eu' THEN 'us' ELSE 'eu' END, \
+                         status = 's{round}' WHERE id = {id} {COMMENT_USER_42}"
+                    ),
+                };
+                conn.execute(AssertSqlSafe(sql)).await.expect("update");
+            }
+            conn.close().await.expect("close");
+        }));
+    }
+    for task in tasks {
+        task.await.expect("join session");
+    }
+
+    // Every row has one INSERT plus one UPDATE per round, and each event's `before` is the
+    // previous event's `after`, ending at the row's current state.
+    let rows: Vec<(i32, Vec<String>)> = sqlx::query_as(
+        "SELECT (after->>'id')::int AS id, \
+                array_agg(op || ':' || coalesce(before::text, '-') || '>' || after::text ORDER BY c.id) \
+           FROM auditstream.changes AS c \
+          WHERE c.id > $1 \
+          GROUP BY 1 ORDER BY 1",
+    )
+    .bind(start)
+    .fetch_all(&mut fx.app_conn)
+    .await
+    .expect("read history");
+    assert_eq!(rows.len(), usize::try_from(SESSIONS).expect("sessions"));
+    for (id, events) in rows {
+        assert_eq!(
+            events.len(),
+            usize::try_from(ROUNDS + 1).expect("rounds"),
+            "row {id}"
+        );
+        let mut previous: Option<String> = None;
+        for event in &events {
+            let (op_before, after) = event.split_once('>').expect("event");
+            let (op, before) = op_before.split_once(':').expect("op");
+            match &previous {
+                None => assert_eq!((op, before), ("INSERT", "-"), "row {id}"),
+                Some(prev) => {
+                    assert_eq!(op, "UPDATE", "row {id}");
+                    assert_eq!(before, prev, "row {id} chain");
+                }
+            }
+            previous = Some(after.to_owned());
+        }
+        let current: String =
+            sqlx::query_scalar("SELECT to_jsonb(o)::text FROM orders o WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut fx.app_conn)
+                .await
+                .expect("current row");
+        assert_eq!(previous.as_deref(), Some(current.as_str()), "row {id}");
+    }
+    fx.assert_move_state_empty().await;
 }
 
 #[tokio::test]

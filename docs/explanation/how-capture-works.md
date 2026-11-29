@@ -31,6 +31,8 @@ sequenceDiagram
 - **Excluded columns** are removed from `before`, `after`, and `changed`.
 - **Partitioned user tables** attach statement triggers to the parent table.
   Statements targeting a child partition directly bypass parent triggers, so `auditstream verify` warns about partitioned tables.
+- **Row movement on partitioned tables:** an `UPDATE` that moves a row to another partition is recorded as one `UPDATE` event, with the partition key in `changed`.
+  PostgreSQL runs such a move as a delete plus an insert; extra triggers on partitioned tables, which reach their function (`capture_move()`) only when the binary image of a partition key column changes, join the two halves ([ADR-0011](../decisions/0011-capture-partition-row-movement-as-one-update-event.md), [History table](../reference/history-table.md#partitioned-tables-and-row-movement)).
 
 ## Actor transport and precedence
 

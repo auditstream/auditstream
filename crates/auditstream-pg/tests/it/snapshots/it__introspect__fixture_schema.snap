@@ -30,6 +30,7 @@ expression: normalized
             "UserId",
         ],
         partitions: [],
+        partition_key_columns: None,
     },
     TableInfo {
         oid: 0,
@@ -64,6 +65,7 @@ expression: normalized
             "seq_no",
         ],
         partitions: [],
+        partition_key_columns: None,
     },
     TableInfo {
         oid: 0,
@@ -88,6 +90,7 @@ expression: normalized
         ],
         primary_key: [],
         partitions: [],
+        partition_key_columns: None,
     },
     TableInfo {
         oid: 0,
@@ -146,6 +149,7 @@ expression: normalized
             "id",
         ],
         partitions: [],
+        partition_key_columns: None,
     },
     TableInfo {
         oid: 0,
@@ -210,5 +214,11 @@ expression: normalized
                 ],
             },
         ],
+        partition_key_columns: Some(
+            [
+                "region",
+                "ym",
+            ],
+        ),
     },
 ]

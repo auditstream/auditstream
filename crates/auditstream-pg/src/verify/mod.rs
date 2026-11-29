@@ -14,7 +14,8 @@
 //! (`FORCE ROW LEVEL SECURITY` on parent or child partitions, RLS enabled without any
 //! `PERMISSIVE` `SELECT` policy, active RLS hiding `changes_default` row counts from the
 //! verifying role, and configured `app_roles` bypassing RLS), partitioned tables whose direct
-//! partition writes bypass statement triggers, and rows stranded in `changes_default`.
+//! partition writes bypass statement triggers, row-movement state relations that are missing, not
+//! `UNLOGGED`, foreign-owned, or granted to other roles, and rows stranded in `changes_default`.
 //!
 //! Every catalog inspection runs inside a `READ ONLY` transaction (`SET TRANSACTION READ ONLY`),
 //! so [`check`] and [`check_with_options`] can never mutate the database they inspect.
@@ -135,6 +136,11 @@ pub enum FindingKind {
     /// A Row-Level Security policy on `{audit_schema}.changes`, listed as [`Severity::Info`] for
     /// review: Auditstream keeps every policy on the history table, including through upgrades.
     RlsPolicy,
+    /// A `BEFORE UPDATE ... FOR EACH ROW` trigger on an audited partitioned table or one of its
+    /// partitions sorts after the row-movement trigger `zz_auditstream_move_begin` (PostgreSQL
+    /// fires triggers in name order), so a row whose partition key it changes can move to another
+    /// partition without any history row.
+    LateTrigger,
 }
 
 /// Single drift finding returned by [`check`] and [`check_with_options`].
@@ -303,7 +309,8 @@ pub struct InstalledTableCapture {
 }
 
 /// Discovers every top-level user table that currently has at least one non-internal
-/// `auditstream_*` trigger pointing at `{audit_schema}.capture()`, inside a `READ ONLY`
+/// `auditstream_*` (or `zz_auditstream_move_begin`) trigger pointing at
+/// `{audit_schema}.capture()` or `{audit_schema}.capture_move()`, inside a `READ ONLY`
 /// transaction.
 ///
 /// Used by `auditstream status` to report trigger state and excluded columns and by
@@ -339,12 +346,13 @@ pub async fn installed_captures(
         WHERE NOT t.tgisinternal \
           AND NOT c.relispartition \
           AND c.relkind IN ('r', 'p') \
-          AND t.tgname LIKE 'auditstream\\_%' ESCAPE '\\' \
+          AND (t.tgname LIKE 'auditstream\\_%' ESCAPE '\\' OR t.tgname = $2) \
           AND pn.nspname = $1 \
-          AND p.proname = 'capture' \
+          AND p.proname IN ('capture', 'capture_move') \
         ORDER BY n.nspname ASC, c.relname ASC, t.tgname ASC",
     )
     .bind(audit_schema)
+    .bind(PARTITION_MOVE_TRIGGERS[0].name)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -529,7 +537,41 @@ async fn run_checks(
         None
     };
 
-    let function_specs = [
+    let function_specs = function_check_specs(&expected_bodies);
+    for spec in function_specs {
+        check_function(
+            tx,
+            &options.audit_schema,
+            owner_role,
+            &options.app_roles,
+            spec,
+            &mut findings,
+        )
+        .await?;
+    }
+    check_unexpected_function_overloads(tx, &options.audit_schema, &mut findings).await?;
+    check_move_state(tx, owner_role, &options.tables, &mut findings).await?;
+
+    check_tables(tx, &options.audit_schema, &options.tables, &mut findings).await?;
+
+    findings.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.table.cmp(&b.table))
+            .then_with(|| a.object.cmp(&b.object))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.detail.cmp(&b.detail))
+    });
+
+    Ok(VerifyReport {
+        findings,
+        default_partition,
+    })
+}
+
+/// The functions `verify` checks, with the generated bodies they must match.
+fn function_check_specs(expected_bodies: &ExpectedFunctionBodies) -> [FunctionCheckSpec<'_>; 4] {
+    [
         FunctionCheckSpec {
             name: "resolve_actor",
             pronargs: 0,
@@ -559,6 +601,20 @@ async fn run_checks(
             allow_non_owner_execute: false,
         },
         FunctionCheckSpec {
+            name: triggers::MOVE_FUNCTION,
+            pronargs: 0,
+            expected_nargdefaults: 0,
+            expected_arg_defaults: None,
+            expected_rettype: "trigger",
+            expected_retset: false,
+            expected_volatile: "v",
+            expected_arg_names: &[],
+            expected_arg_modes: &[],
+            expected_all_arg_types: &[],
+            expected_body: &expected_bodies.capture_move,
+            allow_non_owner_execute: false,
+        },
+        FunctionCheckSpec {
             name: "log_event",
             pronargs: 3,
             expected_nargdefaults: 2,
@@ -572,40 +628,13 @@ async fn run_checks(
             expected_body: &expected_bodies.log_event,
             allow_non_owner_execute: true,
         },
-    ];
-    for spec in function_specs {
-        check_function(
-            tx,
-            &options.audit_schema,
-            owner_role,
-            &options.app_roles,
-            spec,
-            &mut findings,
-        )
-        .await?;
-    }
-    check_unexpected_function_overloads(tx, &options.audit_schema, &mut findings).await?;
-
-    check_tables(tx, &options.audit_schema, &options.tables, &mut findings).await?;
-
-    findings.sort_by(|a, b| {
-        a.severity
-            .cmp(&b.severity)
-            .then_with(|| a.table.cmp(&b.table))
-            .then_with(|| a.object.cmp(&b.object))
-            .then_with(|| a.kind.cmp(&b.kind))
-            .then_with(|| a.detail.cmp(&b.detail))
-    });
-
-    Ok(VerifyReport {
-        findings,
-        default_partition,
-    })
+    ]
 }
 
 struct ExpectedFunctionBodies {
     resolve_actor: String,
     capture: String,
+    capture_move: String,
     log_event: String,
 }
 
@@ -616,6 +645,7 @@ impl ExpectedFunctionBodies {
         let prefix = format!("CREATE OR REPLACE FUNCTION {}.", quote_ident(audit_schema));
         let mut resolve_actor = None;
         let mut capture = None;
+        let mut capture_move = None;
         let mut log_event = None;
 
         for stmt in trigger_stmts.iter().chain(ddl_stmts.iter()) {
@@ -626,6 +656,8 @@ impl ExpectedFunctionBodies {
                 resolve_actor = extract_function_body(rest);
             } else if rest.starts_with("capture(") {
                 capture = extract_function_body(rest);
+            } else if rest.starts_with("capture_move(") {
+                capture_move = extract_function_body(rest);
             } else if rest.starts_with("log_event(") {
                 log_event = extract_function_body(rest);
             }
@@ -636,6 +668,8 @@ impl ExpectedFunctionBodies {
                 .expect("triggers::generate must emit resolve_actor() with dollar-quoted body"),
             capture: capture
                 .expect("triggers::generate must emit capture() with dollar-quoted body"),
+            capture_move: capture_move
+                .expect("triggers::generate must emit capture_move() with dollar-quoted body"),
             log_event: log_event
                 .expect("ddl::generate must emit log_event() with dollar-quoted body"),
         }
@@ -2508,6 +2542,46 @@ async fn check_function(
     Ok(())
 }
 
+/// Checks that the owner role may create the per-session temporary tables that `capture_move()`
+/// uses to record row movement on partitioned tables (ADR-0011). Without the `TEMPORARY`
+/// privilege on the database every write to an audited partitioned table fails.
+async fn check_move_state(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_role: &str,
+    tables: &[TableTriggerSpec],
+    findings: &mut Vec<Finding>,
+) -> Result<(), sqlx::Error> {
+    let (needed, allowed, database): (bool, bool, String) = sqlx::query_as(
+        "SELECT \
+           $2 OR EXISTS ( \
+             SELECT 1 FROM pg_catalog.pg_trigger t \
+              WHERE t.tgname = 'zz_auditstream_move_begin' AND NOT t.tgisinternal \
+           ), \
+           CASE \
+             WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = $1) \
+               THEN pg_catalog.has_database_privilege($1, pg_catalog.current_database(), 'TEMPORARY') \
+             ELSE true \
+           END, \
+           pg_catalog.current_database()::text",
+    )
+    .bind(owner_role)
+    .bind(tables.iter().any(|t| t.is_partitioned))
+    .fetch_one(&mut **tx)
+    .await?;
+    if needed && !allowed {
+        findings.push(Finding {
+            kind: FindingKind::Missing,
+            severity: Severity::Error,
+            table: None,
+            object: database.clone(),
+            detail: format!(
+                "owner role `{owner_role}` lacks the TEMPORARY privilege on database `{database}`, which audited partitioned tables need to record row movement; run `auditstream init` and apply the generated migration, or grant it"
+            ),
+        });
+    }
+    Ok(())
+}
+
 async fn check_unexpected_function_overloads(
     tx: &mut Transaction<'_, Postgres>,
     audit_schema: &str,
@@ -2520,11 +2594,11 @@ async fn check_unexpected_function_overloads(
          FROM pg_catalog.pg_proc p \
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
         WHERE n.nspname = $1 \
-          AND p.proname IN ('resolve_actor', 'capture', 'log_event') \
+          AND p.proname IN ('resolve_actor', 'capture', 'capture_move', 'log_event') \
           AND NOT ( \
             p.prokind = 'f' \
             AND ( \
-              (p.proname IN ('resolve_actor', 'capture') AND p.pronargs = 0) \
+              (p.proname IN ('resolve_actor', 'capture', 'capture_move') AND p.pronargs = 0) \
               OR ( \
                 p.proname = 'log_event' \
                 AND p.pronargs = 3 \
@@ -3186,10 +3260,19 @@ struct TriggerCatalogRow {
     func_schema: String,
     func_name: String,
     has_when: bool,
+    when_sql: Option<String>,
     has_column_filter: bool,
     tgdeferrable: bool,
     tginitdeferred: bool,
     is_constraint: bool,
+}
+
+#[derive(Debug, FromRow)]
+struct LateTriggerRow {
+    root_oid: i64,
+    rel_schema: String,
+    rel_name: String,
+    tgname: String,
 }
 
 #[derive(Debug, FromRow)]
@@ -3270,6 +3353,25 @@ async fn check_tables(
 
     let partition_clones =
         fetch_partition_update_clones(tx, &partitioned_oids, audit_schema).await?;
+    let late_update_triggers = fetch_late_update_triggers(tx, &partitioned_oids).await?;
+
+    let mut quoted_partition_keys: HashMap<(String, String), Option<Vec<String>>> = HashMap::new();
+    for spec in tables.iter().filter(|t| t.is_partitioned) {
+        let quoted = match &spec.partition_key_columns {
+            Some(keys) => Some(
+                sqlx::query_scalar::<_, String>(
+                    "SELECT pg_catalog.quote_ident(k) \
+                       FROM pg_catalog.unnest($1::text[]) WITH ORDINALITY AS u(k, o) \
+                      ORDER BY u.o",
+                )
+                .bind(keys)
+                .fetch_all(&mut **tx)
+                .await?,
+            ),
+            None => None,
+        };
+        quoted_partition_keys.insert((spec.schema.clone(), spec.table.clone()), quoted);
+    }
 
     let empty_columns = HashSet::new();
     let ctx = TableCheckContext {
@@ -3279,6 +3381,8 @@ async fn check_tables(
         columns_by_rel: &columns_by_rel,
         empty_columns: &empty_columns,
         partition_clones: &partition_clones,
+        quoted_partition_keys: &quoted_partition_keys,
+        late_update_triggers: &late_update_triggers,
     };
     for spec in tables {
         check_single_table(spec, &ctx, findings);
@@ -3294,6 +3398,11 @@ struct TableCheckContext<'a> {
     columns_by_rel: &'a HashMap<i64, HashSet<String>>,
     empty_columns: &'a HashSet<String>,
     partition_clones: &'a HashMap<i64, Vec<PartitionCloneRow>>,
+    /// Partition key columns of each audited partitioned table, quoted by the server.
+    quoted_partition_keys: &'a HashMap<(String, String), Option<Vec<String>>>,
+    /// `BEFORE UPDATE` row triggers of audited partitioned tables (and their partitions) that
+    /// fire after the row-movement trigger.
+    late_update_triggers: &'a HashMap<i64, Vec<LateTriggerRow>>,
 }
 
 async fn fetch_table_columns(
@@ -3325,6 +3434,19 @@ async fn fetch_table_columns(
     Ok(by_rel)
 }
 
+/// The `partitioned_table` warning reported for every audited partitioned table.
+fn partitioned_table_warning(fq_table: &str) -> Finding {
+    Finding {
+        kind: FindingKind::PartitionedTable,
+        severity: Severity::Warning,
+        table: Some(fq_table.to_owned()),
+        object: fq_table.to_owned(),
+        detail: format!(
+            "table `{fq_table}` is partitioned; statements naming a partition directly bypass the parent's statement-level triggers, so INSERT, DELETE, and TRUNCATE on a partition, and UPDATE statements on a sub-partitioned partition that move rows between its own partitions, are not recorded"
+        ),
+    }
+}
+
 fn check_single_table(
     spec: &TableTriggerSpec,
     ctx: &TableCheckContext<'_>,
@@ -3352,15 +3474,7 @@ fn check_single_table(
 
     let is_partitioned_live = cat.relkind == "p";
     if is_partitioned_live {
-        findings.push(Finding {
-            kind: FindingKind::PartitionedTable,
-            severity: Severity::Warning,
-            table: Some(fq_table.clone()),
-            object: fq_table.clone(),
-            detail: format!(
-                "table `{fq_table}` is partitioned; statements naming a child partition directly bypass parent statement-level INSERT, DELETE, and TRUNCATE triggers"
-            ),
-        });
+        findings.push(partitioned_table_warning(&fq_table));
     }
 
     check_config_exclusions(spec, live_columns, &fq_table, findings);
@@ -3368,7 +3482,12 @@ fn check_single_table(
     let rel_triggers = ctx.triggers_by_rel.get(&cat.oid);
     let expected_args = expected_trigger_args(spec, is_partitioned_live);
 
-    for expected in EXPECTED_TRIGGERS {
+    let move_triggers: &[ExpectedTrigger] = if is_partitioned_live {
+        &PARTITION_MOVE_TRIGGERS
+    } else {
+        &[]
+    };
+    for &expected in EXPECTED_TRIGGERS.iter().chain(move_triggers) {
         let object = format!("{fq_table}.{}", expected.name);
         let actual = rel_triggers.and_then(|map| map.get(expected.name));
 
@@ -3401,7 +3520,20 @@ fn check_single_table(
 
         check_live_trigger_exclusions(trig, &fq_table, &object, spec, live_columns, findings);
 
-        let diffs = diff_trigger(trig, expected, ctx.audit_schema, &expected_args);
+        let expected_when = expected.when.map(|when| {
+            let keys = ctx
+                .quoted_partition_keys
+                .get(&(spec.schema.clone(), spec.table.clone()))
+                .and_then(Option::as_deref);
+            expected_move_when(when, keys)
+        });
+        let diffs = diff_trigger(
+            trig,
+            expected,
+            ctx.audit_schema,
+            &expected_args,
+            expected_when.as_deref(),
+        );
         if !diffs.is_empty() {
             findings.push(Finding {
                 kind: FindingKind::Outdated,
@@ -3420,6 +3552,105 @@ fn check_single_table(
     if is_partitioned_live && let Some(clones) = ctx.partition_clones.get(&cat.oid) {
         check_partition_update_clones(&fq_table, clones, findings);
     }
+    if is_partitioned_live {
+        check_obsolete_move_triggers(&fq_table, rel_triggers, findings);
+        if let Some(late) = ctx.late_update_triggers.get(&cat.oid) {
+            check_late_update_triggers(&fq_table, late, findings);
+        }
+    }
+}
+
+/// Reports row-movement triggers that earlier development versions of ADR-0011 installed and that
+/// the current `capture()` no longer uses.
+fn check_obsolete_move_triggers(
+    fq_table: &str,
+    rel_triggers: Option<&HashMap<String, TriggerCatalogRow>>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(rel_triggers) = rel_triggers else {
+        return;
+    };
+    for name in triggers::OBSOLETE_MOVE_TRIGGERS {
+        if rel_triggers.contains_key(name) {
+            findings.push(Finding {
+                kind: FindingKind::Outdated,
+                severity: Severity::Error,
+                table: Some(fq_table.to_owned()),
+                object: format!("{fq_table}.{name}"),
+                detail: format!(
+                    "trigger `{name}` on `{fq_table}` belongs to an earlier version of row-movement capture and is no longer used"
+                ),
+            });
+        }
+    }
+}
+
+/// Reports `BEFORE UPDATE` row triggers that PostgreSQL fires after the row-movement trigger
+/// (triggers fire in name order) as errors: a partition key value they set is not seen, so a row
+/// they move to another partition is not recorded at all.
+fn check_late_update_triggers(
+    fq_table: &str,
+    late: &[LateTriggerRow],
+    findings: &mut Vec<Finding>,
+) {
+    let move_begin = PARTITION_MOVE_TRIGGERS[0].name;
+    for row in late {
+        let rel = format!("{}.{}", row.rel_schema, row.rel_name);
+        findings.push(Finding {
+            kind: FindingKind::LateTrigger,
+            severity: Severity::Error,
+            table: Some(fq_table.to_owned()),
+            object: format!("{rel}.{}", row.tgname),
+            detail: format!(
+                "BEFORE UPDATE trigger `{}` on `{rel}` fires after `{move_begin}` (triggers fire in name order); if it changes a partition key column, rows it moves to another partition are not recorded; rename it so that its name sorts before `{move_begin}`",
+                row.tgname
+            ),
+        });
+    }
+}
+
+/// Lists `BEFORE UPDATE ... FOR EACH ROW` triggers on each partitioned table in
+/// `partitioned_oids` and its partitions whose names sort after the row-movement trigger.
+async fn fetch_late_update_triggers(
+    tx: &mut Transaction<'_, Postgres>,
+    partitioned_oids: &[i64],
+) -> Result<HashMap<i64, Vec<LateTriggerRow>>, sqlx::Error> {
+    if partitioned_oids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<LateTriggerRow> = sqlx::query_as(
+        "WITH RECURSIVE tree(root_oid, rel_oid) AS ( \
+           SELECT x::pg_catalog.oid, x::pg_catalog.oid \
+             FROM pg_catalog.unnest($1::bigint[]) AS x \
+           UNION ALL \
+           SELECT tree.root_oid, i.inhrelid \
+             FROM tree \
+             JOIN pg_catalog.pg_inherits i ON i.inhparent = tree.rel_oid \
+         ) \
+         SELECT \
+           tree.root_oid::bigint AS root_oid, \
+           n.nspname AS rel_schema, \
+           c.relname AS rel_name, \
+           t.tgname \
+         FROM tree \
+         JOIN pg_catalog.pg_trigger t ON t.tgrelid = tree.rel_oid \
+         JOIN pg_catalog.pg_class c ON c.oid = tree.rel_oid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+        WHERE NOT t.tgisinternal \
+          AND t.tgparentid = 0 \
+          AND (t.tgtype::integer & 19) = 19 \
+          AND t.tgname COLLATE \"C\" > $2 COLLATE \"C\" \
+        ORDER BY 1, 2, 3, 4",
+    )
+    .bind(partitioned_oids)
+    .bind(PARTITION_MOVE_TRIGGERS[0].name)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut by_root: HashMap<i64, Vec<LateTriggerRow>> = HashMap::new();
+    for row in rows {
+        by_root.entry(row.root_oid).or_default().push(row);
+    }
+    Ok(by_root)
 }
 
 fn push_invalid_exclusion(
@@ -3580,6 +3811,9 @@ async fn fetch_table_triggers(
            pn.nspname AS func_schema, \
            p.proname AS func_name, \
            t.tgqual IS NOT NULL AS has_when, \
+           CASE WHEN t.tgqual IS NOT NULL THEN \
+             pg_catalog.substring(pg_catalog.pg_get_triggerdef(t.oid), ' WHEN \\((.*)\\) EXECUTE (?:FUNCTION|PROCEDURE) ') \
+           END AS when_sql, \
            pg_catalog.cardinality(t.tgattr::pg_catalog.int2[]) > 0 AS has_column_filter, \
            t.tgdeferrable, \
            t.tginitdeferred, \
@@ -3640,7 +3874,7 @@ async fn fetch_partition_update_clones(
           AND ( \
             t.tgname = 'auditstream_update' \
             OR pt.tgname = 'auditstream_update' \
-            OR (pn.nspname = $2 AND p.proname = 'capture') \
+            OR (pn.nspname = $2 AND p.proname IN ('capture', 'capture_move')) \
           )",
     )
     .bind(partitioned_oids)
@@ -3660,9 +3894,11 @@ struct ExpectedTrigger {
     name: &'static str,
     event_label: &'static str,
     event_bit: i16,
+    before: bool,
     for_each_row: bool,
     new_table: Option<&'static str>,
     old_table: Option<&'static str>,
+    when: Option<triggers::MoveWhen>,
 }
 
 const EXPECTED_TRIGGERS: [ExpectedTrigger; 4] = [
@@ -3670,35 +3906,130 @@ const EXPECTED_TRIGGERS: [ExpectedTrigger; 4] = [
         name: "auditstream_insert",
         event_label: "AFTER INSERT",
         event_bit: TRIGGER_TYPE_INSERT,
+        before: false,
         for_each_row: false,
         new_table: Some("new_rows"),
         old_table: None,
+        when: None,
     },
     ExpectedTrigger {
         name: "auditstream_update",
         event_label: "AFTER UPDATE",
         event_bit: TRIGGER_TYPE_UPDATE,
+        before: false,
         for_each_row: true,
         new_table: None,
         old_table: None,
+        when: None,
     },
     ExpectedTrigger {
         name: "auditstream_delete",
         event_label: "AFTER DELETE",
         event_bit: TRIGGER_TYPE_DELETE,
+        before: false,
         for_each_row: false,
         new_table: None,
         old_table: Some("old_rows"),
+        when: None,
     },
     ExpectedTrigger {
         name: "auditstream_truncate",
         event_label: "AFTER TRUNCATE",
         event_bit: TRIGGER_TYPE_TRUNCATE,
+        before: false,
         for_each_row: false,
         new_table: None,
         old_table: None,
+        when: None,
     },
 ];
+
+/// Row-movement triggers expected only on partitioned tables (ADR-0011), mirroring
+/// `triggers::PARTITION_MOVE_TRIGGERS`.
+const PARTITION_MOVE_TRIGGERS: [ExpectedTrigger; 5] = [
+    ExpectedTrigger {
+        name: "zz_auditstream_move_begin",
+        event_label: "BEFORE UPDATE FOR EACH ROW",
+        event_bit: TRIGGER_TYPE_UPDATE,
+        before: true,
+        for_each_row: true,
+        new_table: None,
+        old_table: None,
+        when: Some(triggers::MoveWhen::PartitionKeyChanged),
+    },
+    ExpectedTrigger {
+        name: "auditstream_move_end",
+        event_label: "AFTER UPDATE FOR EACH STATEMENT",
+        event_bit: TRIGGER_TYPE_UPDATE,
+        before: false,
+        for_each_row: false,
+        new_table: Some("new_rows"),
+        old_table: Some("old_rows"),
+        when: Some(triggers::MoveWhen::TransactionMarked),
+    },
+    ExpectedTrigger {
+        name: "auditstream_move_delete",
+        event_label: "AFTER DELETE FOR EACH ROW",
+        event_bit: TRIGGER_TYPE_DELETE,
+        before: false,
+        for_each_row: true,
+        new_table: None,
+        old_table: None,
+        when: Some(triggers::MoveWhen::RowFlagged),
+    },
+    ExpectedTrigger {
+        name: "auditstream_move_insert",
+        event_label: "AFTER INSERT FOR EACH ROW",
+        event_bit: TRIGGER_TYPE_INSERT,
+        before: false,
+        for_each_row: true,
+        new_table: None,
+        old_table: None,
+        when: Some(triggers::MoveWhen::RowFlaggedTake),
+    },
+    ExpectedTrigger {
+        name: "auditstream_move_reset",
+        event_label: "BEFORE INSERT OR UPDATE OR DELETE FOR EACH STATEMENT",
+        event_bit: TRIGGER_TYPE_INSERT | TRIGGER_TYPE_UPDATE | TRIGGER_TYPE_DELETE,
+        before: true,
+        for_each_row: false,
+        new_table: None,
+        old_table: None,
+        when: Some(triggers::MoveWhen::TransactionMarked),
+    },
+];
+
+/// The `WHEN` condition of a row-movement trigger as `pg_get_triggerdef()` prints it on
+/// PostgreSQL 15 to 19. `quoted_keys` are the partition key columns already quoted the way the
+/// server quotes identifiers (`quote_ident()`), or `None` when the trigger compares whole rows.
+fn expected_move_when(when: triggers::MoveWhen, quoted_keys: Option<&[String]>) -> String {
+    let flagged = "(strpos(current_setting('auditstream.move'::text, true), chr((48 + (pg_trigger_depth() % 75)))) > 0)";
+    match when {
+        triggers::MoveWhen::PartitionKeyChanged => match quoted_keys {
+            Some(keys) if !keys.is_empty() => {
+                let image = |row: &str| {
+                    keys.iter()
+                        .map(|k| format!("{row}.{k}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!(
+                    "(NOT record_image_eq(ROW({}), ROW({})))",
+                    image("old"),
+                    image("new")
+                )
+            }
+            _ => "(NOT record_image_eq(old.*, new.*))".to_owned(),
+        },
+        triggers::MoveWhen::RowFlagged => flagged.to_owned(),
+        triggers::MoveWhen::RowFlaggedTake => format!(
+            "({flagged} AND (set_config('auditstream.move'::text, replace(current_setting('auditstream.move'::text, true), chr((48 + (pg_trigger_depth() % 75))), ''::text), true) IS NOT NULL))"
+        ),
+        triggers::MoveWhen::TransactionMarked => {
+            "(to_regclass('pg_temp.auditstream_move_tx'::text) IS NOT NULL)".to_owned()
+        }
+    }
+}
 
 fn disabled_state_label(tgenabled: &str) -> Option<&'static str> {
     match tgenabled {
@@ -3738,6 +4069,7 @@ fn diff_trigger(
     expected: ExpectedTrigger,
     audit_schema: &str,
     expected_args: &[String],
+    expected_when: Option<&str>,
 ) -> Vec<String> {
     let mut diffs = Vec::new();
 
@@ -3756,9 +4088,14 @@ fn diff_trigger(
 
     let is_before = (actual.tgtype & TRIGGER_TYPE_BEFORE) != 0;
     let is_instead = (actual.tgtype & TRIGGER_TYPE_INSTEAD) != 0;
-    if is_before || is_instead {
-        let timing = if is_instead { "INSTEAD OF" } else { "BEFORE" };
-        diffs.push(format!("timing is {timing}, expected AFTER"));
+    if is_instead || is_before != expected.before {
+        let timing = match (is_instead, is_before) {
+            (true, _) => "INSTEAD OF",
+            (false, true) => "BEFORE",
+            (false, false) => "AFTER",
+        };
+        let wanted = if expected.before { "BEFORE" } else { "AFTER" };
+        diffs.push(format!("timing is {timing}, expected {wanted}"));
     }
 
     let actual_events = actual.tgtype & TRIGGER_EVENTS_MASK;
@@ -3770,9 +4107,14 @@ fn diff_trigger(
         ));
     }
 
-    if actual.func_schema != audit_schema || actual.func_name != "capture" {
+    let expected_function = if expected.when.is_some() {
+        triggers::MOVE_FUNCTION
+    } else {
+        "capture"
+    };
+    if actual.func_schema != audit_schema || actual.func_name != expected_function {
         diffs.push(format!(
-            "function is `{}.{}()`, expected `{audit_schema}.capture()`",
+            "function is `{}.{}()`, expected `{audit_schema}.{expected_function}()`",
             actual.func_schema, actual.func_name
         ));
     }
@@ -3790,7 +4132,7 @@ fn diff_trigger(
         ));
     }
 
-    diff_trigger_modifiers(actual, &mut diffs);
+    diff_trigger_modifiers(actual, expected_when, &mut diffs);
     diff_trigger_args(actual, expected_args, &mut diffs);
 
     diffs
@@ -3822,9 +4164,21 @@ fn diff_trigger_args(
     }
 }
 
-fn diff_trigger_modifiers(actual: &TriggerCatalogRow, diffs: &mut Vec<String>) {
-    if actual.has_when {
-        diffs.push("unexpected WHEN clause".to_owned());
+fn diff_trigger_modifiers(
+    actual: &TriggerCatalogRow,
+    expected_when: Option<&str>,
+    diffs: &mut Vec<String>,
+) {
+    match expected_when {
+        None if actual.has_when => diffs.push("unexpected WHEN clause".to_owned()),
+        Some(want) if actual.when_sql.as_deref() != Some(want) => diffs.push(format!(
+            "WHEN clause is {}, expected ({want})",
+            actual
+                .when_sql
+                .as_deref()
+                .map_or_else(|| "missing".to_owned(), |w| format!("({w})"))
+        )),
+        _ => {}
     }
     if actual.has_column_filter {
         diffs.push("unexpected UPDATE OF column filter".to_owned());
@@ -4103,6 +4457,65 @@ mod tests {
     }
 
     #[test]
+    fn partition_move_expectations_match_the_generated_triggers() {
+        for (expected, generated) in PARTITION_MOVE_TRIGGERS
+            .iter()
+            .zip(triggers::PARTITION_MOVE_TRIGGERS)
+        {
+            let name = generated.name;
+            assert_eq!(expected.name, name);
+            let referencing = match (expected.old_table, expected.new_table) {
+                (Some(o), Some(n)) => format!("REFERENCING OLD TABLE AS {o} NEW TABLE AS {n}"),
+                (Some(o), None) => format!("REFERENCING OLD TABLE AS {o}"),
+                (None, Some(n)) => format!("REFERENCING NEW TABLE AS {n}"),
+                (None, None) => String::new(),
+            };
+            assert_eq!(referencing, generated.referencing, "{name}");
+            assert_eq!(expected.before, generated.timing == "BEFORE", "{name}");
+            assert_eq!(
+                format_event_bits(expected.event_bit),
+                generated.event,
+                "{name}"
+            );
+            assert_eq!(expected.for_each_row, generated.level == "ROW", "{name}");
+            assert_eq!(expected.when, Some(generated.when), "{name}");
+            assert_eq!(
+                expected.event_label,
+                format!(
+                    "{} {} FOR EACH {}",
+                    generated.timing, generated.event, generated.level
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn expected_move_when_matches_server_deparse_shapes() {
+        assert_eq!(
+            expected_move_when(
+                triggers::MoveWhen::PartitionKeyChanged,
+                Some(&["b".to_owned()])
+            ),
+            "(NOT record_image_eq(ROW(old.b), ROW(new.b)))"
+        );
+        assert_eq!(
+            expected_move_when(
+                triggers::MoveWhen::PartitionKeyChanged,
+                Some(&["\"C\"".to_owned(), "\"order\"".to_owned(), "b".to_owned()])
+            ),
+            "(NOT record_image_eq(ROW(old.\"C\", old.\"order\", old.b), ROW(new.\"C\", new.\"order\", new.b)))"
+        );
+        assert_eq!(
+            expected_move_when(triggers::MoveWhen::PartitionKeyChanged, None),
+            "(NOT record_image_eq(old.*, new.*))"
+        );
+        assert_eq!(
+            expected_move_when(triggers::MoveWhen::TransactionMarked, None),
+            "(to_regclass('pg_temp.auditstream_move_tx'::text) IS NOT NULL)"
+        );
+    }
+
+    #[test]
     fn diff_trigger_modifiers_catches_when_column_filter_deferrable_and_constraint() {
         let row = TriggerCatalogRow {
             tgrelid: 1,
@@ -4116,18 +4529,26 @@ mod tests {
             func_schema: DEFAULT_SCHEMA.to_owned(),
             func_name: "capture".to_owned(),
             has_when: true,
+            when_sql: Some("true".to_owned()),
             has_column_filter: true,
             tgdeferrable: true,
             tginitdeferred: true,
             is_constraint: true,
         };
         let mut diffs = Vec::new();
-        diff_trigger_modifiers(&row, &mut diffs);
+        diff_trigger_modifiers(&row, None, &mut diffs);
         assert_eq!(diffs.len(), 4, "{diffs:?}");
         assert!(diffs[0].contains("WHEN"));
         assert!(diffs[1].contains("UPDATE OF"));
         assert!(diffs[2].contains("DEFERRABLE"));
         assert!(diffs[3].contains("CONSTRAINT"));
+
+        let mut diffs = Vec::new();
+        diff_trigger_modifiers(&row, Some("(old.b IS DISTINCT FROM new.b)"), &mut diffs);
+        assert!(
+            diffs[0].contains("WHEN clause is (true), expected"),
+            "{diffs:?}"
+        );
     }
 
     #[test]

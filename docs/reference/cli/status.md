@@ -26,7 +26,7 @@ When `capture.tables` is empty, it inspects `public` plus any schema holding ins
 
 ### Text output
 
-Lists every table in scope as `captured` or `uncaptured`, with its trigger state (`enabled`, `disabled`, `partial`, or `none`) and excluded columns.
+Lists every table in scope as `captured` or `uncaptured`, with its trigger state (`enabled`, `disabled`, `partial`, or `none`) and excluded columns. A partitioned table counts as `partial` until it has the five row-movement triggers in addition to the four capture triggers.
 Then prints history table statistics from PostgreSQL catalogs (`pg_class.reltuples`, `pg_total_relation_size`, and `EXISTS (... LIMIT 1)` on `changes_default`).
 When drift or partition problems exist, the output ends with a hint to run `auditstream verify`.
 
