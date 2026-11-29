@@ -7,7 +7,7 @@ See [The contract](../docs/handbook/contract.md) and [Documentation](../docs/han
 ## Ownership and review
 
 - **Human-led:** A maintainer leads every change to `spec/`. Spec issues are not labeled `agent-ready`; an agent may only draft a change when asked by a maintainer.
-- **Two-maintainer approval:** Changes under `spec/` require two maintainers before merge; a maintainer who authors the pull request counts as one of them.
+- **Maintainer:** Changes under `spec/` require one maintainer before merge, who may be the author of the pull request.
 - **Cross-repository order:** Contract changes land in `auditstream/spec/` first, are released with a spec version bump and tagged conformance fixtures, and only then are implemented in `auditstream` and adapter repositories through separate sub-issues.
 
 ## Requirements for normative changes
