@@ -89,16 +89,8 @@ Each database has its own owner role.
   Before committing, the migration locks the owner role and checks again, also when another session created the role meanwhile.
   Two databases that migrate at the same time with the same `capture.owner_role` therefore cannot both use it.
   On PostgreSQL 15, that lock needs a superuser or a `CREATEROLE` migration role.
-- **Upgrade from v0.1:** rerun `auditstream init` and apply the new migration as the role that installed v0.1, or as a superuser.
-  It moves the schema, the history table, its partitions, and the three functions to the database's owner role.
-  Rows stay, and so do the grants to `capture.app_roles`, `capture.reader_roles` and the read-only roles.
-  It stops before changing anything when the audit schema holds other objects, or triggers or rules on the history tables, or when `auditstream_owner` owns large objects in the database, and names them.
-  It revokes privileges held by roles that other members of `auditstream_owner` can act as.
-  It also removes the default privileges of `auditstream_owner` in the schema, and resets the history tables and privileges to the generated definition as every migration does.
-  It keeps the policies on `changes`: review the ones `verify` lists, and drop those you did not create.
-  It never drops or changes `auditstream_owner`, which databases that are not upgraded yet still use.
-  Upgrade every database on the server, then revoke the remaining memberships in `auditstream_owner` or drop the role.
-  Where several databases shared `auditstream_owner`, also review the grants on each audit schema after the upgrade.
+- **Coming from 0.1.0:** upgrading in place is not supported; [reinstall](../reference/cli/init.md#validation-and-re-run-behavior).
+  Drop the role `auditstream_owner` when no database on the server uses it any more.
 - **Verification:** `auditstream verify` reports any non-superuser role holding `SET` or `INHERIT` on the owner role.
   It also reports roles holding `ADMIN` on it, unless they are trusted migration roles.
   List those in `capture.migrator_roles`; when the list is not set, only the database owner is trusted.

@@ -63,6 +63,8 @@ docker compose down -v
 
 If port `5432` is already in use locally, prefix with `AUDITSTREAM_PG_PORT=55432`.
 
+> The quick starts connect as a superuser to stay short. A superuser, the owner of the audited tables and the migration role can change or bypass the history. In a real setup, connect the application as a separate role without those privileges and list it in `capture.app_roles`: it can read the history and call `log_event()`, and PostgreSQL rejects its writes to the history with `ERROR 42501`.
+
 ### Manual 6-command walkthrough
 
 Or run these six commands from an empty directory with Docker, `psql`, and `auditstream` installed:
