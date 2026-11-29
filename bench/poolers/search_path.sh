@@ -62,10 +62,15 @@ printf '[capture]\ntables = ["public.invoice", "public.orders"]\n' >"$WORK/insta
 if [ "$(psql "$ADMIN_DB" -XAt -c "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = '$APP_ROLE'")" != t ]; then
   psql "$ADMIN_DB" -qX -v ON_ERROR_STOP=1 -c "GRANT SELECT, INSERT, UPDATE ON public.invoice, public.orders TO \"$APP_ROLE\"" >/dev/null
   printf 'app_roles = ["%s"]\n' "$APP_ROLE" >>"$WORK/install/auditstream.toml"
+  echo "$APP_ROLE" >"$WORK/app_role"
 fi
 (cd "$WORK/install" && "$AUDITSTREAM_BIN" --database-url "$ADMIN_DB" init --migrations sql >/dev/null)
 MIGRATION=$(ls "$WORK"/install/migrations/*.sql | head -1)
 psql "$ADMIN_DB" -qX -v ON_ERROR_STOP=1 -f "$MIGRATION" >/dev/null
+if [ -s "$WORK/app_role" ]; then
+  psql "$ADMIN_DB" -qX -v ON_ERROR_STOP=1 -c "GRANT USAGE ON SCHEMA auditstream TO \"$APP_ROLE\"" \
+    -c "GRANT SELECT ON auditstream.changes TO \"$APP_ROLE\"" >/dev/null
+fi
 psql "$ADMIN_DB" -qX -v ON_ERROR_STOP=1 -c "INSERT INTO public.invoice VALUES (1, 'open'), (2, 'sent')" \
   -c "INSERT INTO public.orders VALUES (1, 'eu', 10)" -c "UPDATE public.orders SET region = 'us' WHERE id = 1" >/dev/null
 if [ "$PLANT" = 1 ]; then
