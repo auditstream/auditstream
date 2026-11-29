@@ -27,9 +27,9 @@
 //! remain explicit outside regexes so PostgreSQL's 255 quantifier cap is never reached.
 
 use crate::ddl::{
-    DEFAULT_SCHEMA, OWNER_ROLE, do_block, dollar_tag_avoiding, enter_owner_role_sql, quote_ident,
-    quote_literal, restore_prev_role_sql, role_grant_cleanup_sql, role_grant_setup_sql,
-    tx_begin_guard_sql,
+    DEFAULT_SCHEMA, OWNER_ROLE, check_search_path_pinned_sql, do_block, dollar_tag_avoiding,
+    enter_owner_role_sql, pin_search_path_sql, quote_ident, quote_literal, restore_prev_role_sql,
+    restore_search_path_sql, role_grant_cleanup_sql, role_grant_setup_sql, tx_begin_guard_sql,
 };
 
 /// Trigger specification for a single audited PostgreSQL table.
@@ -145,7 +145,9 @@ pub fn generate(options: &TriggerOptions) -> Vec<String> {
     let owner_lit = quote_literal(OWNER_ROLE);
 
     let body = generate_body(options);
-    let mut stmts = Vec::with_capacity(body.len() + 3);
+    let mut stmts = Vec::with_capacity(body.len() + 6);
+    stmts.push(pin_search_path_sql());
+    stmts.push(check_search_path_pinned_sql());
     stmts.push(tx_begin_guard_sql());
     stmts.push(role_grant_setup_sql(
         &owner_q,
@@ -159,6 +161,7 @@ pub fn generate(options: &TriggerOptions) -> Vec<String> {
         &owner_q,
         "auditstream._triggers_granted_self",
     ));
+    stmts.push(restore_search_path_sql());
     stmts
 }
 
@@ -295,7 +298,7 @@ BEGIN
        AND p.proname IN ('resolve_actor', 'capture')
        AND p.prokind = 'f'
        AND p.pronargs = 0
-       AND p.proowner <> {owner_lit}::pg_catalog.regrole
+       AND p.proowner OPERATOR(pg_catalog.<>) {owner_lit}::pg_catalog.regrole::pg_catalog.oid
   ) INTO need_reconcile;
 
   IF NOT need_reconcile THEN
@@ -331,7 +334,7 @@ BEGIN
          AND p.proname = fn_name
          AND p.prokind = 'f'
          AND p.pronargs = 0
-         AND p.proowner <> {owner_lit}::pg_catalog.regrole
+         AND p.proowner OPERATOR(pg_catalog.<>) {owner_lit}::pg_catalog.regrole::pg_catalog.oid
     ) THEN
       EXECUTE pg_catalog.format('ALTER FUNCTION %I.%I() OWNER TO %I', {schema_lit}, fn_name, {owner_lit});
     END IF;

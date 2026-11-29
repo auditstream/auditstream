@@ -16,12 +16,40 @@ use std::time::Duration;
 
 use sqlx::ConnectOptions as _;
 pub use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions, PgSslMode};
+use sqlx::{Postgres, Transaction};
 use thiserror::Error;
 use tokio as _;
 
 /// Crate identifier retained for workspace smoke checks.
 pub const CRATE_NAME: &str = "auditstream-pg";
+
+/// `search_path` that every transaction Auditstream opens runs with: only the system catalogs
+/// and the session's own temporary schema, so its queries never bind an operator, function or
+/// relation that another role created in a schema on the session's `search_path`.
+pub const PINNED_SEARCH_PATH: &str = "pg_catalog, pg_temp";
+
+/// Pins [`PINNED_SEARCH_PATH`] for the rest of the transaction open on `conn`.
+///
+/// The setting is transaction-local (`SET LOCAL`): it ends with the transaction, whether it
+/// commits or rolls back, so it never stays on the session. A transaction-mode connection
+/// pooler therefore never hands it to another client, and every transaction Auditstream opens
+/// pins it again.
+pub(crate) async fn pin_search_path(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql("SET LOCAL search_path = pg_catalog, pg_temp")
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Begins a transaction on `pool` and pins its `search_path` ([`pin_search_path`]).
+pub(crate) async fn begin_pinned(
+    pool: &PgPool,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    pin_search_path(&mut tx).await?;
+    Ok(tx)
+}
 
 /// Default maximum pool size opened by [`connect`].
 const DEFAULT_MAX_CONNECTIONS: u32 = 5;
@@ -322,6 +350,11 @@ fn enforce_tls_policy(pg_opts: &PgConnectOptions, policy: TlsPolicy) -> Result<(
 ///
 /// Re-exported so callers such as the `auditstream` CLI binary can connect to PostgreSQL and
 /// pass `&PgPool` to `auditstream-pg` APIs without depending on `sqlx` directly.
+///
+/// The pool's sessions keep their own settings. Every `auditstream-pg` function that queries the
+/// pool does so in a transaction that pins `search_path` to [`PINNED_SEARCH_PATH`] with
+/// `SET LOCAL`, so the pin ends with the transaction and a transaction-mode pooler never hands
+/// it to another client.
 ///
 /// # Errors
 ///

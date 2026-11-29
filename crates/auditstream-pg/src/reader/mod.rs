@@ -170,6 +170,42 @@ fn handle_optional_catalog_result<T>(
     }
 }
 
+/// Begins a `READ COMMITTED, READ ONLY` transaction on `conn` with the pinned `search_path`, so
+/// statements that used to run as autocommit queries keep a fresh snapshot each (whatever
+/// `default_transaction_isolation` says) while binding only `pg_catalog` objects.
+async fn begin_read_committed_pinned(
+    conn: &mut PgConnection,
+) -> Result<sqlx::Transaction<'_, Postgres>, sqlx::Error> {
+    let mut tx = conn.begin().await?;
+    (&mut *tx)
+        .execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+        .await?;
+    crate::pin_search_path(&mut tx).await?;
+    Ok(tx)
+}
+
+/// Runs an optional catalog probe inside a savepoint, so an expected error (which the caller
+/// classifies) rolls back only the probe and not the surrounding transaction.
+async fn optional_probe<T>(
+    conn: &mut PgConnection,
+    sql: &'static str,
+) -> Result<Option<T>, sqlx::Error>
+where
+    T: Send + Unpin,
+    (T,): for<'r> FromRow<'r, sqlx::postgres::PgRow>,
+{
+    let mut savepoint = conn.begin().await?;
+    let res = sqlx::query_scalar::<_, T>(sql)
+        .fetch_optional(&mut *savepoint)
+        .await;
+    if res.is_ok() {
+        savepoint.commit().await?;
+    } else {
+        savepoint.rollback().await?;
+    }
+    res
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WalfileProbeOutcome {
     Timeline(u32),
@@ -202,11 +238,11 @@ async fn query_standby_timeline_id(
     if (caps & CAP_WAL_RECEIVER) == 0 {
         return Ok(None);
     }
-    let res = sqlx::query_scalar::<_, i32>(
+    let res = optional_probe::<i32>(
+        conn,
         "SELECT received_tli FROM pg_catalog.pg_stat_wal_receiver \
          WHERE received_tli IS NOT NULL LIMIT 1",
     )
-    .fetch_optional(conn)
     .await;
     Ok(
         handle_optional_catalog_result(res, "failed to query pg_stat_wal_receiver timeline_id")?
@@ -221,10 +257,11 @@ async fn query_checkpoint_timeline_id(
     if (caps & CAP_CHECKPOINT) == 0 {
         return Ok(None);
     }
-    let res =
-        sqlx::query_scalar::<_, i32>("SELECT timeline_id FROM pg_catalog.pg_control_checkpoint()")
-            .fetch_optional(conn)
-            .await;
+    let res = optional_probe::<i32>(
+        conn,
+        "SELECT timeline_id FROM pg_catalog.pg_control_checkpoint()",
+    )
+    .await;
     Ok(
         handle_optional_catalog_result(res, "failed to query pg_control_checkpoint timeline_id")?
             .and_then(pg_int4_to_timeline_id),
@@ -241,10 +278,10 @@ async fn resolve_timeline_id(
     }
 
     if (caps & CAP_WALFILE) != 0 {
-        let res = sqlx::query_scalar::<_, String>(
+        let res = optional_probe::<String>(
+            &mut *conn,
             "SELECT pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_lsn())",
         )
-        .fetch_optional(&mut *conn)
         .await;
         match classify_walfile_result(res)? {
             WalfileProbeOutcome::Timeline(tl) => return Ok(Some(tl)),
@@ -268,8 +305,10 @@ async fn resolve_timeline_id(
 /// On standbys (`pg_is_in_recovery() = true`), `timeline_id` reads `pg_stat_wal_receiver.received_tli`
 /// when readable rather than stale restartpoint metadata in `pg_control_checkpoint()`.
 ///
-/// Note: statements run as autocommit queries on one checked-out pool slot (compatible with
-/// `PgBouncer` transaction pooling; avoid targeting a heterogeneous multi-replica load balancer).
+/// Note: statements run in one short `READ COMMITTED, READ ONLY` transaction with the pinned
+/// `search_path` on one checked-out pool slot (compatible with `PgBouncer` transaction pooling;
+/// avoid targeting a heterogeneous multi-replica load balancer). Optional probes run in
+/// savepoints, so a probe that the role may not run does not abort the others.
 ///
 /// # Errors
 ///
@@ -293,6 +332,11 @@ pub async fn database_identity(
         .acquire()
         .await
         .map_err(|err| SourceError::backend("failed to acquire database connection", err))?;
+    let mut tx = begin_read_committed_pinned(&mut conn)
+        .await
+        .map_err(|err| {
+            SourceError::backend("failed to begin database identity transaction", err)
+        })?;
 
     let row: IdentityRow = sqlx::query_as(
         "SELECT \
@@ -317,7 +361,7 @@ pub async fn database_identity(
          WHERE d.datname = pg_catalog.current_database()",
     )
     .bind(audit_schema)
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|err| SourceError::backend("failed to query database identity", err))?;
 
@@ -333,17 +377,20 @@ pub async fn database_identity(
         .transpose()?;
 
     let system_identifier = if row.can_read_system_id {
-        let res = sqlx::query_scalar::<_, String>(
+        let res = optional_probe::<String>(
+            &mut tx,
             "SELECT system_identifier::text FROM pg_catalog.pg_control_system()",
         )
-        .fetch_optional(&mut *conn)
         .await;
         handle_optional_catalog_result(res, "failed to query pg_control_system system_identifier")?
     } else {
         None
     };
 
-    let timeline_id = resolve_timeline_id(&mut conn, row.in_recovery, row.timeline_caps).await?;
+    let timeline_id = resolve_timeline_id(&mut tx, row.in_recovery, row.timeline_caps).await?;
+    tx.commit()
+        .await
+        .map_err(|err| SourceError::backend("failed to end database identity transaction", err))?;
 
     Ok(DatabaseIdentity {
         system_identifier,
@@ -598,8 +645,11 @@ pub async fn verify_resume_state(
         .acquire()
         .await
         .map_err(|err| SourceError::backend("failed to acquire database connection", err))?;
+    let mut tx = begin_read_committed_pinned(&mut conn)
+        .await
+        .map_err(|err| SourceError::backend("failed to begin export resume verification", err))?;
 
-    let (xmin, in_recovery) = fetch_snapshot_status(&mut conn).await?;
+    let (xmin, in_recovery) = fetch_snapshot_status(&mut tx).await?;
     if cursor_is_ahead_of_xmin(check.cursor, xmin) {
         return Err(cursor_ahead_error(check.cursor, xmin, in_recovery));
     }
@@ -608,16 +658,10 @@ pub async fn verify_resume_state(
 
     if let Some(anchor) = check.anchor {
         validate_anchor(anchor, check.cursor, xmin)?;
-        verify_boundary_anchor(&mut conn, audit_schema, anchor, timeline_change).await?;
+        verify_boundary_anchor(&mut tx, audit_schema, anchor, timeline_change).await?;
         if check.cursor.id == 0 {
-            verify_drained_gap_empty(
-                &mut conn,
-                audit_schema,
-                anchor,
-                check.cursor,
-                timeline_change,
-            )
-            .await?;
+            verify_drained_gap_empty(&mut tx, audit_schema, anchor, check.cursor, timeline_change)
+                .await?;
         }
     } else if let Some((old, new)) = timeline_change
         && check.cursor > Cursor::new(0, 0)
@@ -629,6 +673,9 @@ pub async fn verify_resume_state(
         )));
     }
 
+    tx.commit()
+        .await
+        .map_err(|err| SourceError::backend("failed to end export resume verification", err))?;
     Ok(())
 }
 
@@ -665,6 +712,9 @@ pub async fn fetch_export_lag(
         .map_err(|err| SourceError::backend("failed to begin export lag transaction", err))?;
     (&mut *tx)
         .execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .await
+        .map_err(|err| SourceError::backend("failed to configure export lag transaction", err))?;
+    crate::pin_search_path(&mut tx)
         .await
         .map_err(|err| SourceError::backend("failed to configure export lag transaction", err))?;
 
@@ -814,7 +864,13 @@ pub async fn check_export_rls(
         .acquire()
         .await
         .map_err(|err| SourceError::backend("failed to acquire database connection", err))?;
-    let inspection = crate::rls::inspect_parent_rls_on_conn(&mut conn, audit_schema)
+    let mut tx = begin_read_committed_pinned(&mut conn)
+        .await
+        .map_err(|err| SourceError::backend("failed to inspect Row-Level Security posture", err))?;
+    let inspection = crate::rls::inspect_parent_rls_on_conn(&mut tx, audit_schema)
+        .await
+        .map_err(|err| SourceError::backend("failed to inspect Row-Level Security posture", err))?;
+    tx.commit()
         .await
         .map_err(|err| SourceError::backend("failed to inspect Row-Level Security posture", err))?;
     Ok(inspection.status)
@@ -837,7 +893,13 @@ pub async fn ensure_export_rls_safe(pool: &PgPool, audit_schema: &str) -> Result
         .acquire()
         .await
         .map_err(|err| SourceError::backend("failed to acquire database connection", err))?;
-    crate::rls::ensure_export_rls_safe_on_conn(&mut conn, audit_schema).await
+    let mut tx = begin_read_committed_pinned(&mut conn)
+        .await
+        .map_err(|err| SourceError::backend("failed to inspect Row-Level Security posture", err))?;
+    crate::rls::ensure_export_rls_safe_on_conn(&mut tx, audit_schema).await?;
+    tx.commit()
+        .await
+        .map_err(|err| SourceError::backend("failed to inspect Row-Level Security posture", err))
 }
 
 /// Commit-safe PostgreSQL implementation of [`EventSource`] backed by an `xid8` snapshot
@@ -1013,7 +1075,13 @@ impl PgEventSource {
             self.pool.acquire().await.map_err(|err| {
                 SourceError::backend("failed to acquire database connection", err)
             })?;
-        let (xmin, in_recovery) = fetch_snapshot_status(&mut conn).await?;
+        let mut tx = begin_read_committed_pinned(&mut conn)
+            .await
+            .map_err(|err| SourceError::backend("failed to fetch pg_snapshot_xmin", err))?;
+        let (xmin, in_recovery) = fetch_snapshot_status(&mut tx).await?;
+        tx.commit()
+            .await
+            .map_err(|err| SourceError::backend("failed to fetch pg_snapshot_xmin", err))?;
         self.last_snapshot_xmin = Some(xmin);
         Ok((conn, xmin, in_recovery))
     }
@@ -1044,33 +1112,22 @@ impl PgEventSource {
         max: usize,
         limit_i64: i64,
     ) -> Result<(Vec<ChangeRow>, bool, Option<BoundaryAnchor>), SourceError> {
-        if self.allow_rls_filtered {
-            let mut rows = self.fetch_batch_rows(conn, xmin, limit_i64).await?;
-            let has_more = rows.len() > max;
-            rows.truncate(max);
-            let tail = self
-                .resolve_tail_for_batch(conn, &rows, has_more, xmin)
-                .await?;
-            return Ok((rows, has_more, tail));
-        }
-
-        // Run each guarded batch inside a short `READ COMMITTED, READ ONLY` transaction
-        // (PgBouncer-compatible, immune to `default_transaction_isolation = repeatable read`):
-        // 1) fail closed before touching `{schema}.changes` (never evaluating hostile policies),
-        // 2) execute the scan (acquiring `AccessShareLock` on `{schema}.changes` until commit,
+        // Run each batch inside a short `READ COMMITTED, READ ONLY` transaction with the pinned
+        // `search_path` (PgBouncer-compatible, immune to
+        // `default_transaction_isolation = repeatable read`). Unless RLS-filtered exports are
+        // allowed, the batch also:
+        // 1) fails closed before touching `{schema}.changes` (never evaluating hostile policies),
+        // 2) executes the scan (acquiring `AccessShareLock` on `{schema}.changes` until commit,
         //    blocking concurrent `ALTER TABLE ... ENABLE RLS` / `CREATE POLICY`),
-        // 3) re-check RLS posture on a fresh `READ COMMITTED` snapshot before committing while
+        // 3) re-checks RLS posture on a fresh `READ COMMITTED` snapshot before committing while
         //    holding `AccessShareLock` so a policy committed between steps 1 and 2 can never
         //    silently drop rows or advance the cursor.
-        let mut tx = conn
-            .begin()
+        let mut tx = begin_read_committed_pinned(conn)
             .await
-            .map_err(|err| SourceError::backend("failed to begin guarded export batch", err))?;
-        (&mut *tx)
-            .execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
-            .await
-            .map_err(|err| SourceError::backend("failed to set read-only export batch", err))?;
-        crate::rls::ensure_export_rls_safe_on_conn(&mut tx, &self.audit_schema).await?;
+            .map_err(|err| SourceError::backend("failed to begin export batch", err))?;
+        if !self.allow_rls_filtered {
+            crate::rls::ensure_export_rls_safe_on_conn(&mut tx, &self.audit_schema).await?;
+        }
 
         let mut rows = self.fetch_batch_rows(&mut tx, xmin, limit_i64).await?;
         let has_more = rows.len() > max;
@@ -1079,7 +1136,9 @@ impl PgEventSource {
             .resolve_tail_for_batch(&mut tx, &rows, has_more, xmin)
             .await?;
 
-        crate::rls::ensure_export_rls_safe_on_conn(&mut tx, &self.audit_schema).await?;
+        if !self.allow_rls_filtered {
+            crate::rls::ensure_export_rls_safe_on_conn(&mut tx, &self.audit_schema).await?;
+        }
         tx.commit()
             .await
             .map_err(|err| SourceError::backend("failed to commit guarded export batch", err))?;
@@ -1312,9 +1371,15 @@ pub async fn lookup(
 ) -> Result<Vec<Event>, SourceError> {
     let mut qb = build_lookup_query_sql(audit_schema, query);
 
+    let mut tx = crate::begin_pinned(pool)
+        .await
+        .map_err(|err| SourceError::backend("failed to query history lookup", err))?;
     let rows: Vec<ChangeRow> = qb
         .build_query_as()
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| SourceError::backend("failed to query history lookup", err))?;
+    tx.commit()
         .await
         .map_err(|err| SourceError::backend("failed to query history lookup", err))?;
 

@@ -109,6 +109,79 @@ pub(crate) fn dollar_tag_avoiding(avoids: &[&str]) -> String {
     }
 }
 
+/// Name of the transaction-local setting that keeps the `search_path` a generated statement
+/// sequence found, so [`restore_search_path_sql`] can put it back.
+const SAVED_SEARCH_PATH_SETTING: &str = "auditstream._search_path";
+
+/// First statement of every generated statement sequence: saves the session's `search_path` and
+/// pins it to `pg_catalog, pg_temp` for the rest of the enclosing transaction, so no operator,
+/// function or relation that another role created in a schema on the caller's `search_path` can
+/// be bound by the statements that follow, which may run with superuser privileges. The block
+/// itself calls only schema-qualified functions and uses no operator.
+pub(crate) fn pin_search_path_sql() -> String {
+    format!(
+        "DO $$\n\
+BEGIN\n  \
+  PERFORM pg_catalog.set_config('{SAVED_SEARCH_PATH_SETTING}', pg_catalog.current_setting('search_path'), true);\n  \
+  PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);\n\
+END\n\
+$$"
+    )
+}
+
+/// Second statement of every generated statement sequence: stops the run unless the
+/// `search_path` is pinned to `pg_catalog, pg_temp` (spaces ignored) when it runs.
+///
+/// The pin of [`pin_search_path_sql`] lasts only for its transaction. A runner that sends each
+/// statement in its own transaction and does not stop on errors (`psql -f` without `-1` and
+/// `ON_ERROR_STOP`, for example) would otherwise run the remaining statements under the caller's
+/// `search_path`. When the pin is not in effect, the block first pins `search_path` for the rest
+/// of the session, then warns, then ends the session: raising an error does not stop such a
+/// runner, losing the connection does (non-interactive `psql` exits with status 2). It first
+/// resets `role` for the session, so a `role` setting on the database or the runner's role (which
+/// makes `current_user` a role that may not end the session user's session) cannot keep the
+/// session alive: through a transaction-mode pooler, the remaining statements of such a runner
+/// would otherwise reach other server sessions that are not pinned. Ending the session can still
+/// fail (`EXECUTE` on `pg_terminate_backend` revoked from a non-superuser runner); the error is
+/// then caught, which also undoes the role reset, so the session keeps the session-level pin and
+/// the runner goes on only under it. A session whose own
+/// `search_path` is already pinned (`PGOPTIONS='-c search_path=pg_catalog,pg_temp'`) passes. The
+/// block runs under the caller's `search_path`, so it calls only schema-qualified functions and
+/// uses no operator.
+pub(crate) fn check_search_path_pinned_sql() -> String {
+    "DO $$\n\
+DECLARE\n  \
+  caller_path pg_catalog.text := pg_catalog.current_setting('search_path');\n\
+BEGIN\n  \
+  IF NOT pg_catalog.texteq(pg_catalog.replace(caller_path, ' ', ''), 'pg_catalog,pg_temp') THEN\n    \
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', false);\n    \
+    RAISE WARNING 'Auditstream setup is not running in one transaction: search_path was %, not pg_catalog, pg_temp; this session now uses pg_catalog, pg_temp and is being ended before any change', caller_path\n      \
+      USING HINT = 'Run the generated statements in one transaction, for example with psql -1 -v ON_ERROR_STOP=1, Prisma Migrate or Drizzle''s migrator.';\n    \
+    BEGIN\n      \
+      PERFORM pg_catalog.set_config('role', 'none', false);\n      \
+      PERFORM pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid());\n    \
+    EXCEPTION WHEN OTHERS THEN\n      \
+      RAISE WARNING 'Auditstream could not end this session (%); its search_path stays pg_catalog, pg_temp, so the remaining statements run without the transaction but with the pinned search_path', SQLERRM;\n    \
+    END;\n  \
+  END IF;\n\
+END\n\
+$$"
+    .to_owned()
+}
+
+/// Last statement of every generated statement sequence: restores the `search_path` that
+/// [`pin_search_path_sql`] saved, so statements that a migration runner executes later in the
+/// same transaction (for example Drizzle's next migration file) see the caller's `search_path`.
+pub(crate) fn restore_search_path_sql() -> String {
+    format!(
+        "DO $$\n\
+BEGIN\n  \
+  PERFORM pg_catalog.set_config('search_path', pg_catalog.current_setting('{SAVED_SEARCH_PATH_SETTING}'), true);\n\
+END\n\
+$$"
+    )
+}
+
 /// Marks the enclosing transaction for standalone [`generate`] and [`crate::triggers::generate`]
 /// sequences so role self-grant setup rejects autocommit callers before mutating roles.
 pub(crate) fn tx_begin_guard_sql() -> String {
@@ -376,13 +449,16 @@ pub(crate) struct GeneratedDdl {
 /// preserve `audited_table -> changes` lock ordering.
 pub fn generate(options: &DdlOptions) -> Vec<String> {
     let parts = generate_parts(options);
-    let mut stmts = Vec::with_capacity(parts.setup.len() + 5);
+    let mut stmts = Vec::with_capacity(parts.setup.len() + 8);
+    stmts.push(pin_search_path_sql());
+    stmts.push(check_search_path_pinned_sql());
     stmts.push(tx_begin_guard_sql());
     stmts.extend(parts.setup);
     stmts.push(parts.toast_compression);
     stmts.push(parts.future_partitions);
     stmts.push(parts.brin_autosummarize);
     stmts.push(parts.role_cleanup);
+    stmts.push(restore_search_path_sql());
     stmts
 }
 
@@ -461,7 +537,7 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM pg_catalog.pg_namespace
      WHERE nspname = {schema_lit}
-       AND nspowner <> {owner_lit}::pg_catalog.regrole
+       AND nspowner OPERATOR(pg_catalog.<>) {owner_lit}::pg_catalog.regrole::pg_catalog.oid
   ) THEN
     EXECUTE pg_catalog.format('ALTER SCHEMA %I OWNER TO %I', {schema_lit}, {owner_lit});
   END IF;
@@ -482,7 +558,7 @@ BEGIN
     SELECT 1
       FROM tree
       JOIN pg_catalog.pg_class c ON c.oid = tree.relid
-     WHERE c.relowner <> {owner_lit}::pg_catalog.regrole
+     WHERE c.relowner OPERATOR(pg_catalog.<>) {owner_lit}::pg_catalog.regrole::pg_catalog.oid
   ) OR EXISTS (
     SELECT 1
       FROM pg_catalog.pg_proc p
@@ -496,7 +572,7 @@ BEGIN
          'pg_catalog.jsonb'::pg_catalog.regtype::pg_catalog.oid,
          'pg_catalog.jsonb'::pg_catalog.regtype::pg_catalog.oid
        ])::pg_catalog.oidvector
-       AND p.proowner <> {owner_lit}::pg_catalog.regrole
+       AND p.proowner OPERATOR(pg_catalog.<>) {owner_lit}::pg_catalog.regrole::pg_catalog.oid
   ) INTO need_reconcile;
 
   IF NOT need_reconcile THEN
@@ -541,7 +617,7 @@ BEGIN
       FROM tree
       JOIN pg_catalog.pg_class c ON c.oid = tree.relid
       JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace
-     WHERE c.relowner <> {owner_lit}::pg_catalog.regrole
+     WHERE c.relowner OPERATOR(pg_catalog.<>) {owner_lit}::pg_catalog.regrole::pg_catalog.oid
      ORDER BY cn.nspname, c.relname
   LOOP
     EXECUTE pg_catalog.format('ALTER TABLE %I.%I OWNER TO %I', obj_schema, obj_name, {owner_lit});
@@ -561,7 +637,7 @@ BEGIN
      ])::pg_catalog.oidvector;
   IF fn_oid IS NOT NULL AND EXISTS (
     SELECT 1 FROM pg_catalog.pg_proc
-     WHERE oid = fn_oid AND proowner <> {owner_lit}::pg_catalog.regrole
+     WHERE oid = fn_oid AND proowner OPERATOR(pg_catalog.<>) {owner_lit}::pg_catalog.regrole::pg_catalog.oid
   ) THEN
     EXECUTE pg_catalog.format('ALTER FUNCTION %I.log_event(text, jsonb, jsonb) OWNER TO %I', {schema_lit}, {owner_lit});
   END IF;

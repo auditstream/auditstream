@@ -458,7 +458,9 @@ fn compose_statements_inner(
         }
     }
 
-    std::iter::once(SET_LOCK_TIMEOUT.to_owned())
+    std::iter::once(ddl::pin_search_path_sql())
+        .chain(std::iter::once(ddl::check_search_path_pinned_sql()))
+        .chain(std::iter::once(SET_LOCK_TIMEOUT.to_owned()))
         .chain(std::iter::once(REQUIRE_TRANSACTION.to_owned()))
         .chain(ddl_parts.setup)
         .chain(trigger_stmts)
@@ -468,6 +470,7 @@ fn compose_statements_inner(
         .chain(std::iter::once(ddl_parts.brin_autosummarize))
         .chain(std::iter::once(ddl_parts.role_cleanup))
         .chain(std::iter::once(RESTORE_LOCK_TIMEOUT.to_owned()))
+        .chain(std::iter::once(ddl::restore_search_path_sql()))
         .collect()
 }
 
@@ -688,9 +691,15 @@ mod tests {
         );
         assert_eq!(stmts, compose_statements(&opts, &[]));
 
-        assert_eq!(stmts.first().map(String::as_str), Some(SET_LOCK_TIMEOUT));
-        assert_eq!(stmts.get(1).map(String::as_str), Some(REQUIRE_TRANSACTION));
-        assert_eq!(stmts.last().map(String::as_str), Some(RESTORE_LOCK_TIMEOUT));
+        assert_eq!(stmts.first(), Some(&ddl::pin_search_path_sql()));
+        assert_eq!(stmts.get(1), Some(&ddl::check_search_path_pinned_sql()));
+        assert_eq!(stmts.get(2).map(String::as_str), Some(SET_LOCK_TIMEOUT));
+        assert_eq!(stmts.get(3).map(String::as_str), Some(REQUIRE_TRANSACTION));
+        assert_eq!(
+            stmts.get(stmts.len() - 2).map(String::as_str),
+            Some(RESTORE_LOCK_TIMEOUT)
+        );
+        assert_eq!(stmts.last(), Some(&ddl::restore_search_path_sql()));
 
         // Role elevation runs once (no duplicate triggers::generate self-grant block).
         assert_eq!(

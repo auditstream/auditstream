@@ -4,7 +4,7 @@
 
 `auditstream init` introspects your PostgreSQL database, validates the selected tables and excluded columns, and writes an idempotent capture migration.
 It writes migration files and updates `auditstream.toml` only.
-Apply the generated files using your project's own migration tool (Prisma Migrate, Drizzle, or `psql`).
+Apply the generated files using your project's own migration tool: Prisma Migrate for the `prisma` format, Drizzle's migrator for the `drizzle` format, and `psql` (ideally `psql -1 -v ON_ERROR_STOP=1 -f <file>`) for the `sql` format.
 
 ## Synopsis
 
@@ -24,6 +24,7 @@ auditstream [GLOBAL OPTIONS] init [OPTIONS]
 
 Flags override the corresponding keys in `auditstream.toml`.
 Unqualified CLI `--table <name>` values resolve to `public.<name>` and are written normalized as `public.<name>` in `auditstream.toml`.
+They never resolve through the database's or the role's `search_path`: the CLI runs every query in a transaction that sets `search_path = pg_catalog, pg_temp` for that transaction only.
 Tables read from `auditstream.toml` (`capture.tables`) and `--exclude` entries require explicit schema qualification.
 
 ## Migration layout autodetection
@@ -77,6 +78,24 @@ Prisma file without `--single-transaction` — are rejected before any DDL runs.
 migrator (Prisma Migrate, `psql`, or Drizzle with `node-postgres`, `postgres.js`, or the Neon
 WebSocket `neon-serverless` driver) to apply migrations; `@auditstream/drizzle/neon-http` remains
 fully supported for application queries.
+
+Every generated file starts by pinning `search_path` to `pg_catalog, pg_temp` for its transaction.
+Its second statement checks that the pin is in effect. When it is not (because the runner sent the
+first statement in a transaction of its own), it pins `search_path` for the rest of the session,
+prints a warning and, before anything changes, ends the session when it can; non-interactive `psql`
+then exits with status 2. It resets `role` for the session first, so a database or role `role`
+setting that makes `current_user` a role that may not end the session does not keep it open. When
+the session still cannot be ended (`EXECUTE` on `pg_terminate_backend` revoked from a non-superuser
+runner), the session keeps `search_path = pg_catalog, pg_temp`: a runner that ignores errors, such
+as `psql -f` without `-v ON_ERROR_STOP=1`, then applies the rest without one transaction (not
+atomically) and, on a direct connection, never under another `search_path`. Through a
+transaction-mode connection pooler, the remaining statements of such a runner can reach other
+server connections that are not pinned, and the session-level setting can stay on the server
+connection for later clients: never apply migrations through a transaction-mode pooler with a
+runner that ignores errors. A session whose own `search_path` is `pg_catalog, pg_temp` (for example
+`PGOPTIONS='-c search_path=pg_catalog,pg_temp'` on a direct connection) passes the check. Apply
+with `-1 -v ON_ERROR_STOP=1`, or with that `PGOPTIONS` pin, whenever you do not control the
+database's settings.
 
 ## Configuration file updates
 

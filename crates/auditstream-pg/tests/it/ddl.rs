@@ -933,7 +933,12 @@ async fn autocommit_and_failed_tx_never_leave_migrator_holding_auditstream_owner
         .await
         .expect("read server_version_num");
 
-    // 1. Autocommit execution must fail at the transaction guard BEFORE creating or granting auditstream_owner.
+    // 1. Autocommit execution must fail at the transaction guard BEFORE creating or granting
+    // auditstream_owner. The session pins its own search_path, so the pin check passes and the
+    // transaction guard is what rejects the run.
+    conn.execute("SET search_path = pg_catalog, pg_temp")
+        .await
+        .expect("pin the session's search_path");
     let autocommit_err = run_statements(&mut conn, &stmts)
         .await
         .expect_err("autocommit execution must fail");

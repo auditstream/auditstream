@@ -37,6 +37,7 @@ auditstream [GLOBAL OPTIONS] <COMMAND> [COMMAND OPTIONS]
 - **Broken pipe (`SIGPIPE`):** If stdout closes early (for example `auditstream export | head -n 1`), the CLI stops cleanly and exits `0`.
 - **Log filtering:** Default level is `warn`. `-v` sets `info`, `-vv` sets `debug`, `-q` sets `error`. Setting `AUDITSTREAM_LOG` overrides `-v` and `-q`.
 - **Secrets:** Database passwords in URI authority (`user:pass@`), URI query parameters (`password`, `sslpassword`), and libpq key-value strings (`password=...`, `sslpassword=...`) are hidden from `--help` output and masked (`***`) in debug logs and error messages.
+- **`search_path`:** Every query the CLI runs happens in a transaction that starts with `SET LOCAL search_path = pg_catalog, pg_temp`, so the CLI binds only built-in operators, functions, and catalogs, and an unqualified `--table` name means `public.<name>`. The setting ends with each transaction and never stays on the session, so the CLI works the same directly, through a session-mode pooler, and through a transaction-mode pooler (such as PgBouncer with `pool_mode = transaction`), and never changes the `search_path` that other clients of the pooler see.
 - **TLS:** For non-loopback PostgreSQL hosts, configure `sslmode=verify-full` in your connection URL (for example `postgresql://user:pass@db.example.com:5432/prod?sslmode=verify-full`). Connecting to a non-loopback host with `sslmode=disable`, `allow`, `prefer`, `require`, or `verify-ca` emits a warning on stderr.
 
 ## Related references

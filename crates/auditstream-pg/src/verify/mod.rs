@@ -272,6 +272,7 @@ pub async fn installed_captures(
     sqlx::query("SET TRANSACTION READ ONLY")
         .execute(&mut *tx)
         .await?;
+    pin_search_path(&mut tx).await?;
 
     let rows: Vec<InstalledTriggerRow> = sqlx::query_as(
         "SELECT \
@@ -374,6 +375,7 @@ pub async fn check_with_options(
     sqlx::query("SET TRANSACTION READ ONLY")
         .execute(&mut *tx)
         .await?;
+    pin_search_path(&mut tx).await?;
 
     let report = run_checks(&mut tx, options).await?;
     tx.commit().await?;
@@ -383,12 +385,30 @@ pub async fn check_with_options(
 /// Internal integration-test hook for running read-only verification queries inside a
 /// caller-managed transaction so tests can inspect uncommitted cluster-wide catalog mutations
 /// (`auditstream_owner`, `pg_parameter_acl`) and roll them back without affecting concurrent tests.
+/// The checks run with the pinned `search_path`; the caller's is restored afterwards.
 #[doc(hidden)]
 pub async fn check_in_transaction(
     tx: &mut Transaction<'_, Postgres>,
     options: &VerifyOptions,
 ) -> Result<VerifyReport, VerifyError> {
-    run_checks(tx, options).await.map_err(VerifyError::from)
+    let caller_search_path: String =
+        sqlx::query_scalar("SELECT pg_catalog.current_setting('search_path')")
+            .fetch_one(&mut **tx)
+            .await?;
+    pin_search_path(tx).await?;
+    let report = run_checks(tx, options).await?;
+    sqlx::query("SELECT pg_catalog.set_config('search_path', $1, true)")
+        .bind(caller_search_path)
+        .execute(&mut **tx)
+        .await?;
+    Ok(report)
+}
+
+/// Pins `search_path` to `pg_catalog, pg_temp` for the rest of `tx`: every verification query
+/// then binds only system-catalog operators and functions, whatever `search_path` the database or
+/// role sets, and the server's deparsed definitions do not depend on it.
+async fn pin_search_path(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+    crate::pin_search_path(tx).await
 }
 
 async fn run_checks(
