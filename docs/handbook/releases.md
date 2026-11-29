@@ -43,7 +43,7 @@ Adapters pin a specific tagged conformance fixture archive (`spec-v<version>`) i
 
 ## Supported versions
 
-| Dependency | Supported in v0.1 |
+| Dependency | Supported in v0.2 |
 | --- | --- |
 | PostgreSQL | 15 to 19 (14 reached end of life on 2026-11-12) |
 | Node.js | 22.12 or newer; tested on 22, 24 and 26 |
