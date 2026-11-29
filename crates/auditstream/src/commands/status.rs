@@ -168,11 +168,19 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
     };
     let unmatched_excludes_count =
         unmatched_configured_excludes(&configured_excludes_by_table, &verify_specs).len();
-    let verify_report =
-        verify::check_with_options(&pool, &VerifyOptions::new(&config.schema, verify_specs))
-            .await
-            .map_err(|err| anyhow!("failed to check auditstream health: {err}"))
-            .exit_code(Exit::Database)?;
+    let mut verify_options = VerifyOptions::new(&config.schema, verify_specs)
+        .with_app_roles(config.capture.app_roles.clone())
+        .with_reader_roles(config.capture.reader_roles.clone());
+    verify_options
+        .owner_role
+        .clone_from(&config.capture.owner_role);
+    verify_options
+        .migrator_roles
+        .clone_from(&config.capture.migrator_roles);
+    let verify_report = verify::check_with_options(&pool, &verify_options)
+        .await
+        .map_err(|err| anyhow!("failed to check auditstream health: {err}"))
+        .exit_code(Exit::Database)?;
     pool.close().await;
 
     let partition_gap_problem = usize::from(

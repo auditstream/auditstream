@@ -72,7 +72,7 @@ Run `auditstream verify --fix` before applying a refresh to create upcoming part
 separate short transaction instead.
 
 Auditstream migrations must run inside a single transaction so `lock_timeout`, DDL atomicity, and
-the temporary `auditstream_owner` self-grant/revocation on PostgreSQL 16+ stay intact. Runners that
+the temporary owner role self-grant/revocation on PostgreSQL 16+ stay intact. Runners that
 commit each statement separately — such as Drizzle's stateless Neon HTTP migrator or `psql -f` on a
 Prisma file without `--single-transaction` — are rejected before any DDL runs. Use a transactional
 migrator (Prisma Migrate, `psql`, or Drizzle with `node-postgres`, `postgres.js`, or the Neon

@@ -1,4 +1,4 @@
-use auditstream_pg::ddl::{self, DEFAULT_SCHEMA, DdlOptions, OWNER_ROLE, quote_ident};
+use auditstream_pg::ddl::{self, DEFAULT_SCHEMA, DdlOptions, quote_ident};
 use auditstream_pg::triggers::{self, TriggerOptions};
 use auditstream_testkit::TestDb;
 use sqlx::postgres::PgConnection;
@@ -133,6 +133,7 @@ async fn setup_runs_as_non_superuser_revokes_self_grant_and_fails_without_self_g
     let db = TestDb::non_superuser()
         .await
         .expect("create non-superuser TestDb");
+    let owner_role = ddl::default_owner_role(db.database_name());
     let admin_url = db.admin_url().to_owned();
     let migrator_role = db
         .role_name()
@@ -150,7 +151,7 @@ async fn setup_runs_as_non_superuser_revokes_self_grant_and_fails_without_self_g
         admin
             .execute(AssertSqlSafe(format!(
                 "DROP ROLE IF EXISTS {}",
-                quote_ident(OWNER_ROLE)
+                quote_ident(&owner_role)
             )))
             .await
             .expect("ensure clean owner role");
@@ -178,13 +179,13 @@ async fn setup_runs_as_non_superuser_revokes_self_grant_and_fails_without_self_g
         // Migrating role must have its temporary self-grant revoked and cannot write to changes.
         let has_usage: bool = sqlx::query_scalar("SELECT pg_catalog.pg_has_role($1, $2, 'USAGE')")
             .bind(&migrator_role)
-            .bind(OWNER_ROLE)
+            .bind(&owner_role)
             .fetch_one(&mut conn)
             .await
             .expect("check usage");
         assert!(
             !has_usage,
-            "migrator should no longer hold USAGE on {OWNER_ROLE} after cleanup"
+            "migrator should no longer hold USAGE on {owner_role} after cleanup"
         );
 
         let write_err = conn
@@ -265,8 +266,8 @@ async fn setup_runs_as_non_superuser_revokes_self_grant_and_fails_without_self_g
         assert_eq!(actual_names, expected_parts);
         for (name, owner) in &actual_parts {
             assert_eq!(
-                owner, OWNER_ROLE,
-                "partition {name} must be owned by {OWNER_ROLE}"
+                owner, &owner_role,
+                "partition {name} must be owned by {owner_role}"
             );
         }
 
@@ -326,7 +327,10 @@ async fn setup_runs_as_non_superuser_revokes_self_grant_and_fails_without_self_g
             .await
             .expect("create resolve_actor stub");
         db_admin
-            .execute("ALTER FUNCTION auditstream.resolve_actor() OWNER TO auditstream_owner")
+            .execute(AssertSqlSafe(crate::with_owner(
+                db.database_name(),
+                "ALTER FUNCTION auditstream.resolve_actor() OWNER TO auditstream_owner",
+            )))
             .await
             .expect("alter resolve_actor owner");
         db_admin.close().await.expect("close db_admin");
@@ -444,7 +448,7 @@ async fn setup_runs_as_non_superuser_revokes_self_grant_and_fails_without_self_g
         admin
             .execute(AssertSqlSafe(format!(
                 "DROP ROLE IF EXISTS {}",
-                quote_ident(OWNER_ROLE)
+                quote_ident(&owner_role)
             )))
             .await
             .expect("drop owner role before negative test");
@@ -457,10 +461,11 @@ async fn setup_runs_as_non_superuser_revokes_self_grant_and_fails_without_self_g
     let without_self_grant: Vec<String> = stmts
         .iter()
         .map(|s| {
-            if s.contains("GRANT \"auditstream_owner\" TO") {
-                "DO $$ BEGIN PERFORM pg_catalog.pg_advisory_xact_lock(7022634597926343794); \
-                 IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'auditstream_owner') THEN \
-                   EXECUTE 'CREATE ROLE \"auditstream_owner\" NOLOGIN'; \
+            if s.contains("'GRANT %I TO %I WITH INHERIT FALSE, SET TRUE'") {
+                "DO $$ DECLARE owner_name text := pg_catalog.current_setting('auditstream._owner_role'); \
+                 BEGIN \
+                 IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = owner_name) THEN \
+                   EXECUTE pg_catalog.format('CREATE ROLE %I NOLOGIN', owner_name); \
                  END IF; END $$"
                     .to_owned()
             } else {
@@ -500,7 +505,7 @@ async fn setup_runs_as_non_superuser_revokes_self_grant_and_fails_without_self_g
     let _ = admin
         .execute(AssertSqlSafe(format!(
             "DROP ROLE IF EXISTS {}",
-            quote_ident(OWNER_ROLE)
+            quote_ident(&owner_role)
         )))
         .await;
     let _ = admin.close().await;
@@ -514,6 +519,7 @@ async fn alter_default_privileges_cannot_grant_writes_on_changes_or_child_partit
     let db = TestDb::non_superuser()
         .await
         .expect("create non-superuser TestDb");
+    let owner_role = ddl::default_owner_role(db.database_name());
     let admin_url = db.admin_url().to_owned();
     let migrator_role = db.role_name().expect("migrator role").to_owned();
     let app_role = format!("defpriv_{}", db.database_name());
@@ -532,7 +538,7 @@ async fn alter_default_privileges_cannot_grant_writes_on_changes_or_child_partit
                      EXECUTE 'GRANT {owner} TO {mig} WITH ADMIN OPTION, INHERIT FALSE, SET FALSE'; \
                    END IF; \
                  END $$",
-                owner = quote_ident(OWNER_ROLE),
+                owner = quote_ident(&owner_role),
                 mig = quote_ident(&migrator_role),
             )))
             .await
@@ -721,7 +727,7 @@ async fn alter_default_privileges_cannot_grant_writes_on_changes_or_child_partit
             .execute(AssertSqlSafe(format!(
                 "CREATE TABLE auditstream.changes_2025_01 PARTITION OF auditstream.changes \
                    FOR VALUES FROM ('2025-01-01 00:00:00+00') TO ('2025-02-01 00:00:00+00'); \
-                 ALTER TABLE auditstream.changes_2025_01 OWNER TO auditstream_owner; \
+                 ALTER TABLE auditstream.changes_2025_01 OWNER TO \"{owner_role}\"; \
                  GRANT ALL ON TABLE auditstream.changes, auditstream.changes_default, \
                    auditstream.changes_2025_01, {current_part} TO {} WITH GRANT OPTION; \
                  GRANT UPDATE (actor, after) ON TABLE auditstream.changes TO {}; \
@@ -886,7 +892,7 @@ async fn alter_default_privileges_cannot_grant_writes_on_changes_or_child_partit
     let _ = admin
         .execute(AssertSqlSafe(format!(
             "DROP ROLE IF EXISTS {}",
-            quote_ident(OWNER_ROLE)
+            quote_ident(&owner_role)
         )))
         .await;
     let _ = admin.close().await;
@@ -900,6 +906,7 @@ async fn autocommit_and_failed_tx_never_leave_migrator_holding_auditstream_owner
     let db = TestDb::non_superuser()
         .await
         .expect("create non-superuser TestDb");
+    let owner_role = ddl::default_owner_role(db.database_name());
     let admin_url = db.admin_url().to_owned();
     let migrator_role = db.role_name().expect("migrator role").to_owned();
 
@@ -916,7 +923,7 @@ async fn autocommit_and_failed_tx_never_leave_migrator_holding_auditstream_owner
                      EXECUTE 'GRANT {owner} TO {mig} WITH ADMIN OPTION, INHERIT FALSE, SET FALSE'; \
                    END IF; \
                  END $$",
-                owner = quote_ident(OWNER_ROLE),
+                owner = quote_ident(&owner_role),
                 mig = quote_ident(&migrator_role),
             )))
             .await
@@ -946,7 +953,14 @@ async fn autocommit_and_failed_tx_never_leave_migrator_holding_auditstream_owner
         autocommit_err.to_string().contains("single transaction"),
         "expected transaction-guard error, got: {autocommit_err}"
     );
-    assert_no_elevated_owner_membership(&mut conn, &migrator_role, pg_version, "autocommit").await;
+    assert_no_elevated_owner_membership(
+        &mut conn,
+        &owner_role,
+        &migrator_role,
+        pg_version,
+        "autocommit",
+    )
+    .await;
 
     // 2. A mid-transaction failure inside BEGIN/ROLLBACK must also leave zero elevated membership.
     {
@@ -966,7 +980,14 @@ async fn autocommit_and_failed_tx_never_leave_migrator_holding_auditstream_owner
         );
         tx.rollback().await.expect("rollback failed tx");
     }
-    assert_no_elevated_owner_membership(&mut conn, &migrator_role, pg_version, "rollback").await;
+    assert_no_elevated_owner_membership(
+        &mut conn,
+        &owner_role,
+        &migrator_role,
+        pg_version,
+        "rollback",
+    )
+    .await;
 
     // 3. A NOINHERIT migrator role must also reconcile pre-existing migrator-owned schema/tables/
     //    functions cleanly on both PG 15 and PG 16+ and revoke all temporary grants.
@@ -1033,8 +1054,14 @@ async fn autocommit_and_failed_tx_never_leave_migrator_holding_auditstream_owner
         );
         tx.commit().await.expect("commit noinherit tx");
     }
-    assert_no_elevated_owner_membership(&mut conn, &migrator_role, pg_version, "noinherit commit")
-        .await;
+    assert_no_elevated_owner_membership(
+        &mut conn,
+        &owner_role,
+        &migrator_role,
+        pg_version,
+        "noinherit commit",
+    )
+    .await;
 
     conn.close().await.expect("close conn");
     drop(db);
@@ -1044,7 +1071,7 @@ async fn autocommit_and_failed_tx_never_leave_migrator_holding_auditstream_owner
     let _ = admin
         .execute(AssertSqlSafe(format!(
             "DROP ROLE IF EXISTS {}",
-            quote_ident(OWNER_ROLE)
+            quote_ident(&owner_role)
         )))
         .await;
     let _ = admin.close().await;
@@ -1052,13 +1079,14 @@ async fn autocommit_and_failed_tx_never_leave_migrator_holding_auditstream_owner
 
 async fn assert_no_elevated_owner_membership(
     conn: &mut PgConnection,
+    owner_role: &str,
     migrator_role: &str,
     pg_version: i32,
     phase: &str,
 ) {
     let owner_exists: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1)")
-            .bind(OWNER_ROLE)
+            .bind(owner_role)
             .fetch_one(&mut *conn)
             .await
             .expect("check owner role existence");
@@ -1068,24 +1096,24 @@ async fn assert_no_elevated_owner_membership(
 
     let has_usage: bool = sqlx::query_scalar("SELECT pg_catalog.pg_has_role($1, $2, 'USAGE')")
         .bind(migrator_role)
-        .bind(OWNER_ROLE)
+        .bind(owner_role)
         .fetch_one(&mut *conn)
         .await
         .expect("check USAGE");
     assert!(
         !has_usage,
-        "{phase}: migrator must not retain USAGE on {OWNER_ROLE}"
+        "{phase}: migrator must not retain USAGE on {owner_role}"
     );
     if pg_version >= 160_000 {
         let has_set: bool = sqlx::query_scalar("SELECT pg_catalog.pg_has_role($1, $2, 'SET')")
             .bind(migrator_role)
-            .bind(OWNER_ROLE)
+            .bind(owner_role)
             .fetch_one(&mut *conn)
             .await
             .expect("check SET");
         assert!(
             !has_set,
-            "{phase}: migrator must not retain SET on {OWNER_ROLE}"
+            "{phase}: migrator must not retain SET on {owner_role}"
         );
         let has_self_zombie: bool = sqlx::query_scalar(
             "SELECT EXISTS ( \
@@ -1096,7 +1124,7 @@ async fn assert_no_elevated_owner_membership(
              )",
         )
         .bind(migrator_role)
-        .bind(OWNER_ROLE)
+        .bind(owner_role)
         .fetch_one(&mut *conn)
         .await
         .expect("check self-granted zombie row");
@@ -1108,13 +1136,13 @@ async fn assert_no_elevated_owner_membership(
         let has_member: bool =
             sqlx::query_scalar("SELECT pg_catalog.pg_has_role($1, $2, 'MEMBER')")
                 .bind(migrator_role)
-                .bind(OWNER_ROLE)
+                .bind(owner_role)
                 .fetch_one(&mut *conn)
                 .await
                 .expect("check MEMBER");
         assert!(
             !has_member,
-            "{phase}: PG 15 migrator must not retain MEMBER on {OWNER_ROLE}"
+            "{phase}: PG 15 migrator must not retain MEMBER on {owner_role}"
         );
     }
 }
@@ -1127,6 +1155,7 @@ async fn pg16_group_admin_and_createrole_self_grant_preserve_memberships() {
     let db = TestDb::non_superuser()
         .await
         .expect("create non-superuser TestDb");
+    let owner_role = ddl::default_owner_role(db.database_name());
     let admin_url = db.admin_url().to_owned();
     let migrator_role = db.role_name().expect("migrator role").to_owned();
 
@@ -1163,7 +1192,7 @@ async fn pg16_group_admin_and_createrole_self_grant_preserve_memberships() {
                  EXCEPTION WHEN dependent_objects_still_exist THEN \
                    EXECUTE 'GRANT {owner} TO {mig} WITH ADMIN OPTION, INHERIT FALSE, SET FALSE'; \
                  END $$",
-                owner = quote_ident(OWNER_ROLE),
+                owner = quote_ident(&owner_role),
                 mig = quote_ident(&migrator_role),
             )))
             .await
@@ -1171,7 +1200,7 @@ async fn pg16_group_admin_and_createrole_self_grant_preserve_memberships() {
         owner_was_dropped = !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1)",
         )
-        .bind(OWNER_ROLE)
+        .bind(&owner_role)
         .fetch_one(&mut admin)
         .await
         .expect("check owner role dropped");
@@ -1179,7 +1208,7 @@ async fn pg16_group_admin_and_createrole_self_grant_preserve_memberships() {
     }
     assert!(
         owner_was_dropped,
-        "{OWNER_ROLE} must be absent before testing createrole_self_grant initial CREATE ROLE"
+        "{owner_role} must be absent before testing createrole_self_grant initial CREATE ROLE"
     );
 
     let stmts = ddl::generate(&DdlOptions::default());
@@ -1192,6 +1221,7 @@ async fn pg16_group_admin_and_createrole_self_grant_preserve_memberships() {
             .expect("DDL setup succeeds with createrole_self_grant = 'set, inherit'");
         assert_no_elevated_owner_membership(
             &mut conn,
+            &owner_role,
             &migrator_role,
             pg_version,
             "createrole_self_grant",
@@ -1234,7 +1264,7 @@ async fn pg16_group_admin_and_createrole_self_grant_preserve_memberships() {
         admin
             .execute(AssertSqlSafe(format!(
                 "GRANT {} TO {} WITH ADMIN OPTION, INHERIT FALSE, SET FALSE",
-                quote_ident(OWNER_ROLE),
+                quote_ident(&owner_role),
                 quote_ident(&ops_admin),
             )))
             .await
@@ -1250,7 +1280,7 @@ async fn pg16_group_admin_and_createrole_self_grant_preserve_memberships() {
         admin
             .execute(AssertSqlSafe(format!(
                 "GRANT {} TO {} WITH INHERIT TRUE, SET FALSE GRANTED BY {}",
-                quote_ident(OWNER_ROLE),
+                quote_ident(&owner_role),
                 quote_ident(&group_mig),
                 quote_ident(&ops_admin),
             )))
@@ -1259,7 +1289,7 @@ async fn pg16_group_admin_and_createrole_self_grant_preserve_memberships() {
         admin
             .execute(AssertSqlSafe(format!(
                 "GRANT {} TO {} WITH INHERIT FALSE, SET TRUE",
-                quote_ident(OWNER_ROLE),
+                quote_ident(&owner_role),
                 quote_ident(&set_only_mig),
             )))
             .await
@@ -1292,7 +1322,7 @@ async fn pg16_group_admin_and_createrole_self_grant_preserve_memberships() {
         "SELECT pg_catalog.pg_has_role($1, $2, 'USAGE'), pg_catalog.pg_has_role($1, $2, 'SET')",
     )
     .bind(&group_mig)
-    .bind(OWNER_ROLE)
+    .bind(&owner_role)
     .fetch_one(&mut group_conn)
     .await
     .expect("check group_mig membership after DDL");
@@ -1354,7 +1384,7 @@ async fn pg16_group_admin_and_createrole_self_grant_preserve_memberships() {
     let _ = admin
         .execute(AssertSqlSafe(format!(
             "DROP ROLE IF EXISTS {}",
-            quote_ident(OWNER_ROLE)
+            quote_ident(&owner_role)
         )))
         .await;
     let _ = admin.close().await;
@@ -1825,6 +1855,7 @@ async fn lz4_toast_compression_sets_current_and_future_skips_historical_and_is_l
     let db = TestDb::non_superuser()
         .await
         .expect("create non-superuser TestDb");
+    let owner_role = ddl::default_owner_role(db.database_name());
     let admin_url = db.admin_url().to_owned();
     let migrator_role = db.role_name().expect("migrator role").to_owned();
     let (base_admin, _) = admin_url.rsplit_once('/').expect("admin url slash");
@@ -1844,7 +1875,7 @@ async fn lz4_toast_compression_sets_current_and_future_skips_historical_and_is_l
                      EXECUTE 'GRANT {owner} TO {mig} WITH ADMIN OPTION, INHERIT FALSE, SET FALSE'; \
                    END IF; \
                  END $$",
-                owner = quote_ident(OWNER_ROLE),
+                owner = quote_ident(&owner_role),
                 mig = quote_ident(&migrator_role),
             )))
             .await
@@ -1957,7 +1988,8 @@ async fn lz4_toast_compression_sets_current_and_future_skips_historical_and_is_l
     //    Also test child-only drift (parent already 'l' while `changes_default` has 'p') to verify
     //    parent `changes` is locked FIRST (`AccessExclusiveLock`) before altering any child.
     admin
-        .execute(
+        .execute(AssertSqlSafe(crate::with_owner(
+            db.database_name(),
             "CREATE TABLE auditstream.changes_2025_01 PARTITION OF auditstream.changes \
                FOR VALUES FROM ('2025-01-01 00:00:00+00') TO ('2025-02-01 00:00:00+00'); \
              ALTER TABLE ONLY auditstream.changes_2025_01 \
@@ -1967,7 +1999,7 @@ async fn lz4_toast_compression_sets_current_and_future_skips_historical_and_is_l
              REVOKE ALL ON TABLE auditstream.changes_2025_01 FROM PUBLIC CASCADE; \
              ALTER TABLE ONLY auditstream.changes_default \
                ALTER COLUMN after SET COMPRESSION pglz;",
-        )
+        )))
         .await
         .expect("seed historical partition and child-only compression drift");
 
@@ -2173,7 +2205,7 @@ async fn lz4_toast_compression_sets_current_and_future_skips_historical_and_is_l
     let _ = cleanup
         .execute(AssertSqlSafe(format!(
             "DROP ROLE IF EXISTS {}",
-            quote_ident(OWNER_ROLE)
+            quote_ident(&owner_role)
         )))
         .await;
     let _ = cleanup.close().await;
@@ -2189,6 +2221,7 @@ async fn brin_autosummarize_sets_fresh_and_drifted_leaf_indexes_skips_historical
     let db = TestDb::non_superuser()
         .await
         .expect("create non-superuser TestDb");
+    let owner_role = ddl::default_owner_role(db.database_name());
     let admin_url = db.admin_url().to_owned();
     let migrator_role = db.role_name().expect("migrator role").to_owned();
     let (base_admin, _) = admin_url.rsplit_once('/').expect("admin url slash");
@@ -2207,7 +2240,7 @@ async fn brin_autosummarize_sets_fresh_and_drifted_leaf_indexes_skips_historical
                      EXECUTE 'GRANT {owner} TO {mig} WITH ADMIN OPTION, INHERIT FALSE, SET FALSE'; \
                    END IF; \
                  END $$",
-                owner = quote_ident(OWNER_ROLE),
+                owner = quote_ident(&owner_role),
                 mig = quote_ident(&migrator_role),
             )))
             .await
@@ -2281,7 +2314,7 @@ async fn brin_autosummarize_sets_fresh_and_drifted_leaf_indexes_skips_historical
         .execute(AssertSqlSafe(format!(
             "CREATE TABLE auditstream.changes_2025_01 PARTITION OF auditstream.changes \
                FOR VALUES FROM ('2025-01-01 00:00:00+00') TO ('2025-02-01 00:00:00+00'); \
-             ALTER TABLE auditstream.changes_2025_01 OWNER TO auditstream_owner; \
+             ALTER TABLE auditstream.changes_2025_01 OWNER TO \"{owner_role}\"; \
              REVOKE ALL ON TABLE auditstream.changes_2025_01 FROM PUBLIC CASCADE; \
              DO $$ \
              DECLARE idx_name name; \
@@ -2509,7 +2542,7 @@ async fn brin_autosummarize_sets_fresh_and_drifted_leaf_indexes_skips_historical
     let _ = cleanup
         .execute(AssertSqlSafe(format!(
             "DROP ROLE IF EXISTS {}",
-            quote_ident(OWNER_ROLE)
+            quote_ident(&owner_role)
         )))
         .await;
     let _ = cleanup.close().await;

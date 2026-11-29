@@ -215,13 +215,19 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
     };
 
     let unmatched_excludes = unmatched_configured_excludes(&excludes_by_table, &specs);
-    let d7_report = verify::check_with_options(
-        &pool,
-        &VerifyOptions::new(&config.schema, specs).with_app_roles(config.capture.app_roles.clone()),
-    )
-    .await
-    .map_err(|err| anyhow!("failed to run auditstream verification: {err}"))
-    .exit_code(Exit::Database)?;
+    let mut verify_options = VerifyOptions::new(&config.schema, specs)
+        .with_app_roles(config.capture.app_roles.clone())
+        .with_reader_roles(config.capture.reader_roles.clone());
+    verify_options
+        .owner_role
+        .clone_from(&config.capture.owner_role);
+    verify_options
+        .migrator_roles
+        .clone_from(&config.capture.migrator_roles);
+    let d7_report = verify::check_with_options(&pool, &verify_options)
+        .await
+        .map_err(|err| anyhow!("failed to run auditstream verification: {err}"))
+        .exit_code(Exit::Database)?;
 
     let history_stats = partitions::history_stats(&pool, &config.schema)
         .await
@@ -324,7 +330,8 @@ fn severity_rank(severity: &str) -> u8 {
     match severity {
         "error" => 0,
         "warning" => 1,
-        _ => 2,
+        "info" => 2,
+        _ => 3,
     }
 }
 
@@ -344,14 +351,15 @@ fn kind_rank(kind: &str) -> u8 {
         "rls_hides_default_partition" => 11,
         "rls_bypassed_by_app_role" => 12,
         "insufficient_partitions" => 13,
-        _ => 14,
+        "rls_policy" => 14,
+        _ => 15,
     }
 }
 
 fn failing_findings_count(findings: &[VerifyFinding], fail_on: FailOn) -> usize {
     match fail_on {
         FailOn::Error => findings.iter().filter(|f| f.severity == "error").count(),
-        FailOn::Warning => findings.len(),
+        FailOn::Warning => findings.iter().filter(|f| f.severity != "info").count(),
     }
 }
 
@@ -359,6 +367,7 @@ fn convert_finding(finding: &Finding) -> VerifyFinding {
     let severity = match finding.severity {
         Severity::Error => "error",
         Severity::Warning => "warning",
+        Severity::Info => "info",
     };
     let (kind, hint) = match finding.kind {
         FindingKind::Missing => (
@@ -374,7 +383,8 @@ fn convert_finding(finding: &Finding) -> VerifyFinding {
         ),
         FindingKind::Outdated => (
             "outdated",
-            "Run `auditstream init` and apply the updated migration.".to_owned(),
+            "Run `auditstream init` and apply the updated migration. If `init` reports the migrations as up to date, apply the latest Auditstream migration again: each run resets the history tables, the functions and the privileges to the generated definition."
+                .to_owned(),
         ),
         FindingKind::PartitionedTable => (
             "partitioned_table",
@@ -393,12 +403,12 @@ fn convert_finding(finding: &Finding) -> VerifyFinding {
         ),
         FindingKind::UnsafePrivileges => (
             "unsafe_privileges",
-            "Re-run `auditstream init` and apply the generated migration (or revoke the extra privileges, role attributes/memberships, or parameter grants)."
+            "Re-run `auditstream init` and apply the generated migration, or revoke the extra privileges, role attributes/memberships, or parameter grants. List application roles that need the history in `capture.app_roles`: migrations grant them their privileges and revoke the privileges of every other role. If a reported owner role member runs your Auditstream migrations (for example because the migration role does not own the database), list it in `capture.migrator_roles` instead."
                 .to_owned(),
         ),
         FindingKind::InvalidOwnership => (
             "invalid_ownership",
-            "Re-run `auditstream init` and apply the generated migration so `auditstream_owner` owns all Auditstream objects."
+            "Re-run `auditstream init` and apply the generated migration so the database's owner role owns all Auditstream objects (an upgrade from v0.1 moves them off `auditstream_owner`). After a database rename or a restore under another name, `init` reports the migrations as up to date: apply the latest Auditstream migration again (for example with `psql -f`) to hand the objects to the owner role of the new name."
                 .to_owned(),
         ),
         FindingKind::TamperedHistory => (
@@ -407,14 +417,14 @@ fn convert_finding(finding: &Finding) -> VerifyFinding {
                 "Inspect and drop unexpected helper function overloads from the audit schema."
                     .to_owned()
             } else {
-                "Inspect and remove unexpected triggers, rewrite rules, or child-partition Row-Level Security policies from the history table and its partitions."
+                "Inspect and remove what Auditstream does not create on the history table and its partitions (columns, constraints, triggers, rewrite rules, policies on partitions, publication membership, indexes that use objects outside pg_catalog), or restore a changed column type. The migration stops until then."
                     .to_owned()
             },
         ),
         FindingKind::ForcedRls => (
             "forced_rls",
             format!(
-                "Run `ALTER TABLE {} NO FORCE ROW LEVEL SECURITY` so `auditstream_owner` trigger writes and partition maintenance are not blocked.",
+                "Run `ALTER TABLE {} NO FORCE ROW LEVEL SECURITY` so owner role trigger writes and partition maintenance are not blocked.",
                 finding.object
             ),
         ),
@@ -430,7 +440,12 @@ fn convert_finding(finding: &Finding) -> VerifyFinding {
         ),
         FindingKind::RlsBypassedByAppRole => (
             "rls_bypassed_by_app_role",
-            "Use a dedicated NOSUPERUSER NOBYPASSRLS application role that is not a member of `auditstream_owner` so Row-Level Security policies are enforced on application sessions."
+            "Use a dedicated NOSUPERUSER NOBYPASSRLS application role that is not a member of the owner role so Row-Level Security policies are enforced on application sessions."
+                .to_owned(),
+        ),
+        FindingKind::RlsPolicy => (
+            "rls_policy",
+            "Listed for review. Check that you created this policy: Auditstream keeps every policy on the history table, also through upgrades."
                 .to_owned(),
         ),
         _ => (
@@ -465,6 +480,9 @@ fn render_text(report: &VerifyJsonReport) -> String {
             "[{}] {}  {}  {} — hint: {}",
             finding.severity, scope, finding.kind, detail, hint
         );
+    }
+    if report.findings.iter().all(|f| f.severity == "info") {
+        let _ = writeln!(out, "ok: no errors or warnings");
     }
     out
 }
@@ -556,6 +574,34 @@ mod tests {
     }
 
     #[test]
+    fn information_findings_never_fail_verify() {
+        let policy = convert_finding(&Finding {
+            kind: FindingKind::RlsPolicy,
+            severity: Severity::Info,
+            table: Some("auditstream.changes".to_owned()),
+            object: "auditstream.changes.tenant".to_owned(),
+            detail: "Row-Level Security policy `tenant`".to_owned(),
+        });
+        assert_eq!(policy.kind, "rls_policy");
+        assert_eq!(policy.severity, "info");
+        let findings = [policy];
+        assert_eq!(failing_findings_count(&findings, FailOn::Error), 0);
+        assert_eq!(failing_findings_count(&findings, FailOn::Warning), 0);
+        let text = render_text(&VerifyJsonReport {
+            ok: true,
+            schema: "auditstream".to_owned(),
+            months_covered_ahead: 3,
+            created_partitions: Vec::new(),
+            findings: findings.to_vec(),
+        });
+        assert!(
+            text.starts_with("[info] auditstream.changes  rls_policy"),
+            "{text}"
+        );
+        assert!(text.ends_with("ok: no errors or warnings\n"), "{text}");
+    }
+
+    #[test]
     fn convert_finding_maps_tampered_history_and_invalid_exclusion() {
         let tampered = convert_finding(&Finding {
             kind: FindingKind::TamperedHistory,
@@ -566,7 +612,7 @@ mod tests {
         });
         assert_eq!(tampered.kind, "tampered_history");
         assert_eq!(tampered.severity, "error");
-        assert!(tampered.hint.contains("Row-Level Security"));
+        assert!(tampered.hint.contains("policies on partitions"));
 
         let overload = convert_finding(&Finding {
             kind: FindingKind::TamperedHistory,

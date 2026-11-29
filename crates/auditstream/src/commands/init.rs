@@ -349,7 +349,11 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(default_out_dir(format)));
     let pg_format = to_pg_format(format);
-    let ddl = DdlOptions::new(config.schema.clone(), Vec::new());
+    let mut ddl = DdlOptions::new(config.schema.clone(), config.capture.app_roles.clone())
+        .with_reader_roles(config.capture.reader_roles.clone());
+    ddl.owner_role.clone_from(&config.capture.owner_role);
+    ddl.migrator_roles
+        .clone_from(&config.capture.migrator_roles);
     let migration_opts = MigrationOptions::new(
         pg_format,
         &out_dir,

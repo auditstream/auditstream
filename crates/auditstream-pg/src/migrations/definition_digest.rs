@@ -52,7 +52,7 @@ mod tests {
         // Editing a DDL/ACL statement must change the digest so security upgrades refresh.
         let ddl_revised = digest_after_edit(
             &statements,
-            "CREATE SCHEMA IF NOT EXISTS ",
+            "DO $$\nBEGIN\n  EXECUTE pg_catalog.format('CREATE SCHEMA IF NOT EXISTS ",
             "AUTHORIZATION",
             "AUTHORIZATION /* changed */",
         );

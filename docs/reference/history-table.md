@@ -82,7 +82,8 @@ SELECT auditstream.log_event(
 
 ## Security model
 
-- A `NOLOGIN` role named `auditstream_owner` owns the schema, history table, all child partitions, the `changes_id_seq` identity sequence, and all helper functions (`capture()`, `resolve_actor()`, and `log_event()`).
+- A `NOLOGIN` owner role dedicated to the database owns the schema, history table, all child partitions, the `changes_id_seq` identity sequence, and all helper functions (`capture()`, `resolve_actor()`, and `log_event()`).
+  Its name is `capture.owner_role` or, by default, derived from the database name; see [Several databases on one server](../explanation/security-model.md#several-databases-on-one-server).
 - `auditstream.capture()`, `auditstream.resolve_actor()`, and `auditstream.log_event()` run as `SECURITY DEFINER` with `SET search_path = pg_catalog, pg_temp`.
 - `auditstream.capture()` verifies that `TG_RELID` matches or is a partition descendant (`pg_partition_ancestors`) of its configured parent table, preventing forged `source = 'db'` rows from triggers attached to unrelated tables.
 - Migrations and partition maintenance sanitize ACLs with `CASCADE` to neutralize permissive `ALTER DEFAULT PRIVILEGES` rules: `PUBLIC` has no grants, child partitions and `changes_id_seq` have zero non-owner grants, `capture()` and `resolve_actor()` have zero non-owner `EXECUTE` grants, and `changes` only permits non-grantable `SELECT` for non-owners.

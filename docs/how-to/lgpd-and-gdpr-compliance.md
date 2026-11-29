@@ -116,7 +116,7 @@ Before detaching and dropping a monthly partition (for example `auditstream.chan
 
 1. **Confirm every active stateful export cursor and boundary `anchor` has moved past the partition:** Inspect **every** active stateful `auditstream export` cursor file — both unfiltered archive cursors (which verify full-table export completeness) and any filtered (`--source`, `--tenant`, `--actor`, `--since`, `--until`) cursors — and record the **lowest** `xact_id` across all `cursor.xact_id` and `anchor.xact_id` values as your `cutoff_xact_id`. Dropping a partition that still holds *any* stateful cursor's saved `anchor` row causes its next `auditstream export` resume to fail closed with exit code `3`. See [`auditstream export`: Checkpoints and delivery](../reference/cli/export.md#checkpoints-and-delivery).
 2. **Confirm `changes_default` holds no expired rows:** Run `auditstream verify` as a role with unobstructed `SELECT` visibility on `auditstream.changes` (such as `auditstream_verify` or a superuser) — or pass `--fail-on warning` when Row-Level Security is enabled. When RLS hides `changes_default` from the verifying role, `verify` emits `rls_hides_default_partition` (`warning`) and exits `0` under default `--fail-on error`; with unobstructed visibility, any row in `auditstream.changes_default` fails with `default_partition_rows` (exit `1`).
-3. **Never use `DETACH PARTITION ... CONCURRENTLY`:** PostgreSQL forbids `DETACH CONCURRENTLY` whenever a `DEFAULT` partition (`changes_default`) is attached, and `CONCURRENTLY` cannot run inside a transaction (which would risk leaving a temporary `auditstream_owner` role grant active on managed PostgreSQL).
+3. **Never use `DETACH PARTITION ... CONCURRENTLY`:** PostgreSQL forbids `DETACH CONCURRENTLY` whenever a `DEFAULT` partition (`changes_default`) is attached, and `CONCURRENTLY` cannot run inside a transaction (which would risk leaving a temporary owner role grant active on managed PostgreSQL).
 
 ### Manual 2-transaction partition disposal (`v0.1.x`)
 
@@ -137,7 +137,7 @@ SELECT xact_id::text AS max_xact_id, id AS max_id
 
 Next, detach and rename inside a short-timeout transaction (**TX1**) that verifies the `cutoff_xact_id` invariant non-interactively in milliseconds (aborting automatically without holding `ACCESS EXCLUSIVE` for human review), then drop the detached table outside parent locks (**TX2**).
 
-Substitute your migration role for `migrator_role`, the expired month for `changes_2025_01`, and your lowest active cursor/anchor `xact_id` for `100000`. If you installed Auditstream with a custom `--schema`, replace the `auditstream.` schema prefix (keep the `auditstream_owner` role name literal). On **PostgreSQL 15**, omit `WITH INHERIT FALSE, SET TRUE`; as a **superuser**, omit the temporary `GRANT`/`REVOKE` lines and run `SET LOCAL ROLE auditstream_owner;` directly. Do not run the `GRANT`/`REVOKE` elevation snippets inside a session that already has a different active `SET ROLE` unless you first `RESET ROLE` or pass `GRANTED BY`.
+Substitute your migration role for `migrator_role`, the expired month for `changes_2025_01`, and your lowest active cursor/anchor `xact_id` for `100000`. If you installed Auditstream with a custom `--schema`, replace the `auditstream.` schema prefix. Substitute your database's owner role for `owner_role` (find it with `SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname = 'auditstream'`). On **PostgreSQL 15**, omit `WITH INHERIT FALSE, SET TRUE`; as a **superuser**, omit the temporary `GRANT`/`REVOKE` lines and run `SET LOCAL ROLE owner_role;` directly. Do not run the `GRANT`/`REVOKE` elevation snippets inside a session that already has a different active `SET ROLE` unless you first `RESET ROLE` or pass `GRANTED BY`.
 
 ```sql
 -- TX1: Detach the expired partition under a bounded lock timeout, fail closed if any row
@@ -145,9 +145,9 @@ Substitute your migration role for `migrator_role`, the expired month for `chang
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 
--- Managed PostgreSQL 16+ migrator with ADMIN OPTION on auditstream_owner:
-GRANT auditstream_owner TO migrator_role WITH INHERIT FALSE, SET TRUE;
-SET LOCAL ROLE auditstream_owner;
+-- Managed PostgreSQL 16+ migrator with ADMIN OPTION on owner_role:
+GRANT owner_role TO migrator_role WITH INHERIT FALSE, SET TRUE;
+SET LOCAL ROLE owner_role;
 
 ALTER TABLE auditstream.changes
   DETACH PARTITION auditstream.changes_2025_01;
@@ -174,24 +174,24 @@ ALTER TABLE auditstream.changes_2025_01
   RENAME TO changes_2025_01__pruning;
 
 SET LOCAL ROLE NONE;
-REVOKE auditstream_owner FROM migrator_role;
+REVOKE owner_role FROM migrator_role;
 COMMIT;
 
 -- TX2: Drop the detached table after releasing all locks on parent auditstream.changes.
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 
-GRANT auditstream_owner TO migrator_role WITH INHERIT FALSE, SET TRUE;
-SET LOCAL ROLE auditstream_owner;
+GRANT owner_role TO migrator_role WITH INHERIT FALSE, SET TRUE;
+SET LOCAL ROLE owner_role;
 
 DROP TABLE IF EXISTS auditstream.changes_2025_01__pruning;
 
 SET LOCAL ROLE NONE;
-REVOKE auditstream_owner FROM migrator_role;
+REVOKE owner_role FROM migrator_role;
 COMMIT;
 ```
 
-Run `auditstream verify` after TX2 to confirm `ok: no findings` (including zero leftover `auditstream_owner` memberships).
+Run `auditstream verify` after TX2 to confirm `ok: no findings` (including zero leftover `owner_role` memberships).
 
 > **Automated retention in `v0.2`:** Declarative `[retention]` configuration and commit-safe `auditstream prune` — automating the 2-transaction `DETACH` + `__pruning` rename + `DROP` flow with fail-closed cursor, filter, and `changes_default` guards — are tracked in [#145](https://github.com/auditstream/auditstream/issues/145).
 
@@ -228,7 +228,7 @@ Treat application-layer envelope encryption as **defense-in-depth** alongside [m
 
 ### Step 2: Preview affected rows (read-only)
 
-Run this preview **only as a role with unobstructed `SELECT` visibility** on `auditstream.changes` (`auditstream_exporter` or `auditstream_verify` when RLS is enabled, a superuser, or temporarily elevated `auditstream_owner`) — **never** as `app_user` or a `NOBYPASSRLS` role without an unfiltered `SELECT` policy, which can silently return `affected_rows = 0`. Use constant RFC 3339 timestamps covering the misconfiguration window so PostgreSQL prunes untouched monthly partitions:
+Run this preview **only as a role with unobstructed `SELECT` visibility** on `auditstream.changes` (`auditstream_exporter` or `auditstream_verify` when RLS is enabled, a superuser, or temporarily elevated `owner_role`) — **never** as `app_user` or a `NOBYPASSRLS` role without an unfiltered `SELECT` policy, which can silently return `affected_rows = 0`. Use constant RFC 3339 timestamps covering the misconfiguration window so PostgreSQL prunes untouched monthly partitions:
 
 ```sql
 SELECT COUNT(*) AS affected_rows,
@@ -247,15 +247,15 @@ SELECT COUNT(*) AS affected_rows,
 
 Scrubbing the leaked key in place (`before - 'cpf'`, `after - 'cpf'`) instead of deleting the row preserves `id`, `event_id`, `xact_id`, and `auditstream export` cursor `anchor` continuity. Record a compensating `auditstream.log_event('compliance.remediation_executed', ...)` tombstone inside the same transaction using **opaque incident metadata only** — never include the scrubbed PII value or subject PII in `target` or `data`. If the leak spanned multiple UTC months, repeat Steps 3–4 once per affected `changes_YYYY_MM` partition.
 
-Substitute your migration role for `migrator_role`, the target monthly partition for `changes_2026_11`, the leaked column for `cpf`, the operator ID for `dba_ops_1`, and your incident ticket for `INC-2026-0142`. If you use a custom `--schema`, replace only the `auditstream.` schema prefix — keep `auditstream_owner` and `'auditstream.actor'` literal. On **PostgreSQL 15**, omit `WITH INHERIT FALSE, SET TRUE`; as a **superuser**, omit the `GRANT`/`REVOKE` statements.
+Substitute your migration role for `migrator_role`, the target monthly partition for `changes_2026_11`, the leaked column for `cpf`, the operator ID for `dba_ops_1`, and your incident ticket for `INC-2026-0142`. If you use a custom `--schema`, replace only the `auditstream.` schema prefix and keep `'auditstream.actor'` literal. Substitute your database's owner role for `owner_role`. On **PostgreSQL 15**, omit `WITH INHERIT FALSE, SET TRUE`; as a **superuser**, omit the `GRANT`/`REVOKE` statements.
 
 ```sql
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 
--- Managed PostgreSQL 16+ migrator with ADMIN OPTION on auditstream_owner:
-GRANT auditstream_owner TO migrator_role WITH INHERIT FALSE, SET TRUE;
-SET LOCAL ROLE auditstream_owner;
+-- Managed PostgreSQL 16+ migrator with ADMIN OPTION on owner_role:
+GRANT owner_role TO migrator_role WITH INHERIT FALSE, SET TRUE;
+SET LOCAL ROLE owner_role;
 
 -- 1. Attribute the remediation operator for the compensating tombstone event.
 SELECT pg_catalog.set_config(
@@ -297,15 +297,15 @@ SELECT summary.rows_scrubbed,
  WHERE summary.rows_scrubbed > 0;
 
 SET LOCAL ROLE NONE;
-REVOKE auditstream_owner FROM migrator_role;
+REVOKE owner_role FROM migrator_role;
 COMMIT;
 ```
 
 ### Step 4: Reclaim dead tuples and verify catalog hygiene
 
-`auditstream.changes_2026_11` is owned by `auditstream_owner` (`NOLOGIN`), and `auditstream verify` forbids granting `MAINTAIN` to non-owners. Running bare `VACUUM` as a role that is neither `auditstream_owner`, the database owner, a superuser, nor (on PostgreSQL 17+) a member of `pg_maintain` **does not error** — PostgreSQL emits only a `WARNING` (`skipping ...` / `permission denied to vacuum ...`) and leaves scrubbed dead tuples containing leaked PII on disk.
+`auditstream.changes_2026_11` is owned by the database's owner role (`owner_role`, `NOLOGIN`), and `auditstream verify` forbids granting `MAINTAIN` to non-owners. Running bare `VACUUM` as a role that is neither `owner_role`, the database owner, a superuser, nor (on PostgreSQL 17+) a member of `pg_maintain` **does not error** — PostgreSQL emits only a `WARNING` (`skipping ...` / `permission denied to vacuum ...`) and leaves scrubbed dead tuples containing leaked PII on disk.
 
-Because `VACUUM` cannot run inside a transaction block, execute it on a **direct (non-pooled) connection** as a superuser, as the database owner or an inheriting (`INHERIT`) PostgreSQL 17+ `pg_maintain` member that **also holds `USAGE` on schema `auditstream`**, or briefly elevated to `auditstream_owner`, and confirm the `VERBOSE` output shows zero `skipping` warnings:
+Because `VACUUM` cannot run inside a transaction block, execute it on a **direct (non-pooled) connection** as a superuser, as the database owner or an inheriting (`INHERIT`) PostgreSQL 17+ `pg_maintain` member that **also holds `USAGE` on schema `auditstream`**, or briefly elevated to `owner_role`, and confirm the `VERBOSE` output shows zero `skipping` warnings:
 
 ```sql
 -- Direct (non-pooled) connection only; outside a transaction block.
@@ -313,9 +313,9 @@ Because `VACUUM` cannot run inside a transaction block, execute it on a **direct
 -- inheriting (INHERIT) PostgreSQL 17+ pg_maintain member that also holds USAGE on schema auditstream
 -- (otherwise keep this elevation block, since schema lookup checks USAGE for current_user before
 -- evaluating VACUUM privileges).
--- On PostgreSQL 15, use: GRANT auditstream_owner TO migrator_role;
-GRANT auditstream_owner TO migrator_role WITH INHERIT FALSE, SET TRUE;
-SET ROLE auditstream_owner;
+-- On PostgreSQL 15, use: GRANT owner_role TO migrator_role;
+GRANT owner_role TO migrator_role WITH INHERIT FALSE, SET TRUE;
+SET ROLE owner_role;
 
 -- Marks dead tuple space reusable without taking an ACCESS EXCLUSIVE lock:
 VACUUM (VERBOSE) auditstream.changes_2026_11;
@@ -325,10 +325,10 @@ VACUUM (VERBOSE) auditstream.changes_2026_11;
 -- VACUUM (FULL, VERBOSE) auditstream.changes_2026_11;
 
 RESET ROLE;
-REVOKE auditstream_owner FROM migrator_role;
+REVOKE owner_role FROM migrator_role;
 ```
 
-> **Failure recovery & MVCC horizon:** Because `VACUUM` runs outside a transaction, if your session errors or disconnects before `REVOKE`, reconnect and run `RESET ROLE; REVOKE auditstream_owner FROM migrator_role;` so temporary `SET` membership is not left behind (which fails `auditstream verify` with `unsafe_privileges`). Also note that any long-running transaction, prepared transaction, or lagging replication slot holding PostgreSQL's `oldest_xmin` behind Step 3's commit prevents `VACUUM` from reclaiming those dead tuples until it finishes — re-run `VACUUM` after the horizon advances.
+> **Failure recovery & MVCC horizon:** Because `VACUUM` runs outside a transaction, if your session errors or disconnects before `REVOKE`, reconnect and run `RESET ROLE; REVOKE owner_role FROM migrator_role;` so temporary `SET` membership is not left behind (which fails `auditstream verify` with `unsafe_privileges`). Also note that any long-running transaction, prepared transaction, or lagging replication slot holding PostgreSQL's `oldest_xmin` behind Step 3's commit prevents `VACUUM` from reclaiming those dead tuples until it finishes — re-run `VACUUM` after the horizon advances.
 
 Run `auditstream verify` and confirm `ok: no findings`.
 
@@ -347,7 +347,7 @@ Record these boundaries honestly in your incident ticket and DPO notification:
 | Detect renamed/dropped excluded columns | `auditstream verify` (`invalid_exclusion`, `error`) | **`v0.2`** ([#172](https://github.com/auditstream/auditstream/issues/172), [#167](https://github.com/auditstream/auditstream/issues/167)): Extended to `capture.include` and `tenant_column` |
 | Minimize outbound exports / app events | `[[export.redaction.rules]]` (`mask` / `remove`) | **`v0.3`** ([#112](https://github.com/auditstream/auditstream/issues/112)): Preserved and recorded in signed export manifests |
 | Bounded monthly partition retention | Manual 2-TX `DETACH` + `DROP TABLE` ([above](#bounded-retention-and-monthly-partition-disposal)) | **`v0.2`** ([#145](https://github.com/auditstream/auditstream/issues/145)): Declarative `[retention]` + commit-safe `auditstream prune` |
-| Cryptographic tamper-evidence | PostgreSQL role separation (`auditstream_owner`) + `auditstream verify` + self-managed WORM archival | **`v0.3`** ([#112](https://github.com/auditstream/auditstream/issues/112)): S3/WORM sink + CloudTrail-style chained signed manifests (`prev_manifest_sha256`) + `verify-export` |
+| Cryptographic tamper-evidence | PostgreSQL role separation (per-database owner role) + `auditstream verify` + self-managed WORM archival | **`v0.3`** ([#112](https://github.com/auditstream/auditstream/issues/112)): S3/WORM sink + CloudTrail-style chained signed manifests (`prev_manifest_sha256`) + `verify-export` |
 
 ## Related documentation
 

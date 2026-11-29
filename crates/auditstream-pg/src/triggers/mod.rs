@@ -4,11 +4,11 @@
 //! Generates an ordered, deterministic sequence of single SQL statements that install or
 //! idempotently replace:
 //!
-//! - `{schema}.resolve_actor()` — `SECURITY DEFINER`, owned by `auditstream_owner`,
+//! - `{schema}.resolve_actor()` — `SECURITY DEFINER`, owned by the database's owner role,
 //!   `SET search_path = pg_catalog, pg_temp`, resolving actors in spec precedence order
 //!   (`set_config` > trailing comment > `request.jwt.claims.sub` > `NULL`) without ever
 //!   aborting writes on malformed payloads.
-//! - `{schema}.capture()` — `SECURITY DEFINER`, owned by `auditstream_owner`,
+//! - `{schema}.capture()` — `SECURITY DEFINER`, owned by the database's owner role,
 //!   `SET search_path = pg_catalog, pg_temp`, inlining actor resolution from the same Rust
 //!   template as `resolve_actor()`, recording statement-level `INSERT` / `DELETE`
 //!   (via transition tables, resolving the actor once per statement), row-level `UPDATE`
@@ -27,9 +27,10 @@
 //! remain explicit outside regexes so PostgreSQL's 255 quantifier cap is never reached.
 
 use crate::ddl::{
-    DEFAULT_SCHEMA, OWNER_ROLE, check_search_path_pinned_sql, do_block, dollar_tag_avoiding,
-    enter_owner_role_sql, pin_search_path_sql, quote_ident, quote_literal, restore_prev_role_sql,
-    restore_search_path_sql, role_grant_cleanup_sql, role_grant_setup_sql, tx_begin_guard_sql,
+    DEFAULT_SCHEMA, OWNER_ROLE_EXPR, check_search_path_pinned_sql, do_block, dollar_tag_avoiding,
+    enter_owner_role_sql, pin_search_path_sql, quote_ident, quote_literal, resolve_owner_role_sql,
+    restore_prev_role_sql, restore_search_path_sql, role_grant_cleanup_sql, role_grant_setup_sql,
+    tx_begin_guard_sql,
 };
 
 /// Trigger specification for a single audited PostgreSQL table.
@@ -104,14 +105,15 @@ pub struct TriggerOptions {
 
     /// Audited tables to attach capture triggers to.
     pub tables: Vec<TableTriggerSpec>,
+
+    /// Owner role of the history schema; `None` derives it from the database, matching
+    /// [`crate::ddl::DdlOptions::owner_role`].
+    pub owner_role: Option<String>,
 }
 
 impl Default for TriggerOptions {
     fn default() -> Self {
-        Self {
-            audit_schema: DEFAULT_SCHEMA.to_owned(),
-            tables: Vec::new(),
-        }
+        Self::new(DEFAULT_SCHEMA, Vec::new())
     }
 }
 
@@ -121,7 +123,15 @@ impl TriggerOptions {
         Self {
             audit_schema: audit_schema.into(),
             tables,
+            owner_role: None,
         }
+    }
+
+    /// Uses `owner_role` instead of the derived per-database owner role.
+    #[must_use]
+    pub fn with_owner_role(mut self, owner_role: impl Into<String>) -> Self {
+        self.owner_role = Some(owner_role.into());
+        self
     }
 }
 
@@ -134,52 +144,44 @@ impl TriggerOptions {
 /// exactly one trigger per event (`CREATE OR REPLACE TRIGGER`).
 ///
 /// Callers MUST execute the returned statements sequentially inside a single transaction
-/// (`BEGIN; ... COMMIT;`) so any temporary `auditstream_owner` self-grant acquired for a
+/// (`BEGIN; ... COMMIT;`) so any temporary owner role self-grant acquired for a
 /// non-superuser migrator is atomic and cleanly revoked before commit.
 ///
 /// When installing both the history schema (D2) and capture triggers (D3) together, prefer
 /// [`crate::migrations::install_statements`] or [`crate::migrations::render_install_sql`]
 /// instead of manually combining [`crate::ddl::generate`] with this function.
 pub fn generate(options: &TriggerOptions) -> Vec<String> {
-    let owner_q = quote_ident(OWNER_ROLE);
-    let owner_lit = quote_literal(OWNER_ROLE);
-
     let body = generate_body(options);
-    let mut stmts = Vec::with_capacity(body.len() + 6);
+    let mut stmts = Vec::with_capacity(body.len() + 7);
     stmts.push(pin_search_path_sql());
     stmts.push(check_search_path_pinned_sql());
     stmts.push(tx_begin_guard_sql());
+    stmts.push(resolve_owner_role_sql(options.owner_role.as_deref()));
     stmts.push(role_grant_setup_sql(
-        &owner_q,
-        &owner_lit,
         "auditstream._triggers_granted_self",
         "Auditstream trigger statements",
         false,
     ));
     stmts.extend(body);
-    stmts.push(role_grant_cleanup_sql(
-        &owner_q,
-        "auditstream._triggers_granted_self",
-    ));
+    stmts.push(role_grant_cleanup_sql("auditstream._triggers_granted_self"));
     stmts.push(restore_search_path_sql());
     stmts
 }
 
-/// Generates trigger functions (created and ACL-sanitized under `auditstream_owner`) and
-/// per-table trigger definitions without transaction-marker or role self-grant wrapper blocks
-/// (used by migration composers that already manage a transaction-scoped `auditstream_owner`
-/// self-grant).
+/// Generates trigger functions (created and ACL-sanitized under the owner role) and per-table
+/// trigger definitions without transaction-marker, owner role resolution, or role self-grant
+/// wrapper blocks (used by migration composers that already manage them).
 pub(crate) fn generate_body(options: &TriggerOptions) -> Vec<String> {
     let schema_q = quote_ident(&options.audit_schema);
     let schema_lit = quote_literal(&options.audit_schema);
-    let owner_lit = quote_literal(OWNER_ROLE);
+    let owner_lit = OWNER_ROLE_EXPR;
 
     let mut stmts = Vec::with_capacity(8 + options.tables.len() * 4);
     stmts.push(reconcile_trigger_functions_ownership_sql(
         &schema_lit,
-        &owner_lit,
+        owner_lit,
     ));
-    stmts.push(enter_owner_role_sql(&owner_lit));
+    stmts.push(enter_owner_role_sql(owner_lit));
     stmts.push(resolve_actor_sql(&schema_q));
     stmts.push(capture_function_sql(&schema_q));
     stmts.push(harden_trigger_functions_acls_sql(&schema_lit));
@@ -188,14 +190,14 @@ pub(crate) fn generate_body(options: &TriggerOptions) -> Vec<String> {
     if !options.tables.is_empty() {
         stmts.push(grant_temp_trigger_exec_if_noinherit_sql(
             &schema_lit,
-            &owner_lit,
+            owner_lit,
         ));
         for table in &options.tables {
             append_table_triggers(&mut stmts, &schema_q, table);
         }
         stmts.push(revoke_temp_trigger_exec_if_noinherit_sql(
             &schema_lit,
-            &owner_lit,
+            owner_lit,
         ));
     }
 
@@ -282,7 +284,7 @@ pub(crate) fn encode_json_string_array(items: &[String]) -> String {
 }
 
 /// Reconciles pre-existing ownership of `resolve_actor()` and `capture()` as the caller role
-/// *before* entering `SET LOCAL ROLE auditstream_owner` for `CREATE OR REPLACE FUNCTION`.
+/// *before* entering `SET LOCAL ROLE` the owner role for `CREATE OR REPLACE FUNCTION`.
 fn reconcile_trigger_functions_ownership_sql(schema_lit: &str, owner_lit: &str) -> String {
     do_block(&format!(
         "DECLARE
@@ -353,7 +355,7 @@ END"
 }
 
 /// Revokes `PUBLIC` and every non-owner grant on `resolve_actor()` and `capture()` while running
-/// as `auditstream_owner` (neutralizing `ALTER DEFAULT PRIVILEGES ... ON FUNCTIONS`).
+/// as the owner role (neutralizing `ALTER DEFAULT PRIVILEGES ... ON FUNCTIONS`).
 fn harden_trigger_functions_acls_sql(schema_lit: &str) -> String {
     do_block(&format!(
         "DECLARE
@@ -393,7 +395,7 @@ END"
 /// (`INHERIT FALSE, SET TRUE`) migrator role, temporarily grants `USAGE` on the audit schema and
 /// `EXECUTE` on `capture()` to `current_user` for the duration of `CREATE OR REPLACE TRIGGER` and
 /// revokes both immediately afterward inside the same transaction. No-op when `current_user`
-/// already has `USAGE` on `auditstream_owner` (superusers and `INHERIT` members).
+/// already has `USAGE` on the owner role (superusers and `INHERIT` members).
 fn grant_temp_trigger_exec_if_noinherit_sql(schema_lit: &str, owner_lit: &str) -> String {
     do_block(&format!(
         "DECLARE

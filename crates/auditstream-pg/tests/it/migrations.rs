@@ -9,7 +9,7 @@ use auditstream_pg::migrations::{
     self, DrizzleLayout, MigrationFormat, MigrationOptions, PreviewOutcome, WriteOutcome,
 };
 use auditstream_pg::triggers::TableTriggerSpec;
-use auditstream_pg::verify;
+use auditstream_pg::verify::{self, VerifyOptions};
 use auditstream_testkit::{TestDb, hijack};
 use sqlx::postgres::PgConnection;
 use sqlx::{AssertSqlSafe, Connection, Executor};
@@ -1037,9 +1037,13 @@ async fn upgrades_a_v0_1_0_installation_in_place() {
         .await
         .expect("apply refresh");
 
-    let report = verify::check(db.pool(), &fixture_tables())
-        .await
-        .expect("verify");
+    let report = verify::check_with_options(
+        db.pool(),
+        &VerifyOptions::new(DEFAULT_SCHEMA, fixture_tables())
+            .with_app_roles(vec![app_role.clone()]),
+    )
+    .await
+    .expect("verify");
     assert!(report.findings.is_empty(), "{:?}", report.findings);
     admin
         .execute("UPDATE public.invoice SET document = '{}' WHERE id = 1")
@@ -2360,9 +2364,13 @@ async fn lz4_upgrade_from_v0_1_0_preserves_lock_order_and_skips_historical_parti
         }
     }
 
-    let report = verify::check(db.pool(), &fixture_tables())
-        .await
-        .expect("verify after LZ4 upgrade");
+    let report = verify::check_with_options(
+        db.pool(),
+        &VerifyOptions::new(DEFAULT_SCHEMA, fixture_tables())
+            .with_app_roles(vec![app_role.clone()]),
+    )
+    .await
+    .expect("verify after LZ4 upgrade");
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 
     // Verify upgraded v0.1.0 DB also enabled BRIN autosummarize=on on changes_default and

@@ -13,7 +13,7 @@ flowchart LR
     App["App Server and SDK (AsyncLocalStorage)"]
     Pool["Connection Pooler / Proxy"]
     PG["PostgreSQL Table and SECURITY DEFINER Trigger"]
-    Owner["auditstream_owner (NOLOGIN) -> auditstream.changes"]
+    Owner["Per-database owner role (NOLOGIN) -> auditstream.changes"]
     CLI["auditstream CLI (verify / history / export)"]
     Archive["External WORM Archive (Operator / Future S3)"]
 
@@ -30,7 +30,7 @@ It does not replace host hardening, application authentication, or external immu
 
 | Area | Engine guarantees (in scope) | Operator responsibilities | Database / runtime limits |
 | --- | --- | --- | --- |
-| History immutability | Dedicated `NOLOGIN` owner (`auditstream_owner`); application roles hold no write or `GRANT OPTION` privileges on `auditstream.changes` | Restrict `SUPERUSER`, `CREATEROLE`, and `auditstream_owner` membership; export incrementally to external WORM storage | Superusers, `auditstream_owner` admins, and OS root can disable triggers or mutate partitions |
+| History immutability | Dedicated `NOLOGIN` owner role per database; application roles hold no write or `GRANT OPTION` privileges on `auditstream.changes` | Restrict `SUPERUSER`, `CREATEROLE`, and owner role membership; list trusted migration roles in `capture.migrator_roles`; export incrementally to external WORM storage | Superusers, owner role admins, OS root, and on PostgreSQL 15 every `CREATEROLE` role can disable triggers or mutate partitions |
 | Capture integrity | `SECURITY DEFINER` functions with pinned `search_path`, revoked `capture()` `EXECUTE`, partition-ancestor validation, and stateless actor parsing | Run `auditstream verify` in CI and on a schedule; avoid direct writes to child partitions of audited user tables | Direct child-partition writes, DDL (`DROP TABLE`, `DETACH PARTITION`, `ALTER TABLE`), and `session_replication_role = replica` bypass triggers |
 | Actor attribution | Strict precedence (`set_config` > trailing SQL comment > JWT `sub`); malformed payloads never abort SQL writes (`actor_source = 'invalid'`) | Authenticate users server-side, strip untrusted proxy headers, keep actors to opaque IDs only, and bound context inside 512 bytes | Only `db_user` (`session_user`) is PostgreSQL-authenticated; actors are application assertions |
 | Tenant isolation | `--tenant` and `audit.query()` `tenant` filter; `verify` RLS checks; fail-closed `export` RLS guard | Enforce authorization server-side; project BFF DTOs; enable PostgreSQL RLS with dedicated `auditstream_verify` / `auditstream_exporter` roles when needed | `--tenant` filters self-asserted metadata and omits `actor IS NULL`, `'invalid'`, and `'jwt'` rows |
@@ -41,21 +41,80 @@ It does not replace host hardening, application authentication, or external immu
 
 ### Append-only privilege separation and ownership
 
-Auditstream isolates audit storage behind a dedicated `NOLOGIN` role (`auditstream_owner`).
+Auditstream isolates audit storage behind a dedicated `NOLOGIN` owner role in each database.
 
-- **Dedicated ownership:** `auditstream_owner` owns the audit schema, `auditstream.changes`, all child partitions (`changes_YYYY_MM` and `changes_default`), `changes_id_seq`, and helper functions.
-- **Least-privilege application roles:** Application roles receive only `USAGE` on the audit schema, `SELECT` on `auditstream.changes`, and `EXECUTE` on `auditstream.log_event()`.
+- **Dedicated ownership:** the owner role owns the audit schema, `auditstream.changes`, all child partitions (`changes_YYYY_MM` and `changes_default`), `changes_id_seq`, and helper functions.
+  It owns nothing in any other database; see [Several databases on one server](#several-databases-on-one-server).
+- **Least-privilege application roles:** Application roles, listed in `capture.app_roles`, receive only `USAGE` on the audit schema, `SELECT` on `auditstream.changes`, and `EXECUTE` on `auditstream.log_event()`.
   They receive no `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, or `GRANT OPTION` privileges.
   They also receive no non-owner grants on child partitions or `changes_id_seq`.
   `EXECUTE` on `auditstream.capture()` and `auditstream.resolve_actor()` is revoked from `PUBLIC` and all non-owner roles.
   Non-owners with `TRIGGER` privilege or table ownership therefore cannot attach `capture()` to arbitrary tables.
-- **Read-only operations roles:** CI verification and export pipelines can use read-only roles (`auditstream_verify`, `auditstream_exporter`) with `USAGE` and `SELECT` only.
+- **Read-only roles:** roles in `capture.reader_roles` receive `USAGE` on the audit schema and `SELECT` on `auditstream.changes` only.
+  CI verification and export pipelines can use read-only roles (`auditstream_verify`, `auditstream_exporter`) with `USAGE` and `SELECT` only.
   These roles do not need `EXECUTE` on `auditstream.log_event()`.
+- **Generated definition on every migration:** each migration resets the history tables and privileges to what Auditstream generates.
+  Column defaults, `NOT NULL`, the `id` identity and its sequence, storage parameters, `UNLOGGED`, `REPLICA IDENTITY`, `FORCE ROW LEVEL SECURITY` and the `CHECK` constraints go back to the generated definition.
+  Privileges on the audit schema, `changes` and `log_event()` end up as the owner role's, those of `capture.app_roles`, `USAGE` and `SELECT` for `capture.reader_roles`, and the `USAGE` and `SELECT` you granted to `auditstream_exporter` and `auditstream_verify`.
+  Every other privilege, grant option and column privilege is revoked with `CASCADE`, and the owner role's default privileges are removed.
+  The migration stops and names what it cannot reset safely: extra columns or constraints, a changed column type, triggers, rules, policies on partitions, publication membership, or indexes on functions outside `pg_catalog`.
+  It keeps Row-Level Security and the policies on `changes`, which you create; `verify` lists each policy for review and reports every other difference.
 - **Default-privilege neutralization:** Migrations and partition maintenance revoke unexpected `PUBLIC` and non-owner grants with `CASCADE`.
   This neutralizes permissive `ALTER DEFAULT PRIVILEGES` rules on newly created partitions.
-- **Managed PostgreSQL 16+ safety:** When creating `auditstream_owner`, migrations clear `createrole_self_grant` locally inside the transaction.
-  If a non-superuser `CREATEROLE` migrator lacks `SET` on `auditstream_owner`, migrations temporarily acquire only `SET` (`INHERIT FALSE, SET TRUE`).
-  Auditstream never grants `INHERIT` on `auditstream_owner`, and revokes that temporary `SET` grant before committing.
+- **Managed PostgreSQL 16+ safety:** When creating the owner role, migrations clear `createrole_self_grant` locally inside the transaction.
+  If a non-superuser `CREATEROLE` migrator lacks `SET` on the owner role, migrations temporarily acquire only `SET` (`INHERIT FALSE, SET TRUE`).
+  Auditstream never leaves `INHERIT` or `SET` on the owner role, and revokes the temporary grant before committing.
+
+### Several databases on one server
+
+PostgreSQL role names are shared by every database on a server.
+Each database has its own owner role.
+
+- **Derived name:** unless `capture.owner_role` names one, the migration derives the role from the database it runs in.
+  The name is `auditstream_owner_`, the first 32 characters of the database name in lowercase `[a-z0-9_]`, `_`, and 12 hex digits of its SHA-256.
+  For example, the database `postgres` uses `auditstream_owner_postgres_a942b37ccfaf`.
+  One migration file therefore gives development, staging, and production databases separate roles, even on the same server.
+- **Install without a superuser:** each database's `CREATEROLE` migrator creates its own owner role.
+  On PostgreSQL 16+, the migrator keeps `ADMIN OPTION` on that role, without `INHERIT` or `SET`.
+  It holds no membership in other databases' owner roles.
+  On PostgreSQL 15, creating a role records no membership.
+- **Fail closed:** the migration stops before changing anything when the owner role already owns objects in another database.
+  It also checks an owner role that already exists but does not own the audit schema yet.
+  It stops if that role is not a plain `NOLOGIN` role, is a member of another role, or owns other objects in the database.
+  It also stops if any role other than the migration role, superusers, and the trusted migration roles is a member.
+  Trusted migration roles are `capture.migrator_roles`, or the database owner when that list is not set.
+  The error names those members and the `REVOKE` and `GRANT` a superuser can run; you can also set `capture.owner_role` to an unused name.
+  On PostgreSQL 16+, the migration also stops when the migrator holds no `ADMIN OPTION` on an existing owner role.
+  That error names the `GRANT ... WITH ADMIN TRUE, INHERIT FALSE, SET FALSE` a superuser can run.
+  Before committing, the migration locks the owner role and checks again, also when another session created the role meanwhile.
+  Two databases that migrate at the same time with the same `capture.owner_role` therefore cannot both use it.
+  On PostgreSQL 15, that lock needs a superuser or a `CREATEROLE` migration role.
+- **Upgrade from v0.1:** rerun `auditstream init` and apply the new migration as the role that installed v0.1, or as a superuser.
+  It moves the schema, the history table, its partitions, and the three functions to the database's owner role.
+  Rows stay, and so do the grants to `capture.app_roles`, `capture.reader_roles` and the read-only roles.
+  It stops before changing anything when the audit schema holds other objects, or triggers or rules on the history tables, or when `auditstream_owner` owns large objects in the database, and names them.
+  It revokes privileges held by roles that other members of `auditstream_owner` can act as.
+  It also removes the default privileges of `auditstream_owner` in the schema, and resets the history tables and privileges to the generated definition as every migration does.
+  It keeps the policies on `changes`: review the ones `verify` lists, and drop those you did not create.
+  It never drops or changes `auditstream_owner`, which databases that are not upgraded yet still use.
+  Upgrade every database on the server, then revoke the remaining memberships in `auditstream_owner` or drop the role.
+  Where several databases shared `auditstream_owner`, also review the grants on each audit schema after the upgrade.
+- **Verification:** `auditstream verify` reports any non-superuser role holding `SET` or `INHERIT` on the owner role.
+  It also reports roles holding `ADMIN` on it, unless they are trusted migration roles.
+  List those in `capture.migrator_roles`; when the list is not set, only the database owner is trusted.
+  Set the list when migrations run as a role that does not own the database.
+  On PostgreSQL 16+, it also reports roles that reach the owner role through memberships in its members.
+  A chain of `ADMIN OPTION` only that ends at a `CREATEROLE` role, such as a migration role's creator, is a warning.
+  Any other chain is an error.
+  It also reports an owner role that owns objects in another database.
+  It reports objects in the audit schema that Auditstream does not create, and default privileges in the schema or for the owner role.
+  On PostgreSQL 15, `verify` reports every member of the owner role, and `capture.migrator_roles` has no effect there.
+- **Copies and renames:** `CREATE DATABASE ... TEMPLATE` and a restore under another name on the same server copy the history, owned by the source database's owner role.
+  Until the copy is migrated (it then gets its own owner role) or dropped, migrations in the source stop and `verify` reports the shared role.
+  After `ALTER DATABASE ... RENAME`, apply the latest Auditstream migration again to move the objects to the owner role of the new name; `init` reports the migrations as up to date.
+- **PostgreSQL 15:** a `CREATEROLE` role can grant itself any non-superuser role, including other databases' owner and migration roles.
+  On PostgreSQL 15, every `CREATEROLE` role on the server is therefore trusted with the history of every database on it.
+  Per-database owner roles cannot change that; use PostgreSQL 16 or newer, or one server per tenant, when that matters.
 
 ### Trigger and function isolation
 
@@ -78,10 +137,10 @@ Auditstream isolates audit storage behind a dedicated `NOLOGIN` role (`auditstre
 
 - **Capture integrity:** `missing`, `disabled`, `outdated`, `invalid_exclusion`, `default_partition_rows`, `insufficient_partitions`, and advisory `partitioned_table`.
 - **Privilege and tamper detection:** `unsafe_privileges`, `invalid_ownership`, and `tampered_history`.
-  `unsafe_privileges` detects unexpected grants, unsafe `auditstream_owner` attributes, recursive PostgreSQL 16+ `ADMIN` memberships, and `session_replication_role = replica` overrides or non-superuser grants.
+  `unsafe_privileges` detects unexpected grants, unsafe owner role attributes, untrusted owner role members and `ADMIN` holders, owner roles shared with another database, recursive PostgreSQL 16+ `ADMIN` memberships, and `session_replication_role = replica` overrides or non-superuser grants.
   `tampered_history` detects unexpected triggers (including internal RI triggers), rewrite rules, child-partition RLS policies, and unexpected helper overloads.
 - **Row-Level Security hygiene:** `forced_rls` and `rls_without_select_policy` are `error` findings.
-  `forced_rls` catches `FORCE ROW LEVEL SECURITY`, which breaks `auditstream_owner` trigger writes and partition maintenance.
+  `forced_rls` catches `FORCE ROW LEVEL SECURITY`, which breaks owner role trigger writes and partition maintenance.
   `rls_hides_default_partition` and `rls_bypassed_by_app_role` are `warning` findings.
   Pass `--app-role` (or configure `capture.app_roles`) to check application roles for RLS bypasses.
 
@@ -142,13 +201,15 @@ Engine and SDK code alone cannot remove them; operators must mitigate them in in
 
 ### 1. Superuser, database host, and OS root compromise
 
-PostgreSQL superusers, members of `auditstream_owner`, and OS root on the database host can bypass every in-database control.
+PostgreSQL superusers, roles that can act as the database's owner role, and OS root on the database host can bypass every in-database control.
+On PostgreSQL 16+, a role holding `ADMIN OPTION` on the owner role can grant itself that power; on PostgreSQL 15, any `CREATEROLE` role can.
 They can set `session_replication_role = replica`, drop triggers, rewrite historical partitions, or alter server binaries.
 
 - **Why Auditstream does not seal partitions in-database:** Per [ADR-0009](../decisions/0009-no-ui-package-or-in-db-partition-sealing.md), same-database hash chains or partition seals share the superuser's trust domain.
   They also serialize hot-path writes, race with `clock_timestamp()` month boundaries, and break monthly retention drops (`DROP TABLE`).
 - **Required mitigations:**
-  - Restrict `SUPERUSER`, `CREATEROLE`, and `auditstream_owner` membership strictly to break-glass administration and CI migrations.
+  - Restrict `SUPERUSER`, `CREATEROLE`, and owner role membership strictly to break-glass administration and CI migrations.
+  - On a server that hosts several databases, give each database its own migration role and list it in that database's `capture.migrator_roles`.
   - Run `auditstream verify` on a schedule to detect privilege, ownership, or trigger tampering.
   - Export events incrementally to external write-once storage (such as S3 Object Lock Compliance Mode) under a separate administrative boundary.
     Native WORM object-storage sinks and externally signed SHA-256 export manifests are planned post-v0.1 (`#112`).
@@ -250,7 +311,8 @@ Several runtime patterns bypass tagging or drop context silently (recording `act
 
 Use this checklist for production hardening and compliance reviews (SOC 2, ISO/IEC 27001, PCI-DSS):
 
-- [ ] Provision separate least-privilege PostgreSQL roles (`app_user`, `auditstream_verify`, `auditstream_exporter`) and restrict `SUPERUSER`, `CREATEROLE`, and `auditstream_owner`.
+- [ ] Provision separate least-privilege PostgreSQL roles (`app_user`, `auditstream_verify`, `auditstream_exporter`) and restrict `SUPERUSER`, `CREATEROLE`, and owner role membership.
+- [ ] On a server with several audited databases, use PostgreSQL 16 or newer and one migration role per database, listed in `capture.migrator_roles`.
 - [ ] Enforce `sslmode=verify-full` on all non-loopback PostgreSQL connections for apps, CI verification, and exports.
 - [ ] Add every secret column (password hashes, tokens, API keys, PAN/CVV) to `capture.exclude` before enabling triggers.
 - [ ] Configure `[[export.redaction.rules]]` for PII minimization in `export` and `history`, pass `--redact` in scripted or agent wrappers, and prefer surrogate primary keys and opaque `target` IDs.

@@ -1,4 +1,5 @@
 \set ON_ERROR_STOP on
+-- v0.1 prototype: uses one auditstream_owner role; the engine now gives each database its own owner role.
 -- Run as the platform's admin role: postgres locally, neondb_owner on Neon, postgres on Supabase.
 -- psql "$ADMIN_URL" -v app_pw="$APP_PW" -f sql/schema.sql
 DROP SCHEMA IF EXISTS auditstream CASCADE;

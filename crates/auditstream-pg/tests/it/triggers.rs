@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use auditstream_core::transport::{DecodedActor, comment, resolve_precedence};
-use auditstream_pg::ddl::{self, DEFAULT_SCHEMA, DdlOptions, OWNER_ROLE, quote_ident};
+use auditstream_pg::ddl::{self, DEFAULT_SCHEMA, DdlOptions, quote_ident};
 use auditstream_pg::triggers::{self, TableTriggerSpec, TriggerOptions};
 use auditstream_pg::verify;
 use auditstream_testkit::TestDb;
@@ -325,6 +325,7 @@ async fn every_capture_conformance_case_passes_and_rerunning_triggers_is_idempot
             let db = TestDb::non_superuser()
                 .await
                 .expect("create non-superuser db");
+            let owner_role = ddl::default_owner_role(db.database_name());
             let admin_url = db.admin_url().to_owned();
             let app_role = format!("app_{}", db.database_name());
             let app_pw = Uuid::new_v4().simple().to_string();
@@ -338,7 +339,7 @@ async fn every_capture_conformance_case_passes_and_rerunning_triggers_is_idempot
                 admin
                     .execute(AssertSqlSafe(format!(
                         "DROP ROLE IF EXISTS {}",
-                        quote_ident(OWNER_ROLE)
+                        quote_ident(&owner_role)
                     )))
                     .await
                     .expect("ensure clean owner role");
@@ -423,7 +424,7 @@ async fn every_capture_conformance_case_passes_and_rerunning_triggers_is_idempot
                         "case `{}` {name} must be SECURITY DEFINER",
                         case.name
                     );
-                    assert_eq!(owner, OWNER_ROLE, "case `{}` {name} owner", case.name);
+                    assert_eq!(owner, owner_role, "case `{}` {name} owner", case.name);
                     assert!(
                         config
                             .iter()
@@ -641,7 +642,7 @@ async fn every_capture_conformance_case_passes_and_rerunning_triggers_is_idempot
             let _ = admin
                 .execute(AssertSqlSafe(format!(
                     "DROP ROLE IF EXISTS {}",
-                    quote_ident(OWNER_ROLE)
+                    quote_ident(&owner_role)
                 )))
                 .await;
             let _ = admin.close().await;
@@ -1263,8 +1264,8 @@ async fn hot_path_fast_paths_handle_single_pk_composite_no_pk_special_names_and_
 }
 
 /// RAII drop guard for an extra temporary database created directly in a test, ensuring
-/// `DROP DATABASE ... WITH (FORCE)` always runs before `TestDb::cluster_lock()` releases
-/// even when an assertion panics.
+/// `DROP DATABASE ... WITH (FORCE)` (and dropping its owner role) always runs before
+/// `TestDb::cluster_lock()` releases even when an assertion panics.
 struct TempDbDropGuard {
     admin_url: String,
     db_name: String,
@@ -1287,6 +1288,12 @@ impl Drop for TempDbDropGuard {
                         .execute(AssertSqlSafe(format!(
                             "DROP DATABASE IF EXISTS {} WITH (FORCE)",
                             quote_ident(&db_name)
+                        )))
+                        .await;
+                    let _ = admin
+                        .execute(AssertSqlSafe(format!(
+                            "DROP ROLE IF EXISTS {}",
+                            quote_ident(&ddl::default_owner_role(&db_name))
                         )))
                         .await;
                     let _ = admin.close().await;
@@ -1637,7 +1644,7 @@ async fn capture_supports_unified_tg_argv_formats_and_zero_lock_v01x_function_up
     // 1. Simulate a pre-upgrade v0.1.x database whose triggers on `public.invoice` are already
     //    up to date while `resolve_actor()` and `capture()` have outdated function bodies.
     conn.execute(
-        "DO $$ BEGIN \
+        AssertSqlSafe(crate::with_owner(db.database_name(), "DO $$ BEGIN \
            SET LOCAL ROLE auditstream_owner; \
            CREATE OR REPLACE FUNCTION auditstream.resolve_actor(OUT actor jsonb, OUT context jsonb, OUT actor_source text) \
              LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
@@ -1645,7 +1652,7 @@ async fn capture_supports_unified_tg_argv_formats_and_zero_lock_v01x_function_up
            CREATE OR REPLACE FUNCTION auditstream.capture() \
              RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
              AS $old$ BEGIN RETURN NULL; END $old$; \
-         END $$",
+         END $$")),
     )
     .await
     .expect("downgrade function bodies to simulate v0.1.x pre-upgrade");

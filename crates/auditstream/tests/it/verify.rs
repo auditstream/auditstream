@@ -835,8 +835,9 @@ async fn verify_cli_rls_checks_and_app_roles_via_config_and_flag() {
     .await
     .expect("create CLI verify RLS roles");
 
+    // The exporter is listed with the application roles, so migrations keep its privileges.
     let all = migrations::install_statements(
-        &DdlOptions::new(DEFAULT_SCHEMA, vec![app_role.clone()]),
+        &DdlOptions::new(DEFAULT_SCHEMA, vec![app_role.clone(), exp_role.clone()]),
         &[TableTriggerSpec::new(
             "public",
             "invoice",
@@ -867,7 +868,7 @@ async fn verify_cli_rls_checks_and_app_roles_via_config_and_flag() {
     let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("auditstream.toml"),
-        format!("[capture]\ntables = [\"public.invoice\"]\nexclude = [\"public.invoice.password_hash\"]\napp_roles = [\"{bypass_role}\"]\n"),
+        format!("[capture]\ntables = [\"public.invoice\"]\nexclude = [\"public.invoice.password_hash\"]\napp_roles = [\"{app_role}\", \"{exp_role}\", \"{bypass_role}\"]\n"),
     )
     .expect("write auditstream.toml with capture.app_roles");
 
@@ -883,7 +884,12 @@ async fn verify_cli_rls_checks_and_app_roles_via_config_and_flag() {
     let parsed: serde_json::Value =
         serde_json::from_slice(&app_err_mode.stdout).expect("parse json");
     assert_eq!(parsed["ok"], true);
-    let findings = parsed["findings"].as_array().expect("findings array");
+    let findings: Vec<&serde_json::Value> = parsed["findings"]
+        .as_array()
+        .expect("findings array")
+        .iter()
+        .filter(|f| f["severity"] != "info")
+        .collect();
     assert_eq!(
         findings.len(),
         2,
@@ -909,18 +915,31 @@ async fn verify_cli_rls_checks_and_app_roles_via_config_and_flag() {
         .stdout(predicate::str::contains("rls_hides_default_partition"))
         .stdout(predicate::str::contains("rls_bypassed_by_app_role"));
 
-    // 2. As auditstream_exporter with `--app-role <safe_app_role>` overriding config:
-    //    passes cleanly with zero findings even under `--fail-on warning`!
+    // 2. As auditstream_exporter with `--app-role` overriding config without the bypassing role:
+    //    passes under `--fail-on warning`, listing only the policies for review.
     auditstream_cmd()
         .current_dir(dir.path())
         .env("AUDITSTREAM_DATABASE_URL", &exp_url)
-        .args(["verify", "--fail-on", "warning", "--app-role", &app_role])
+        .args([
+            "verify",
+            "--fail-on",
+            "warning",
+            "--app-role",
+            &app_role,
+            "--app-role",
+            &exp_role,
+        ])
         .assert()
         .code(0)
-        .stdout(predicate::str::contains("ok: no findings"));
+        .stdout(predicate::str::contains("[info]"))
+        .stdout(predicate::str::contains("rls_policy"))
+        .stdout(predicate::str::contains("[warning]").not())
+        .stdout(predicate::str::contains("[error]").not())
+        .stdout(predicate::str::contains("ok: no errors or warnings"));
 
     // 3. Non-vacuous `--app-role` positive check: omit `app_roles` from config and pass the
-    //    bypassing role via `--app-role` -> fails under `--fail-on warning` with exactly 1 finding!
+    //    roles, including the bypassing one, via `--app-role` -> fails under `--fail-on warning`
+    //    with exactly 1 finding besides the ones listed for review!
     write_invoice_config(dir.path());
     let flag_bypass = auditstream_cmd()
         .current_dir(dir.path())
@@ -932,6 +951,10 @@ async fn verify_cli_rls_checks_and_app_roles_via_config_and_flag() {
             "--fail-on",
             "warning",
             "--app-role",
+            &app_role,
+            "--app-role",
+            &exp_role,
+            "--app-role",
             &bypass_role,
         ])
         .output()
@@ -940,7 +963,12 @@ async fn verify_cli_rls_checks_and_app_roles_via_config_and_flag() {
     let flag_parsed: serde_json::Value =
         serde_json::from_slice(&flag_bypass.stdout).expect("parse flag json");
     assert_eq!(flag_parsed["ok"], false);
-    let flag_findings = flag_parsed["findings"].as_array().expect("findings array");
+    let flag_findings: Vec<&serde_json::Value> = flag_parsed["findings"]
+        .as_array()
+        .expect("findings array")
+        .iter()
+        .filter(|f| f["severity"] != "info")
+        .collect();
     assert_eq!(
         flag_findings.len(),
         1,
@@ -965,4 +993,73 @@ fn verify_unreachable_database_exits_3() {
         .code(3)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("secret").not());
+}
+
+#[tokio::test]
+async fn verify_fails_on_an_untrusted_owner_role_admin_until_capture_migrator_roles_lists_it() {
+    let mut db = TestDb::new().await.expect("create TestDb");
+    create_invoice_table(&db).await;
+    install_capture(
+        &db,
+        &[TableTriggerSpec::new(
+            "public",
+            "invoice",
+            vec!["id".to_owned()],
+            vec!["password_hash".to_owned()],
+        )],
+    )
+    .await;
+    let owner = auditstream_pg::ddl::default_owner_role(db.database_name());
+    let foreign = db.database_name().replace("auditstream_test_", "vfm_");
+    db.track_role(&foreign);
+    let pg16 = db
+        .query_scalar_i64("SELECT pg_catalog.current_setting('server_version_num')::bigint")
+        .await
+        .expect("server version")
+        >= 160_000;
+    let admin_only = if pg16 {
+        "WITH ADMIN TRUE, INHERIT FALSE, SET FALSE"
+    } else {
+        "WITH ADMIN OPTION"
+    };
+    db.execute_batch(&format!(
+        "CREATE ROLE \"{foreign}\" LOGIN CREATEROLE; GRANT \"{owner}\" TO \"{foreign}\" {admin_only};"
+    ))
+    .await
+    .expect("another database's migration role gets ADMIN on this owner role");
+
+    let dir = tempdir().expect("tempdir");
+    write_invoice_config(dir.path());
+    let untrusted = auditstream_cmd()
+        .current_dir(dir.path())
+        .env("AUDITSTREAM_DATABASE_URL", db.url())
+        .args(["verify", "--format", "json"])
+        .output()
+        .expect("run verify");
+    assert_eq!(untrusted.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&untrusted.stdout);
+    assert!(
+        stdout.contains("unsafe_privileges") && stdout.contains(&foreign),
+        "{stdout}"
+    );
+    assert!(stdout.contains("capture.migrator_roles"), "{stdout}");
+
+    fs::write(
+        dir.path().join("auditstream.toml"),
+        format!(
+            "[capture]\ntables = [\"public.invoice\"]\nexclude = [\"public.invoice.password_hash\"]\nmigrator_roles = [\"{foreign}\"]\n"
+        ),
+    )
+    .expect("write auditstream.toml with capture.migrator_roles");
+    let mut trusted = auditstream_cmd();
+    trusted
+        .current_dir(dir.path())
+        .env("AUDITSTREAM_DATABASE_URL", db.url())
+        .args(["verify"]);
+    if pg16 {
+        trusted.assert().success();
+    } else {
+        // PostgreSQL 15 reports every member of the owner role, trusted or not.
+        trusted.assert().code(1);
+    }
 }

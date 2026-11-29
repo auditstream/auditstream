@@ -1,7 +1,7 @@
 //! Read-only drift detection for `auditstream verify`.
 //!
 //! Compares the live PostgreSQL catalog against what [`crate::ddl`] and [`crate::triggers`]
-//! generate, reporting missing objects (including `auditstream_owner`, attached `changes_default`,
+//! generate, reporting missing objects (including the owner role, attached `changes_default`,
 //! the history primary key `changes_pkey`, and required history indexes), disabled triggers
 //! (including per-partition clones of row-level `UPDATE` triggers), outdated function
 //! bodies/signatures, history indexes/`changes_pkey`, history partition `relkind`/DEFAULT naming,
@@ -24,7 +24,9 @@ use std::collections::{HashMap, HashSet};
 use sqlx::{AssertSqlSafe, FromRow, PgPool, Postgres, Transaction};
 use thiserror::Error;
 
-use crate::ddl::{self, DEFAULT_SCHEMA, DdlOptions, OWNER_ROLE, quote_ident};
+use crate::ddl::{self, DEFAULT_SCHEMA, DdlOptions, quote_ident};
+
+use crate::ddl::READER_ROLES;
 use crate::triggers::{self, TableTriggerSpec, TriggerOptions};
 
 const TRIGGER_TYPE_ROW: i16 = 1 << 0;
@@ -75,6 +77,9 @@ pub enum Severity {
     Error,
     /// Advisory condition operators should be aware of (such as direct-partition write caveats).
     Warning,
+    /// Listed for review only (such as the Row-Level Security policies on the history table);
+    /// never fails `auditstream verify`.
+    Info,
 }
 
 /// Machine-readable category of a verification [`Finding`].
@@ -99,18 +104,20 @@ pub enum FindingKind {
     /// table (for example after a column rename or drop).
     InvalidExclusion,
     /// An Auditstream schema, table, child partition, identity sequence, function, owner role
-    /// (`auditstream_owner`), or `session_replication_role` parameter/default/session setting has
-    /// unsafe privileges, attributes, `replica` overrides, or role memberships.
+    /// (expected per database), or `session_replication_role` parameter/default/session setting has
+    /// unsafe privileges, attributes, `replica` overrides, or role memberships (including `ADMIN`
+    /// held by a role other than a superuser or a trusted migration role), or the owner role also
+    /// owns objects in another database.
     UnsafePrivileges,
     /// An Auditstream schema, table, child partition, identity sequence, or function is not
-    /// owned by `auditstream_owner`.
+    /// owned by the database's expected owner role.
     InvalidOwnership,
     /// An unexpected trigger (including internal RI triggers), rewrite rule, or child-partition
     /// Row-Level Security policy is attached to `{audit_schema}.changes` or one of its child
     /// partitions, or an unexpected helper function overload exists in `{audit_schema}`.
     TamperedHistory,
     /// `FORCE ROW LEVEL SECURITY` (`relforcerowsecurity = true`) is enabled on
-    /// `{audit_schema}.changes` or an attached child partition, breaking `auditstream_owner`
+    /// `{audit_schema}.changes` or an attached child partition, breaking owner role
     /// `SECURITY DEFINER` trigger writes and partition maintenance.
     ForcedRls,
     /// Row-Level Security (`relrowsecurity = true`) is enabled on `{audit_schema}.changes` with
@@ -122,9 +129,12 @@ pub enum FindingKind {
     /// counts cannot be inspected reliably.
     RlsHidesDefaultPartition,
     /// Row-Level Security is enabled on `{audit_schema}.changes`, but a configured `app_roles`
-    /// member has `SUPERUSER`, `BYPASSRLS`, or membership in `auditstream_owner` (or the history
+    /// member has `SUPERUSER`, `BYPASSRLS`, or membership in the owner role (or the history
     /// table owner) and silently bypasses RLS policies.
     RlsBypassedByAppRole,
+    /// A Row-Level Security policy on `{audit_schema}.changes`, listed as [`Severity::Info`] for
+    /// review: Auditstream keeps every policy on the history table, including through upgrades.
+    RlsPolicy,
 }
 
 /// Single drift finding returned by [`check`] and [`check_with_options`].
@@ -158,7 +168,8 @@ pub struct DefaultPartitionStatus {
 /// Deterministic report returned by [`check`] and [`check_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReport {
-    /// Findings sorted deterministically (`Error` before `Warning`, then `table`, `object`, `kind`, `detail`).
+    /// Findings sorted deterministically (`Error`, `Warning`, then `Info`; then `table`, `object`,
+    /// `kind`, `detail`).
     pub findings: Vec<Finding>,
     /// Inspection stats for the attached `DEFAULT` partition of `{audit_schema}.changes`, when
     /// one is attached and safe to probe (omitted when missing/detached, when any foreign
@@ -168,10 +179,11 @@ pub struct VerifyReport {
 }
 
 impl VerifyReport {
-    /// Returns `true` when there are no findings (neither errors nor warnings).
+    /// Returns `true` when there are no errors or warnings ([`Severity::Info`] findings are
+    /// listed for review only).
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
+        self.findings.iter().all(|f| f.severity == Severity::Info)
     }
 
     /// Returns `true` when at least one [`Severity::Error`] finding is present.
@@ -202,19 +214,28 @@ pub struct VerifyOptions {
     pub audit_schema: String,
     /// Expected audited table trigger specifications.
     pub tables: Vec<TableTriggerSpec>,
-    /// Configured application PostgreSQL roles checked for Row-Level Security bypasses
-    /// (`SUPERUSER`, `BYPASSRLS`, or membership in `auditstream_owner`) when RLS is enabled on
+    /// Configured application PostgreSQL roles (`capture.app_roles`): the roles besides the owner
+    /// role and [`READER_ROLES`] that may hold privileges on the audit schema, `changes` and
+    /// `log_event()`, and that are checked for Row-Level Security bypasses (`SUPERUSER`,
+    /// `BYPASSRLS`, or membership in the owner role) when RLS is enabled on
     /// `{audit_schema}.changes`.
     pub app_roles: Vec<String>,
+    /// Configured read-only PostgreSQL roles (`capture.reader_roles`): they may hold `USAGE` on
+    /// the audit schema and `SELECT` on `changes`, nothing on `log_event()`, and are checked for
+    /// Row-Level Security bypasses like `app_roles`.
+    pub reader_roles: Vec<String>,
+    /// Expected owner role; `None` expects the role derived from the connected database
+    /// ([`crate::ddl::default_owner_role`]).
+    pub owner_role: Option<String>,
+    /// Non-superuser roles trusted to hold `ADMIN` on the owner role (the migration roles);
+    /// every other `ADMIN` holder is reported. `None` trusts only the owner of the connected
+    /// database.
+    pub migrator_roles: Option<Vec<String>>,
 }
 
 impl Default for VerifyOptions {
     fn default() -> Self {
-        Self {
-            audit_schema: DEFAULT_SCHEMA.to_owned(),
-            tables: Vec::new(),
-            app_roles: Vec::new(),
-        }
+        Self::new(DEFAULT_SCHEMA, Vec::new())
     }
 }
 
@@ -225,14 +246,41 @@ impl VerifyOptions {
             audit_schema: audit_schema.into(),
             tables,
             app_roles: Vec::new(),
+            reader_roles: Vec::new(),
+            owner_role: None,
+            migrator_roles: None,
         }
     }
 
-    /// Configures application PostgreSQL roles to inspect for Row-Level Security bypasses when
-    /// RLS is enabled on `{audit_schema}.changes`.
+    /// Expects `owner_role` instead of the role derived from the connected database.
+    #[must_use]
+    pub fn with_owner_role(mut self, owner_role: impl Into<String>) -> Self {
+        self.owner_role = Some(owner_role.into());
+        self
+    }
+
+    /// Trusts exactly `migrator_roles` (instead of the database owner) to hold `ADMIN` on the
+    /// owner role.
+    #[must_use]
+    pub fn with_migrator_roles(mut self, migrator_roles: Vec<String>) -> Self {
+        self.migrator_roles = Some(migrator_roles);
+        self
+    }
+
+    /// Configures the application PostgreSQL roles (`capture.app_roles`) that the generated
+    /// migration grants privileges to, also inspected for Row-Level Security bypasses when RLS is
+    /// enabled on `{audit_schema}.changes`.
     #[must_use]
     pub fn with_app_roles(mut self, app_roles: Vec<String>) -> Self {
         self.app_roles = app_roles;
+        self
+    }
+
+    /// Configures the read-only PostgreSQL roles (`capture.reader_roles`) that the generated
+    /// migration grants `USAGE` on the audit schema and `SELECT` on `changes`.
+    #[must_use]
+    pub fn with_reader_roles(mut self, reader_roles: Vec<String>) -> Self {
+        self.reader_roles = reader_roles;
         self
     }
 }
@@ -384,7 +432,7 @@ pub async fn check_with_options(
 
 /// Internal integration-test hook for running read-only verification queries inside a
 /// caller-managed transaction so tests can inspect uncommitted cluster-wide catalog mutations
-/// (`auditstream_owner`, `pg_parameter_acl`) and roll them back without affecting concurrent tests.
+/// (owner roles, `pg_parameter_acl`) and roll them back without affecting concurrent tests.
 /// The checks run with the pinned `search_path`; the caller's is restored afterwards.
 #[doc(hidden)]
 pub async fn check_in_transaction(
@@ -411,6 +459,7 @@ async fn pin_search_path(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx:
     crate::pin_search_path(tx).await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_checks(
     tx: &mut Transaction<'_, Postgres>,
     options: &VerifyOptions,
@@ -418,16 +467,55 @@ async fn run_checks(
     let mut findings = Vec::new();
     let expected_bodies = ExpectedFunctionBodies::from_generator(&options.audit_schema);
 
-    check_owner_role_security(tx, &mut findings).await?;
+    let owner_role = ddl::resolve_owner_role(&mut **tx, options.owner_role.as_deref()).await?;
+    let owner_role = owner_role.as_str();
+    check_owner_role_security(
+        tx,
+        owner_role,
+        options.migrator_roles.as_deref(),
+        &mut findings,
+    )
+    .await?;
     check_session_replication_role_acl(tx, &mut findings).await?;
-    check_schema_security(tx, &options.audit_schema, &mut findings).await?;
+    let allowed_roles = allowed_reader_roles(&options.app_roles, &options.reader_roles);
+    check_schema_security(
+        tx,
+        &options.audit_schema,
+        owner_role,
+        &allowed_roles,
+        &mut findings,
+    )
+    .await?;
+    check_audit_schema_contents(tx, &options.audit_schema, owner_role, &mut findings).await?;
+    check_app_role_privileges(
+        tx,
+        &options.audit_schema,
+        &options.app_roles,
+        &options.reader_roles,
+        &mut findings,
+    )
+    .await?;
     let history_exists = check_history_table(tx, &options.audit_schema, &mut findings).await?;
     let default_partition = if history_exists {
-        let history_has_foreign =
-            check_history_security(tx, &options.audit_schema, &mut findings).await?;
-        let rls_hidden_by =
-            check_history_tampering(tx, &options.audit_schema, &options.app_roles, &mut findings)
-                .await?;
+        let history_has_foreign = check_history_security(
+            tx,
+            &options.audit_schema,
+            owner_role,
+            &allowed_roles,
+            &mut findings,
+        )
+        .await?;
+        check_history_definition(tx, &options.audit_schema, &mut findings).await?;
+        check_history_policies(tx, &options.audit_schema, &mut findings).await?;
+        let rls_hidden_by = check_history_tampering(
+            tx,
+            &options.audit_schema,
+            owner_role,
+            &options.app_roles,
+            &options.reader_roles,
+            &mut findings,
+        )
+        .await?;
         check_history_indexes(tx, &options.audit_schema, &mut findings).await?;
         check_default_partition(
             tx,
@@ -486,7 +574,15 @@ async fn run_checks(
         },
     ];
     for spec in function_specs {
-        check_function(tx, &options.audit_schema, spec, &mut findings).await?;
+        check_function(
+            tx,
+            &options.audit_schema,
+            owner_role,
+            &options.app_roles,
+            spec,
+            &mut findings,
+        )
+        .await?;
     }
     check_unexpected_function_overloads(tx, &options.audit_schema, &mut findings).await?;
 
@@ -609,7 +705,6 @@ struct OwnerMemberPg16Row {
     inherit_option: bool,
     set_option: bool,
     rolsuper: bool,
-    rolcreaterole: bool,
 }
 
 #[derive(Debug, FromRow)]
@@ -619,9 +714,19 @@ struct OwnerMemberPg15Row {
 }
 
 #[derive(Debug, FromRow)]
-struct OwnerIndirectAdminRow {
+struct DefaultAclRow {
+    role_name: String,
+    schema_name: String,
+    object_type: String,
+    grants: String,
+}
+
+#[derive(Debug, FromRow)]
+struct OwnerIndirectRow {
     via_role: String,
     grantee_name: String,
+    through_inherit_or_set: bool,
+    grantee_createrole: bool,
 }
 
 #[derive(Debug, FromRow)]
@@ -788,20 +893,36 @@ struct FunctionCheckSpec<'a> {
     allow_non_owner_execute: bool,
 }
 
-fn push_owner_privilege_finding(findings: &mut Vec<Finding>, detail: String) {
+fn push_owner_privilege_finding(findings: &mut Vec<Finding>, owner_role: &str, detail: String) {
     findings.push(Finding {
         kind: FindingKind::UnsafePrivileges,
         severity: Severity::Error,
         table: None,
-        object: OWNER_ROLE.to_owned(),
+        object: owner_role.to_owned(),
         detail,
     });
 }
 
+#[allow(clippy::too_many_lines)]
 async fn check_owner_role_security(
     tx: &mut Transaction<'_, Postgres>,
+    owner_role: &str,
+    migrator_roles: Option<&[String]>,
     findings: &mut Vec<Finding>,
 ) -> Result<(), sqlx::Error> {
+    // Without `capture.migrator_roles`, only the owner of the database is trusted to hold ADMIN.
+    let (migrator_roles, default_trust): (Vec<String>, Option<String>) =
+        if let Some(roles) = migrator_roles {
+            (roles.to_vec(), None)
+        } else {
+            let database_owner: Option<String> = sqlx::query_scalar(
+                "SELECT pg_catalog.pg_get_userbyid(datdba)::text FROM pg_catalog.pg_database \
+                  WHERE datname = pg_catalog.current_database()",
+            )
+            .fetch_optional(&mut **tx)
+            .await?;
+            (database_owner.iter().cloned().collect(), database_owner)
+        };
     let row: Option<OwnerRoleRow> = sqlx::query_as(
         "SELECT \
            r.oid::bigint AS oid, \
@@ -815,7 +936,7 @@ async fn check_owner_role_security(
          FROM pg_catalog.pg_roles r \
         WHERE r.rolname = $1",
     )
-    .bind(OWNER_ROLE)
+    .bind(owner_role)
     .fetch_optional(&mut **tx)
     .await?;
 
@@ -824,8 +945,8 @@ async fn check_owner_role_security(
             kind: FindingKind::Missing,
             severity: Severity::Error,
             table: None,
-            object: OWNER_ROLE.to_owned(),
-            detail: format!("owner role `{OWNER_ROLE}` is missing"),
+            object: owner_role.to_owned(),
+            detail: format!("owner role `{owner_role}` is missing"),
         });
         return Ok(());
     };
@@ -834,15 +955,54 @@ async fn check_owner_role_security(
     if !unsafe_attrs.is_empty() {
         push_owner_privilege_finding(
             findings,
+            owner_role,
             format!(
-                "owner role `{OWNER_ROLE}` has unsafe attribute(s): {}",
+                "owner role `{owner_role}` has unsafe attribute(s): {}",
                 unsafe_attrs.join(", ")
             ),
         );
     }
 
-    check_owner_role_memberships(tx, role.oid, role.server_version_num, findings).await?;
-    check_owner_role_granted_roles(tx, role.oid, findings).await?;
+    // Role names are shared by every database on the server; whoever migrates another database
+    // the owner role owns objects in can act as it and rewrite this history.
+    let other_databases: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT COALESCE(d.datname::text, '(shared objects)') \
+           FROM pg_catalog.pg_shdepend s \
+           LEFT JOIN pg_catalog.pg_database d ON d.oid = s.dbid \
+          WHERE s.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass \
+            AND s.refobjid = $1::pg_catalog.oid \
+            AND s.deptype = 'o' \
+            AND s.dbid <> (SELECT oid FROM pg_catalog.pg_database \
+                            WHERE datname = pg_catalog.current_database()) \
+          ORDER BY 1",
+    )
+    .bind(role.oid)
+    .fetch_all(&mut **tx)
+    .await?;
+    if !other_databases.is_empty() {
+        push_owner_privilege_finding(
+            findings,
+            owner_role,
+            format!(
+                "owner role `{owner_role}` also owns objects in database(s) {}; whoever can act as it there can change this history. Migrate that database with its own Auditstream migration, which gives it its own owner role, or drop it, if it is a copy of this one (CREATE DATABASE ... TEMPLATE, or a restore under another name)",
+                other_databases.join(", ")
+            ),
+        );
+    }
+
+    check_owner_role_memberships(
+        tx,
+        owner_role,
+        &OwnerRoleTrust {
+            migrator_roles: &migrator_roles,
+            default_trust: default_trust.as_deref(),
+        },
+        role.oid,
+        role.server_version_num,
+        findings,
+    )
+    .await?;
+    check_owner_role_granted_roles(tx, owner_role, role.oid, findings).await?;
     Ok(())
 }
 
@@ -869,12 +1029,26 @@ fn unsafe_owner_role_attributes(role: &OwnerRoleRow) -> Vec<&'static str> {
     attrs
 }
 
+/// Roles `verify` trusts to hold `ADMIN` on the owner role.
+struct OwnerRoleTrust<'a> {
+    /// `capture.migrator_roles`, or the database owner when it is not configured.
+    migrator_roles: &'a [String],
+    /// The database owner when `capture.migrator_roles` is not configured.
+    default_trust: Option<&'a str>,
+}
+
+#[allow(clippy::too_many_lines)]
 async fn check_owner_role_memberships(
     tx: &mut Transaction<'_, Postgres>,
+    owner_role: &str,
+    trust: &OwnerRoleTrust<'_>,
     owner_oid: i64,
     server_version_num: i32,
     findings: &mut Vec<Finding>,
 ) -> Result<(), sqlx::Error> {
+    let migrator_roles = trust.migrator_roles;
+    let mut untrusted_admins: Vec<String> = Vec::new();
+    let mut reachable: Vec<String> = Vec::new();
     let mut unsafe_members: Vec<String> = if server_version_num >= 160_000 {
         let rows: Vec<OwnerMemberPg16Row> = sqlx::query_as(
             "SELECT \
@@ -882,8 +1056,7 @@ async fn check_owner_role_memberships(
                m.admin_option, \
                m.inherit_option, \
                m.set_option, \
-               u.rolsuper, \
-               u.rolcreaterole \
+               u.rolsuper \
              FROM pg_catalog.pg_auth_members m \
              JOIN pg_catalog.pg_roles u ON u.oid = m.member \
             WHERE m.roleid = $1::pg_catalog.oid \
@@ -892,49 +1065,73 @@ async fn check_owner_role_memberships(
         .bind(owner_oid)
         .fetch_all(&mut **tx)
         .await?;
-        let mut bad: Vec<String> = rows.iter().filter_map(format_unsafe_member_pg16).collect();
-        let indirect: Vec<OwnerIndirectAdminRow> = sqlx::query_as(
-            "WITH RECURSIVE admin_chain(root_role, member_oid, pure_admin_only) AS ( \
+        let mut bad: Vec<String> = rows
+            .iter()
+            .filter_map(|row| format_unsafe_member_pg16(row, migrator_roles))
+            .collect();
+        untrusted_admins.extend(
+            rows.iter()
+                .filter(|row| {
+                    row.admin_option
+                        && !row.inherit_option
+                        && !row.set_option
+                        && !row.rolsuper
+                        && !migrator_roles.contains(&row.member_name)
+                })
+                .map(|row| row.member_name.clone()),
+        );
+        // Every role that holds ADMIN, SET or INHERIT on a member of the owner role (directly or
+        // through a chain of such memberships) can act as that member: with ADMIN OPTION on a
+        // role, it can grant itself SET on it. A chain of ADMIN OPTION only, ending at a
+        // CREATEROLE role (PostgreSQL 16+ gives a role's creator ADMIN OPTION on it), is a
+        // warning; any other chain is an error.
+        let indirect: Vec<OwnerIndirectRow> = sqlx::query_as(
+            "WITH RECURSIVE chain(root_role, member_oid, admin_only) AS ( \
                SELECT \
                  m.member, \
                  up.member, \
-                 (NOT up.inherit_option AND NOT up.set_option AND up.admin_option) \
+                 (m.admin_option AND NOT m.inherit_option AND NOT m.set_option \
+                  AND up.admin_option AND NOT up.inherit_option AND NOT up.set_option) \
                FROM pg_catalog.pg_auth_members m \
-               JOIN pg_catalog.pg_roles admin_role ON admin_role.oid = m.member \
                JOIN pg_catalog.pg_auth_members up ON up.roleid = m.member \
               WHERE m.roleid = $1::pg_catalog.oid \
-                AND NOT m.inherit_option \
-                AND NOT m.set_option \
-                AND m.admin_option \
-                AND (admin_role.rolcreaterole OR admin_role.rolsuper) \
-                AND (up.inherit_option OR up.set_option OR up.admin_option) \
+                AND (m.admin_option OR m.inherit_option OR m.set_option) \
+                AND (up.admin_option OR up.inherit_option OR up.set_option) \
                UNION \
                SELECT \
-                 ac.root_role, \
+                 c.root_role, \
                  up.member, \
-                 (ac.pure_admin_only AND NOT up.inherit_option AND NOT up.set_option AND up.admin_option) \
-               FROM admin_chain ac \
-               JOIN pg_catalog.pg_auth_members up ON up.roleid = ac.member_oid \
-              WHERE up.inherit_option OR up.set_option OR up.admin_option \
+                 (c.admin_only AND up.admin_option AND NOT up.inherit_option AND NOT up.set_option) \
+               FROM chain c \
+               JOIN pg_catalog.pg_auth_members up ON up.roleid = c.member_oid \
+              WHERE up.admin_option OR up.inherit_option OR up.set_option \
              ) \
-             SELECT DISTINCT \
-               pg_catalog.pg_get_userbyid(ac.root_role)::text AS via_role, \
-               u.rolname::text AS grantee_name \
-             FROM admin_chain ac \
-             JOIN pg_catalog.pg_roles u ON u.oid = ac.member_oid \
-            WHERE ac.member_oid <> ac.root_role \
+             SELECT \
+               pg_catalog.pg_get_userbyid(c.root_role)::text AS via_role, \
+               u.rolname::text AS grantee_name, \
+               pg_catalog.bool_or(NOT c.admin_only) AS through_inherit_or_set, \
+               u.rolcreaterole AS grantee_createrole \
+             FROM chain c \
+             JOIN pg_catalog.pg_roles u ON u.oid = c.member_oid \
+            WHERE c.member_oid <> c.root_role \
+              AND c.member_oid <> $1::pg_catalog.oid \
               AND NOT u.rolsuper \
-              AND NOT (ac.pure_admin_only AND u.rolcreaterole) \
+            GROUP BY 1, 2, 4 \
             ORDER BY 2, 1",
         )
         .bind(owner_oid)
         .fetch_all(&mut **tx)
         .await?;
         for row in indirect {
-            bad.push(format!(
-                "{} (indirect ADMIN via {})",
-                row.grantee_name, row.via_role
-            ));
+            if migrator_roles.contains(&row.grantee_name) {
+                continue;
+            }
+            let entry = format!("{} (indirect ADMIN via {})", row.grantee_name, row.via_role);
+            if row.through_inherit_or_set || !row.grantee_createrole {
+                bad.push(entry);
+            } else {
+                reachable.push(entry);
+            }
         }
         bad
     } else {
@@ -962,30 +1159,77 @@ async fn check_owner_role_memberships(
 
     unsafe_members.sort();
     unsafe_members.dedup();
+    untrusted_admins.sort();
+    untrusted_admins.dedup();
+    reachable.sort();
+    reachable.dedup();
 
     if !unsafe_members.is_empty() {
-        push_owner_privilege_finding(
-            findings,
-            format!(
-                "owner role `{OWNER_ROLE}` has unsafe role membership(s): {}",
-                unsafe_members.join(", ")
-            ),
+        let mut detail = format!(
+            "owner role `{owner_role}` has unsafe role membership(s): {}",
+            unsafe_members.join(", ")
         );
+        if !untrusted_admins.is_empty() {
+            detail.push_str(&untrusted_admin_advice(
+                &untrusted_admins,
+                trust.default_trust,
+            ));
+        }
+        push_owner_privilege_finding(findings, owner_role, detail);
+    }
+    if !reachable.is_empty() {
+        findings.push(Finding {
+            kind: FindingKind::UnsafePrivileges,
+            severity: Severity::Warning,
+            table: None,
+            object: owner_role.to_owned(),
+            detail: format!(
+                "owner role `{owner_role}` can be reached through ADMIN OPTION on its members: {}; each of these roles can grant itself a member role and act as the owner role. Revoke that ADMIN OPTION, or list the role in capture.migrator_roles if it runs Auditstream migrations",
+                reachable.join(", ")
+            ),
+        });
     }
     Ok(())
 }
 
-fn format_unsafe_member_pg16(row: &OwnerMemberPg16Row) -> Option<String> {
-    // On PostgreSQL 16+, a CREATEROLE (or superuser) role creating `auditstream_owner` with
+/// Explains how to trust the migration role when `verify` reports untrusted `ADMIN` holders,
+/// typically when the role that runs migrations does not own the database.
+fn untrusted_admin_advice(untrusted_admins: &[String], default_trust: Option<&str>) -> String {
+    let quoted: Vec<String> = untrusted_admins
+        .iter()
+        .map(|role| format!("{role:?}"))
+        .collect();
+    let example = format!("migrator_roles = [{}]", quoted.join(", "));
+    match default_trust {
+        Some(database_owner) => format!(
+            ". Without capture.migrator_roles, verify trusts only the database owner `{database_owner}`; if {} run(s) your Auditstream migrations, set `{example}` in the [capture] section of auditstream.toml, otherwise revoke the membership",
+            untrusted_admins.join(", ")
+        ),
+        None => format!(
+            ". If {} run(s) your Auditstream migrations, add it to capture.migrator_roles (`{example}`), otherwise revoke the membership",
+            untrusted_admins.join(", ")
+        ),
+    }
+}
+
+fn format_unsafe_member_pg16(
+    row: &OwnerMemberPg16Row,
+    migrator_roles: &[String],
+) -> Option<String> {
+    // On PostgreSQL 16+, the CREATEROLE migrator that creates the owner role with
     // `createrole_self_grant = ''` holds a mandatory ADMIN-only membership row without INHERIT
-    // or SET. Any INHERIT/SET option, or ADMIN/MEMBER granted to a non-CREATEROLE non-superuser
-    // role, is unsafe.
-    let is_safe_creator_admin = !row.inherit_option
-        && !row.set_option
-        && row.admin_option
-        && (row.rolcreaterole || row.rolsuper);
-    if is_safe_creator_admin {
+    // or SET. ADMIN lets a role grant itself SET and rewrite the history, so ADMIN-only rows are
+    // safe only for superusers and trusted migration roles; INHERIT, SET, and bare MEMBER rows
+    // are always unsafe.
+    let admin_only = !row.inherit_option && !row.set_option && row.admin_option;
+    if admin_only && (row.rolsuper || migrator_roles.contains(&row.member_name)) {
         return None;
+    }
+    if admin_only {
+        return Some(format!(
+            "{} (ADMIN, not a trusted migration role)",
+            row.member_name
+        ));
     }
 
     let mut opts = Vec::new();
@@ -1006,6 +1250,7 @@ fn format_unsafe_member_pg16(row: &OwnerMemberPg16Row) -> Option<String> {
 
 async fn check_owner_role_granted_roles(
     tx: &mut Transaction<'_, Postgres>,
+    owner_role: &str,
     owner_oid: i64,
     findings: &mut Vec<Finding>,
 ) -> Result<(), sqlx::Error> {
@@ -1022,8 +1267,9 @@ async fn check_owner_role_granted_roles(
     if !granted_roles.is_empty() {
         push_owner_privilege_finding(
             findings,
+            owner_role,
             format!(
-                "owner role `{OWNER_ROLE}` is unexpectedly a member of role(s): {}",
+                "owner role `{owner_role}` is unexpectedly a member of role(s): {}",
                 granted_roles.join(", ")
             ),
         );
@@ -1130,9 +1376,25 @@ async fn check_session_replication_role_acl(
     Ok(())
 }
 
+/// The roles besides the owner role that may hold `USAGE` on the audit schema and `SELECT` on
+/// `changes`: `app_roles`, `reader_roles` and [`READER_ROLES`].
+fn allowed_reader_roles(app_roles: &[String], reader_roles: &[String]) -> Vec<String> {
+    let mut roles: Vec<String> = app_roles
+        .iter()
+        .chain(reader_roles)
+        .cloned()
+        .chain(READER_ROLES.iter().map(|r| (*r).to_owned()))
+        .collect();
+    roles.sort();
+    roles.dedup();
+    roles
+}
+
 async fn check_schema_security(
     tx: &mut Transaction<'_, Postgres>,
     audit_schema: &str,
+    owner_role: &str,
+    allowed_roles: &[String],
     findings: &mut Vec<Finding>,
 ) -> Result<(), sqlx::Error> {
     let owner: Option<String> = sqlx::query_scalar(
@@ -1148,14 +1410,14 @@ async fn check_schema_security(
         return Ok(());
     };
 
-    if owner_name != OWNER_ROLE {
+    if owner_name != owner_role {
         findings.push(Finding {
             kind: FindingKind::InvalidOwnership,
             severity: Severity::Error,
             table: None,
             object: audit_schema.to_owned(),
             detail: format!(
-                "audit schema `{audit_schema}` is owned by `{owner_name}`, expected `{OWNER_ROLE}`"
+                "audit schema `{audit_schema}` is owned by `{owner_name}`, expected `{owner_role}`"
             ),
         });
     }
@@ -1171,10 +1433,12 @@ async fn check_schema_security(
          ) AS a \
         WHERE n.nspname = $1 \
           AND a.grantee <> n.nspowner \
-          AND (a.grantee = 0 OR a.privilege_type <> 'USAGE' OR a.is_grantable) \
+          AND (a.grantee = 0 OR a.privilege_type <> 'USAGE' OR a.is_grantable \
+               OR pg_catalog.pg_get_userbyid(a.grantee) <> ALL ($2::text[]::pg_catalog.name[])) \
         ORDER BY 1, 2",
     )
     .bind(audit_schema)
+    .bind(allowed_roles)
     .fetch_all(&mut **tx)
     .await?;
 
@@ -1182,20 +1446,139 @@ async fn check_schema_security(
     Ok(())
 }
 
+/// Reports objects Auditstream does not create in the audit schema, with their owners, and default
+/// privileges that would apply to new objects in it or to the owner role. Privileges on the schema
+/// and on Auditstream's own objects are checked by the other `check_*` functions.
+async fn check_audit_schema_contents(
+    tx: &mut Transaction<'_, Postgres>,
+    audit_schema: &str,
+    owner_role: &str,
+    findings: &mut Vec<Finding>,
+) -> Result<(), sqlx::Error> {
+    let unexpected_sql = format!(
+        "SELECT q.object, q.owner_name FROM ({}) AS q ORDER BY 1",
+        ddl::unexpected_objects_sql(
+            "(SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+            false,
+            true,
+        )
+    );
+    let unexpected: Vec<(String, Option<String>)> = sqlx::query_as(AssertSqlSafe(unexpected_sql))
+        .bind(audit_schema)
+        .fetch_all(&mut **tx)
+        .await?;
+    for (object, owner) in unexpected {
+        let owner = owner.map_or_else(String::new, |owner| format!(", owned by `{owner}`,"));
+        findings.push(Finding {
+            kind: FindingKind::TamperedHistory,
+            severity: Severity::Error,
+            table: None,
+            object: object.clone(),
+            detail: format!(
+                "audit schema `{audit_schema}` contains {object}{owner} which Auditstream does not create; drop it or move it to another schema"
+            ),
+        });
+    }
+
+    let default_acls: Vec<DefaultAclRow> = sqlx::query_as(
+        "SELECT \
+           pg_catalog.pg_get_userbyid(d.defaclrole)::text AS role_name, \
+           COALESCE(n.nspname::text, '') AS schema_name, \
+           CASE d.defaclobjtype WHEN 'r' THEN 'tables' WHEN 'S' THEN 'sequences' \
+             WHEN 'f' THEN 'functions' WHEN 'T' THEN 'types' ELSE 'schemas' END AS object_type, \
+           pg_catalog.string_agg( \
+             CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END \
+               || ' (' || a.privilege_type || ')', ', ' \
+             ORDER BY a.grantee, a.privilege_type) AS grants \
+         FROM pg_catalog.pg_default_acl d \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace \
+         CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) AS a \
+        WHERE n.nspname = $1 OR d.defaclrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $2) \
+        GROUP BY 1, 2, 3 \
+        ORDER BY 1, 2, 3",
+    )
+    .bind(audit_schema)
+    .bind(owner_role)
+    .fetch_all(&mut **tx)
+    .await?;
+    for row in default_acls {
+        let scope = if row.schema_name.is_empty() {
+            "in every schema".to_owned()
+        } else {
+            format!("in schema `{}`", row.schema_name)
+        };
+        findings.push(Finding {
+            kind: FindingKind::UnsafePrivileges,
+            severity: Severity::Error,
+            table: None,
+            object: audit_schema.to_owned(),
+            detail: format!(
+                "default privileges for role `{}` {scope} grant new {}: {}; Auditstream sets no default privileges, remove them with ALTER DEFAULT PRIVILEGES ... REVOKE",
+                row.role_name, row.object_type, row.grants
+            ),
+        });
+    }
+
+    // Large objects belong to no schema. Auditstream creates none; the owner role or the role v0.1
+    // shared between databases may own some, and that role cannot be dropped while it does.
+    let large_objects: Vec<(String, bool, String)> = sqlx::query_as(
+        "SELECT r.rolname::text, r.rolname = $1, \
+                pg_catalog.string_agg(l.oid::text, ', ' ORDER BY l.oid) \
+           FROM pg_catalog.pg_largeobject_metadata l \
+           JOIN pg_catalog.pg_roles r ON r.oid = l.lomowner \
+          WHERE r.rolname IN ($1, $2) \
+          GROUP BY r.rolname \
+          ORDER BY 1",
+    )
+    .bind(owner_role)
+    .bind(ddl::V0_1_OWNER_ROLE)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (role_name, is_owner, oids) in large_objects {
+        let (severity, why) = if is_owner {
+            (
+                Severity::Error,
+                "whoever created them could act as the owner role",
+            )
+        } else {
+            (
+                Severity::Warning,
+                "the owner role v0.1 shared between databases cannot be dropped while it owns them",
+            )
+        };
+        findings.push(Finding {
+            kind: FindingKind::UnsafePrivileges,
+            severity,
+            table: None,
+            object: role_name.clone(),
+            detail: format!(
+                "role `{role_name}` owns large object(s) {oids} in this database, which Auditstream does not create; {why}. Remove them (SELECT lo_unlink(<oid>)) or give them another owner (ALTER LARGE OBJECT <oid> OWNER TO <role>)"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
 async fn check_history_security(
     tx: &mut Transaction<'_, Postgres>,
     audit_schema: &str,
+    owner_role: &str,
+    allowed_roles: &[String],
     findings: &mut Vec<Finding>,
 ) -> Result<bool, sqlx::Error> {
-    check_parent_changes_security(tx, audit_schema, findings).await?;
-    let has_foreign = check_child_partitions_security(tx, audit_schema, findings).await?;
-    check_identity_sequences_security(tx, audit_schema, findings).await?;
+    check_parent_changes_security(tx, audit_schema, owner_role, allowed_roles, findings).await?;
+    let has_foreign =
+        check_child_partitions_security(tx, audit_schema, owner_role, findings).await?;
+    check_identity_sequences_security(tx, audit_schema, owner_role, findings).await?;
     Ok(has_foreign)
 }
 
 async fn check_parent_changes_security(
     tx: &mut Transaction<'_, Postgres>,
     audit_schema: &str,
+    owner_role: &str,
+    allowed_roles: &[String],
     findings: &mut Vec<Finding>,
 ) -> Result<(), sqlx::Error> {
     let row: Option<OwnedObjectRow> = sqlx::query_as(
@@ -1218,14 +1601,14 @@ async fn check_parent_changes_security(
         return Ok(());
     };
     let object = format!("{}.{}", parent.schema_name, parent.object_name);
-    if parent.owner_name != OWNER_ROLE {
+    if parent.owner_name != owner_role {
         findings.push(Finding {
             kind: FindingKind::InvalidOwnership,
             severity: Severity::Error,
             table: Some(object.clone()),
             object: object.clone(),
             detail: format!(
-                "history table `{object}` is owned by `{}`, expected `{OWNER_ROLE}`",
+                "history table `{object}` is owned by `{}`, expected `{owner_role}`",
                 parent.owner_name
             ),
         });
@@ -1243,7 +1626,8 @@ async fn check_parent_changes_security(
            ) AS a \
           WHERE c.oid = $1::pg_catalog.oid \
             AND a.grantee <> c.relowner \
-            AND (a.grantee = 0 OR a.privilege_type <> 'SELECT' OR a.is_grantable) \
+            AND (a.grantee = 0 OR a.privilege_type <> 'SELECT' OR a.is_grantable \
+                 OR pg_catalog.pg_get_userbyid(a.grantee) <> ALL ($2::text[]::pg_catalog.name[])) \
            UNION ALL \
            SELECT \
              CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END AS grantee, \
@@ -1258,11 +1642,11 @@ async fn check_parent_changes_security(
            CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) AS a \
           WHERE c.oid = $1::pg_catalog.oid \
             AND a.grantee <> c.relowner \
-            AND (a.grantee = 0 OR a.privilege_type <> 'SELECT' OR a.is_grantable) \
          ) AS all_unsafe \
          ORDER BY 1, 2",
     )
     .bind(parent.oid)
+    .bind(allowed_roles)
     .fetch_all(&mut **tx)
     .await?;
 
@@ -1279,6 +1663,7 @@ async fn check_parent_changes_security(
 async fn check_child_partitions_security(
     tx: &mut Transaction<'_, Postgres>,
     audit_schema: &str,
+    owner_role: &str,
     findings: &mut Vec<Finding>,
 ) -> Result<bool, sqlx::Error> {
     let children: Vec<ChildPartitionRow> = sqlx::query_as(
@@ -1327,14 +1712,14 @@ async fn check_child_partitions_security(
                 ),
             });
         }
-        if child.owner_name != OWNER_ROLE {
+        if child.owner_name != owner_role {
             findings.push(Finding {
                 kind: FindingKind::InvalidOwnership,
                 severity: Severity::Error,
                 table: Some(object.clone()),
                 object: object.clone(),
                 detail: format!(
-                    "history partition `{object}` is owned by `{}`, expected `{OWNER_ROLE}`",
+                    "history partition `{object}` is owned by `{}`, expected `{owner_role}`",
                     child.owner_name
                 ),
             });
@@ -1388,6 +1773,7 @@ async fn check_child_partitions_security(
 async fn check_identity_sequences_security(
     tx: &mut Transaction<'_, Postgres>,
     audit_schema: &str,
+    owner_role: &str,
     findings: &mut Vec<Finding>,
 ) -> Result<(), sqlx::Error> {
     let sequences: Vec<OwnedObjectRow> = sqlx::query_as(
@@ -1415,14 +1801,14 @@ async fn check_identity_sequences_security(
 
     for seq in sequences {
         let object = format!("{}.{}", seq.schema_name, seq.object_name);
-        if seq.owner_name != OWNER_ROLE {
+        if seq.owner_name != owner_role {
             findings.push(Finding {
                 kind: FindingKind::InvalidOwnership,
                 severity: Severity::Error,
                 table: None,
                 object: object.clone(),
                 detail: format!(
-                    "history identity sequence `{object}` is owned by `{}`, expected `{OWNER_ROLE}`",
+                    "history identity sequence `{object}` is owned by `{}`, expected `{owner_role}`",
                     seq.owner_name
                 ),
             });
@@ -1460,11 +1846,21 @@ async fn check_identity_sequences_security(
 async fn check_history_tampering(
     tx: &mut Transaction<'_, Postgres>,
     audit_schema: &str,
+    owner_role: &str,
     app_roles: &[String],
+    reader_roles: &[String],
     findings: &mut Vec<Finding>,
 ) -> Result<Option<crate::rls::ExportRlsStatus>, sqlx::Error> {
     check_history_triggers_and_rules(tx, audit_schema, findings).await?;
-    check_history_rls(tx, audit_schema, app_roles, findings).await
+    check_history_rls(
+        tx,
+        audit_schema,
+        owner_role,
+        app_roles,
+        reader_roles,
+        findings,
+    )
+    .await
 }
 
 async fn check_history_triggers_and_rules(
@@ -1530,6 +1926,7 @@ async fn check_history_triggers_and_rules(
 /// policies) is intentionally permitted as optional defense-in-depth against direct child queries.
 fn collect_history_rls_row_findings(
     audit_schema: &str,
+    owner_role: &str,
     rows: &[HistoryRlsRow],
     findings: &mut Vec<Finding>,
 ) -> Option<i64> {
@@ -1544,7 +1941,7 @@ fn collect_history_rls_row_findings(
                 table: Some(fq_rel.clone()),
                 object: fq_rel.clone(),
                 detail: format!(
-                    "FORCE ROW LEVEL SECURITY is enabled on history {label} `{fq_rel}` (breaks `{OWNER_ROLE}` trigger writes and partition maintenance)"
+                    "FORCE ROW LEVEL SECURITY is enabled on history {label} `{fq_rel}` (breaks `{owner_role}` trigger writes and partition maintenance)"
                 ),
             });
         }
@@ -1570,7 +1967,9 @@ fn collect_history_rls_row_findings(
 async fn check_history_rls(
     tx: &mut Transaction<'_, Postgres>,
     audit_schema: &str,
+    owner_role: &str,
     app_roles: &[String],
+    reader_roles: &[String],
     findings: &mut Vec<Finding>,
 ) -> Result<Option<crate::rls::ExportRlsStatus>, sqlx::Error> {
     let rows: Vec<HistoryRlsRow> = sqlx::query_as(with_history_tree!(
@@ -1594,7 +1993,8 @@ async fn check_history_rls(
     .fetch_all(&mut **tx)
     .await?;
 
-    let Some(table_owner_oid) = collect_history_rls_row_findings(audit_schema, &rows, findings)
+    let Some(table_owner_oid) =
+        collect_history_rls_row_findings(audit_schema, owner_role, &rows, findings)
     else {
         return Ok(None);
     };
@@ -1613,16 +2013,43 @@ async fn check_history_rls(
         });
     }
 
-    check_rls_bypassed_by_app_roles(tx, &parent_fq, table_owner_oid, app_roles, findings).await?;
+    check_rls_bypassed_by_app_roles(
+        tx,
+        &parent_fq,
+        owner_role,
+        table_owner_oid,
+        app_roles,
+        "app role",
+        findings,
+    )
+    .await?;
+    let readers: Vec<String> = reader_roles
+        .iter()
+        .filter(|r| !app_roles.contains(r))
+        .cloned()
+        .collect();
+    check_rls_bypassed_by_app_roles(
+        tx,
+        &parent_fq,
+        owner_role,
+        table_owner_oid,
+        &readers,
+        "reader role",
+        findings,
+    )
+    .await?;
 
     Ok((!inspection.status.safe_for_catalog_probe()).then_some(inspection.status))
 }
 
+/// Reports the configured roles (`label` names their list) that bypass Row-Level Security.
 async fn check_rls_bypassed_by_app_roles(
     tx: &mut Transaction<'_, Postgres>,
     parent_fq: &str,
+    owner_role: &str,
     table_owner_oid: i64,
     app_roles: &[String],
+    label: &str,
     findings: &mut Vec<Finding>,
 ) -> Result<(), sqlx::Error> {
     let roles: Vec<&str> = app_roles
@@ -1676,7 +2103,7 @@ async fn check_rls_bypassed_by_app_roles(
         ORDER BY r.rolname ASC",
     )
     .bind(&roles)
-    .bind(OWNER_ROLE)
+    .bind(owner_role)
     .bind(table_owner_oid)
     .bind(set_role_priv)
     .fetch_all(&mut **tx)
@@ -1691,7 +2118,7 @@ async fn check_rls_bypassed_by_app_roles(
                 table: Some(parent_fq.to_owned()),
                 object: row.rolname.clone(),
                 detail: format!(
-                    "configured app role `{}` bypasses Row-Level Security on `{parent_fq}` ({})",
+                    "configured {label} `{}` bypasses Row-Level Security on `{parent_fq}` ({})",
                     row.rolname,
                     reasons.join(", ")
                 ),
@@ -1714,7 +2141,7 @@ fn rls_bypass_reasons(row: &AppRoleBypassRow) -> Vec<&'static str> {
         reasons.push("member of BYPASSRLS role");
     }
     if row.in_auditstream_owner {
-        reasons.push("member of auditstream_owner");
+        reasons.push("member of the owner role");
     } else if row.in_table_owner {
         reasons.push("member of history table owner");
     }
@@ -2026,6 +2453,8 @@ async fn fetch_function_row(
 async fn check_function(
     tx: &mut Transaction<'_, Postgres>,
     audit_schema: &str,
+    owner_role: &str,
+    app_roles: &[String],
     spec: FunctionCheckSpec<'_>,
     findings: &mut Vec<Finding>,
 ) -> Result<(), sqlx::Error> {
@@ -2056,27 +2485,25 @@ async fn check_function(
         });
     }
 
-    if proc_row.owner_name != OWNER_ROLE {
+    if proc_row.owner_name != owner_role {
         findings.push(Finding {
             kind: FindingKind::InvalidOwnership,
             severity: Severity::Error,
             table: None,
             object: object.clone(),
             detail: format!(
-                "function `{object}` is owned by `{}`, expected `{OWNER_ROLE}`",
+                "function `{object}` is owned by `{}`, expected `{owner_role}`",
                 proc_row.owner_name
             ),
         });
     }
 
-    check_function_acls(
-        tx,
-        proc_row.oid,
-        &object,
-        spec.allow_non_owner_execute,
-        findings,
-    )
-    .await?;
+    let execute_roles: &[String] = if spec.allow_non_owner_execute {
+        app_roles
+    } else {
+        &[]
+    };
+    check_function_acls(tx, proc_row.oid, &object, execute_roles, findings).await?;
 
     Ok(())
 }
@@ -2251,14 +2678,16 @@ fn diff_function_proconfig(proconfig: Option<&[String]>, diffs: &mut Vec<String>
     }
 }
 
+/// Reports every privilege on the function `proc_oid` other than the owner's and `EXECUTE` for
+/// `execute_roles`.
 async fn check_function_acls(
     tx: &mut Transaction<'_, Postgres>,
     proc_oid: i64,
     object: &str,
-    allow_non_owner_execute: bool,
+    execute_roles: &[String],
     findings: &mut Vec<Finding>,
 ) -> Result<(), sqlx::Error> {
-    let query = if allow_non_owner_execute {
+    let unsafe_grants: Vec<AclGrantRow> = sqlx::query_as(
         "SELECT \
            CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END AS grantee, \
            a.privilege_type::text AS privilege_type, \
@@ -2269,28 +2698,250 @@ async fn check_function_acls(
          ) AS a \
         WHERE p.oid = $1::pg_catalog.oid \
           AND a.grantee <> p.proowner \
-          AND (a.grantee = 0 OR a.is_grantable) \
-        ORDER BY 1, 2"
-    } else {
-        "SELECT \
-           CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END AS grantee, \
-           a.privilege_type::text AS privilege_type, \
-           a.is_grantable \
-         FROM pg_catalog.pg_proc p \
-         CROSS JOIN LATERAL pg_catalog.aclexplode( \
-           COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner)) \
-         ) AS a \
-        WHERE p.oid = $1::pg_catalog.oid \
-          AND a.grantee <> p.proowner \
-        ORDER BY 1, 2"
-    };
-
-    let unsafe_grants: Vec<AclGrantRow> = sqlx::query_as(query)
-        .bind(proc_oid)
-        .fetch_all(&mut **tx)
-        .await?;
+          AND (a.grantee = 0 OR a.is_grantable \
+               OR pg_catalog.pg_get_userbyid(a.grantee) <> ALL ($2::text[]::pg_catalog.name[])) \
+        ORDER BY 1, 2",
+    )
+    .bind(proc_oid)
+    .bind(execute_roles)
+    .fetch_all(&mut **tx)
+    .await?;
 
     push_unsafe_acl_finding(findings, None, object, "function", &unsafe_grants);
+    Ok(())
+}
+
+#[derive(Debug, FromRow)]
+struct MissingAppRolePrivilegeRow {
+    role_name: String,
+    is_app: bool,
+    missing: Vec<String>,
+}
+
+/// Lists, as [`Severity::Info`], configured application and reader roles that exist but lack a
+/// privilege the generated migration grants them (`USAGE` on the audit schema, `SELECT` on
+/// `changes`, and for application roles `EXECUTE` on `log_event()`), for example before the
+/// migration runs again after `capture.app_roles` or `capture.reader_roles` changed.
+async fn check_app_role_privileges(
+    tx: &mut Transaction<'_, Postgres>,
+    audit_schema: &str,
+    app_roles: &[String],
+    reader_roles: &[String],
+    findings: &mut Vec<Finding>,
+) -> Result<(), sqlx::Error> {
+    if app_roles.is_empty() && reader_roles.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<MissingAppRolePrivilegeRow> = sqlx::query_as(
+        "WITH ns AS (SELECT n.oid, n.nspacl, n.nspowner FROM pg_catalog.pg_namespace n WHERE n.nspname = $1), \
+              tbl AS (SELECT c.oid, c.relacl, c.relowner FROM pg_catalog.pg_class c \
+                       WHERE c.relnamespace = (SELECT oid FROM ns) AND c.relname = 'changes' AND c.relkind IN ('r', 'p')), \
+              fn AS (SELECT p.oid, p.proacl, p.proowner FROM pg_catalog.pg_proc p \
+                      WHERE p.pronamespace = (SELECT oid FROM ns) AND p.proname = 'log_event' AND p.prokind = 'f' \
+                        AND p.proargtypes = (ARRAY[ \
+                          'pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid, \
+                          'pg_catalog.jsonb'::pg_catalog.regtype::pg_catalog.oid, \
+                          'pg_catalog.jsonb'::pg_catalog.regtype::pg_catalog.oid \
+                        ])::pg_catalog.oidvector) \
+         SELECT r.rolname::text AS role_name, \
+                r.rolname = ANY ($2::text[]::pg_catalog.name[]) AS is_app, \
+                pg_catalog.array_remove(ARRAY[ \
+                  CASE WHEN EXISTS (SELECT 1 FROM ns) AND NOT EXISTS ( \
+                    SELECT 1 FROM ns CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(ns.nspacl, pg_catalog.acldefault('n', ns.nspowner))) AS a \
+                     WHERE a.grantee = r.oid AND a.privilege_type = 'USAGE') THEN 'USAGE on the audit schema' END, \
+                  CASE WHEN EXISTS (SELECT 1 FROM tbl) AND NOT EXISTS ( \
+                    SELECT 1 FROM tbl CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(tbl.relacl, pg_catalog.acldefault('r', tbl.relowner))) AS a \
+                     WHERE a.grantee = r.oid AND a.privilege_type = 'SELECT') THEN 'SELECT on changes' END, \
+                  CASE WHEN r.rolname = ANY ($2::text[]::pg_catalog.name[]) AND EXISTS (SELECT 1 FROM fn) AND NOT EXISTS ( \
+                    SELECT 1 FROM fn CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(fn.proacl, pg_catalog.acldefault('f', fn.proowner))) AS a \
+                     WHERE a.grantee = r.oid AND a.privilege_type = 'EXECUTE') THEN 'EXECUTE on log_event()' END \
+                ], NULL) AS missing \
+           FROM pg_catalog.pg_roles r \
+          WHERE r.rolname = ANY (($2::text[] || $3::text[])::pg_catalog.name[]) \
+            AND NOT r.rolsuper \
+          ORDER BY 1",
+    )
+    .bind(audit_schema)
+    .bind(app_roles)
+    .bind(reader_roles)
+    .fetch_all(&mut **tx)
+    .await?;
+    for row in rows {
+        if row.missing.is_empty() {
+            continue;
+        }
+        findings.push(Finding {
+            kind: FindingKind::Outdated,
+            severity: Severity::Info,
+            table: None,
+            object: row.role_name.clone(),
+            detail: format!(
+                "configured {} role `{}` lacks {} that the migration grants it",
+                if row.is_app { "app" } else { "reader" },
+                row.role_name,
+                row.missing.join(", ")
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, FromRow)]
+struct HistoryDefinitionRow {
+    code: String,
+    object: String,
+    issue: String,
+    structural: bool,
+    on_parent: bool,
+}
+
+/// Compares the history tables with the definition Auditstream creates
+/// ([`ddl::history_definition_issues_sql`]). Differences that migrations reset are `outdated`
+/// (a `warning` for storage settings and `REPLICA IDENTITY`); differences that stop the migration are
+/// `tampered_history`. Triggers, rules, policies on partitions, `FORCE ROW LEVEL SECURITY` and
+/// the primary key are reported by the other checks.
+async fn check_history_definition(
+    tx: &mut Transaction<'_, Postgres>,
+    audit_schema: &str,
+    findings: &mut Vec<Finding>,
+) -> Result<(), sqlx::Error> {
+    let prev_path: String = sqlx::query_scalar("SELECT pg_catalog.current_setting('search_path')")
+        .fetch_one(&mut **tx)
+        .await?;
+    sqlx::query("SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true)")
+        .execute(&mut **tx)
+        .await?;
+    let sql = format!(
+        "SELECT x.code, x.object, x.issue, x.structural, x.on_parent FROM ({}) AS x \
+          WHERE x.code NOT IN ('force_rls', 'child_policy', 'trigger', 'rule', 'primary_key') \
+          ORDER BY x.object, x.issue",
+        ddl::history_definition_issues_sql(
+            "(SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1)"
+        )
+    );
+    let rows: Result<Vec<HistoryDefinitionRow>, sqlx::Error> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(audit_schema)
+        .fetch_all(&mut **tx)
+        .await;
+    sqlx::query("SELECT pg_catalog.set_config('search_path', $1, true)")
+        .bind(&prev_path)
+        .execute(&mut **tx)
+        .await?;
+    let rows = rows?;
+    // A difference a partition shares with `changes` is reported once, on `changes`.
+    let mut on_partitions: HashMap<(&str, &str), usize> = HashMap::new();
+    let parent_issues: HashSet<(&str, &str)> = rows
+        .iter()
+        .filter(|r| r.on_parent)
+        .map(|r| (r.code.as_str(), r.issue.as_str()))
+        .collect();
+    for row in rows.iter().filter(|r| !r.on_parent) {
+        let key = (row.code.as_str(), row.issue.as_str());
+        if parent_issues.contains(&key) {
+            *on_partitions.entry(key).or_default() += 1;
+        }
+    }
+    let mut reported = Vec::new();
+    for row in &rows {
+        let key = (row.code.as_str(), row.issue.as_str());
+        if !row.on_parent && parent_issues.contains(&key) {
+            continue;
+        }
+        let also = match on_partitions.get(&key) {
+            Some(1) => " (also on 1 partition)".to_owned(),
+            Some(n) => format!(" (also on {n} partitions)"),
+            None => String::new(),
+        };
+        reported.push((row, also));
+    }
+    for (row, also) in reported {
+        let table = (!row.object.starts_with("schema ")).then(|| row.object.clone());
+        let (kind, severity) = if row.structural {
+            (FindingKind::TamperedHistory, Severity::Error)
+        } else if matches!(
+            row.code.as_str(),
+            "reloptions" | "storage" | "replica_identity"
+        ) {
+            (FindingKind::Outdated, Severity::Warning)
+        } else {
+            (FindingKind::Outdated, Severity::Error)
+        };
+        let detail = if row.structural {
+            format!(
+                "`{}` {}{also}; Auditstream does not create this, and its migration stops until it is removed",
+                row.object, row.issue
+            )
+        } else {
+            format!(
+                "`{}` {}{also}; the migration resets this to the generated definition",
+                row.object, row.issue
+            )
+        };
+        findings.push(Finding {
+            kind,
+            severity,
+            table,
+            object: row.object.clone(),
+            detail,
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, FromRow)]
+struct HistoryPolicyRow {
+    policy_name: String,
+    permissive: String,
+    command: String,
+    roles: String,
+    using_expr: Option<String>,
+    check_expr: Option<String>,
+}
+
+/// Lists every Row-Level Security policy on `changes` as [`Severity::Info`] for review.
+async fn check_history_policies(
+    tx: &mut Transaction<'_, Postgres>,
+    audit_schema: &str,
+    findings: &mut Vec<Finding>,
+) -> Result<(), sqlx::Error> {
+    let rows: Vec<HistoryPolicyRow> = sqlx::query_as(
+        "SELECT pol.polname::text AS policy_name, \
+                CASE WHEN pol.polpermissive THEN 'PERMISSIVE' ELSE 'RESTRICTIVE' END AS permissive, \
+                CASE pol.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' \
+                  WHEN 'd' THEN 'DELETE' ELSE 'ALL' END AS command, \
+                CASE WHEN pol.polroles = '{0}'::pg_catalog.oid[] THEN 'PUBLIC' ELSE \
+                  (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(r)), ', ' ORDER BY 1) \
+                     FROM pg_catalog.unnest(pol.polroles) AS r) END AS roles, \
+                pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) AS using_expr, \
+                pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) AS check_expr \
+           FROM pg_catalog.pg_policy pol \
+           JOIN pg_catalog.pg_class c ON c.oid = pol.polrelid \
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+          WHERE n.nspname = $1 AND c.relname = 'changes' AND c.relkind IN ('r', 'p') \
+          ORDER BY 1",
+    )
+    .bind(audit_schema)
+    .fetch_all(&mut **tx)
+    .await?;
+    let object = format!("{audit_schema}.changes");
+    for row in rows {
+        let using = row
+            .using_expr
+            .map_or_else(String::new, |e| format!(" USING ({e})"));
+        let check = row
+            .check_expr
+            .map_or_else(String::new, |e| format!(" WITH CHECK ({e})"));
+        findings.push(Finding {
+            kind: FindingKind::RlsPolicy,
+            severity: Severity::Info,
+            table: Some(object.clone()),
+            object: format!("{object}.{}", row.policy_name),
+            detail: format!(
+                "Row-Level Security policy `{}` on `{object}`: {} FOR {} TO {}{using}{check}",
+                row.policy_name, row.permissive, row.command, row.roles
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -3396,7 +4047,7 @@ mod tests {
             prosupport: 0,
             langname: "plpgsql".to_owned(),
             proconfig: Some(vec![EXPECTED_SEARCH_PATH.to_owned()]),
-            owner_name: OWNER_ROLE.to_owned(),
+            owner_name: "auditstream_owner_postgres_a942b37ccfaf".to_owned(),
             rettype_schema: "pg_catalog".to_owned(),
             rettype_name: "uuid".to_owned(),
             proretset: false,
@@ -3517,36 +4168,38 @@ mod tests {
             ]
         );
 
+        let trusted = vec!["migrator".to_owned()];
         let safe_pg16_creator = OwnerMemberPg16Row {
             member_name: "migrator".to_owned(),
             admin_option: true,
             inherit_option: false,
             set_option: false,
             rolsuper: false,
-            rolcreaterole: true,
         };
-        assert_eq!(format_unsafe_member_pg16(&safe_pg16_creator), None);
-
-        let unsafe_set = OwnerMemberPg16Row {
-            set_option: true,
+        assert_eq!(
+            format_unsafe_member_pg16(&safe_pg16_creator, &trusted),
+            None
+        );
+        assert_eq!(
+            format_unsafe_member_pg16(&safe_pg16_creator, &[]).as_deref(),
+            Some("migrator (ADMIN, not a trusted migration role)")
+        );
+        let superuser_admin = OwnerMemberPg16Row {
+            member_name: "postgres".to_owned(),
+            rolsuper: true,
             ..safe_pg16_creator
         };
-        assert_eq!(
-            format_unsafe_member_pg16(&unsafe_set).as_deref(),
-            Some("migrator (SET, ADMIN)")
-        );
+        assert_eq!(format_unsafe_member_pg16(&superuser_admin, &[]), None);
 
-        let unsafe_non_createrole_admin = OwnerMemberPg16Row {
-            member_name: "app".to_owned(),
-            admin_option: true,
-            inherit_option: false,
-            set_option: false,
+        let unsafe_set = OwnerMemberPg16Row {
+            member_name: "migrator".to_owned(),
+            set_option: true,
             rolsuper: false,
-            rolcreaterole: false,
+            ..superuser_admin
         };
         assert_eq!(
-            format_unsafe_member_pg16(&unsafe_non_createrole_admin).as_deref(),
-            Some("app (ADMIN)")
+            format_unsafe_member_pg16(&unsafe_set, &trusted).as_deref(),
+            Some("migrator (SET, ADMIN)")
         );
 
         let unsafe_bare_member = OwnerMemberPg16Row {
@@ -3555,10 +4208,9 @@ mod tests {
             inherit_option: false,
             set_option: false,
             rolsuper: false,
-            rolcreaterole: true,
         };
         assert_eq!(
-            format_unsafe_member_pg16(&unsafe_bare_member).as_deref(),
+            format_unsafe_member_pg16(&unsafe_bare_member, &trusted).as_deref(),
             Some("stale (MEMBER)")
         );
     }
@@ -3608,7 +4260,7 @@ mod tests {
         };
         assert_eq!(
             rls_bypass_reasons(&direct),
-            vec!["SUPERUSER", "BYPASSRLS", "member of auditstream_owner"]
+            vec!["SUPERUSER", "BYPASSRLS", "member of the owner role"]
         );
 
         let indirect = AppRoleBypassRow {
