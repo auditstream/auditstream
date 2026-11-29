@@ -50,4 +50,4 @@ SELECT set_config('auditstream.actor', '{"type":"user","id":"usr_42"}', true);
 
 - The spec follows SemVer from `0.1.0`. An additive field is a minor release; any change an existing adapter would reject is breaking and needs an RFC.
 - Conformance fixtures are JSON files of inputs and expected outputs: actor to encoded comment, comment to decoded actor, and SQL scenario to expected history rows. They ship as a tagged artifact of the engine repository, and each adapter's CI pins one tag.
-- A contract change follows a fixed order: RFC or spec pull request merged, spec released, then one sub-issue per repository to implement it.
+- A contract change follows a fixed order: RFC or spec pull request merged, spec released, then one sub-issue per repository to implement it. The exception is [embargoed security fixes](security-and-community.md#embargoed-security-fixes).
