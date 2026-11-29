@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-11-27
-decision-makers: Gabriel Lobo, Cleisson
+decision-makers: Auditstream maintainers
 ---
 
 # Do not ship an official React UI package or in-database partition sealing
