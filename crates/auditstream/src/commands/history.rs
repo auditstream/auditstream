@@ -10,7 +10,9 @@ use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _};
 
 use anyhow::anyhow;
-use auditstream_core::{Actor, ActorSource, ActorType, CompiledRedaction, Event, Redaction, diff};
+use auditstream_core::{
+    Actor, ActorSource, ActorType, CompiledRedaction, Event, Op, Redaction, diff,
+};
 use auditstream_pg::reader::{self, HistoryQuery, MAX_LOOKUP_LIMIT, RecordIdFilter};
 use clap::{Args as ClapArgs, ValueEnum};
 use serde_json::Value;
@@ -479,7 +481,7 @@ fn format_table_line(cells: &[&str; 7], widths: &[usize; 7]) -> String {
 
 fn event_to_table_row(event: &Event) -> [String; 7] {
     let occurred_at = format_utc_rfc3339(event.occurred_at);
-    let op = sanitize_terminal(event.op.as_str());
+    let op = format_op(&event.op);
     let table = format_event_table(event);
     let record_id = format_event_record_id(event);
     let actor = format_actor(event.actor.as_deref());
@@ -502,6 +504,18 @@ fn event_to_table_row(event: &Event) -> [String; 7] {
         actor_source,
         changed,
     ]
+}
+
+/// Formats `op` for the terminal. An application action that the current `log_event()` rule
+/// rejects (recorded by Auditstream 0.1.x, for example with a leading space or a control
+/// character) is shown quoted, with whitespace and control characters escaped, so that it cannot
+/// pass for another action or for a database operation.
+fn format_op(op: &Op) -> String {
+    if op.is_legacy_action() {
+        sanitize_terminal(&format!("\"{}\"", op.as_str().escape_debug()))
+    } else {
+        sanitize_terminal(op.as_str())
+    }
 }
 
 fn format_event_table(event: &Event) -> String {
@@ -567,7 +581,7 @@ fn render_diff_lines(events: &[Event], use_color: bool) -> Vec<String> {
 
 fn format_diff_header(event: &Event, use_color: bool) -> String {
     let occurred_at = format_utc_rfc3339(event.occurred_at);
-    let safe_op = sanitize_terminal(event.op.as_str());
+    let safe_op = format_op(&event.op);
     let op_sgr = match safe_op.as_str() {
         "INSERT" => "32",
         "UPDATE" => "33",

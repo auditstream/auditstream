@@ -13,7 +13,7 @@ use predicates::prelude::*;
 use serde_json::Value;
 use tempfile::tempdir;
 
-use crate::support::auditstream_cmd;
+use crate::support::{LEGACY_ACTIONS, auditstream_cmd, install_v0_1_0, log_event, upgrade_v0_1_0};
 
 #[test]
 fn export_requires_a_database_after_parsing_filters() {
@@ -1626,4 +1626,60 @@ async fn export_cli_rls_guard_fails_closed_and_supports_allow_rls_filtered() {
         fs::read(dir.path().join("full.jsonl")).expect("output intact"),
         saved_output
     );
+}
+
+#[tokio::test]
+async fn export_resumes_an_old_cursor_past_actions_stored_by_v0_1_0_after_the_upgrade() {
+    let mut db = TestDb::new().await.expect("create TestDb");
+    let app_role = install_v0_1_0(&mut db).await;
+    log_event(&db, "user.login").await;
+    let dir = tempdir().expect("tempdir");
+    let args = [
+        "--cursor-file",
+        "cursor.json",
+        "--output",
+        "events.jsonl",
+        "--batch-size",
+        "2",
+    ];
+    let first = export_file_until(&db, dir.path(), &args, 1).await;
+
+    for action in LEGACY_ACTIONS {
+        log_event(&db, action).await;
+    }
+    db.execute("INSERT INTO public.invoice (id, status) VALUES (1, 'open')")
+        .await
+        .expect("database event before the upgrade");
+    upgrade_v0_1_0(&db, &app_role).await;
+    db.execute("INSERT INTO public.invoice (id, status) VALUES (2, 'open')")
+        .await
+        .expect("database event after the upgrade");
+
+    let mut expected: Vec<&str> = vec!["user.login"];
+    expected.extend(LEGACY_ACTIONS);
+    expected.extend(["INSERT", "INSERT"]);
+    // The cursor saved before the upgrade resumes past every stored action, exactly once, and
+    // every line matches the event schema.
+    let events = export_file_until(&db, dir.path(), &args, expected.len()).await;
+    assert_eq!(events[0], first[0]);
+    let ops: Vec<&str> = events.iter().map(|e| e["op"].as_str().unwrap()).collect();
+    assert_eq!(ops, expected);
+    run_export(&db, dir.path(), &args);
+    assert_eq!(
+        json_events(&fs::read(dir.path().join("events.jsonl")).unwrap()).len(),
+        expected.len(),
+        "a further run exports nothing again"
+    );
+
+    run_export(
+        &db,
+        dir.path(),
+        &["--format", "csv", "--from-start", "--output", "events.csv"],
+    );
+    let mut reader = csv::Reader::from_path(dir.path().join("events.csv")).expect("open CSV");
+    let csv_ops: Vec<String> = reader
+        .records()
+        .map(|r| r.expect("CSV record")[5].to_owned())
+        .collect();
+    assert_eq!(csv_ops, expected);
 }

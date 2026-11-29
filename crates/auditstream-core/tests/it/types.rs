@@ -415,8 +415,8 @@ fn op_rejects_control_characters_whitespace_only_padded_dml_and_edge_whitespace(
 }
 
 #[test]
-fn op_control_and_whitespace_sets_match_postgres_log_event_and_event_schema_across_all_unicode() {
-    // Exact character sets used by `auditstream.log_event()` in PostgreSQL and `event.schema.json`.
+fn op_control_and_whitespace_sets_match_postgres_log_event_across_all_unicode() {
+    // Exact character sets used by `auditstream.log_event()` in PostgreSQL.
     const PG_TRIM_WHITESPACE: &[char] = &[
         ' ', '\t', '\n', '\r', '\x0c', '\x0b', '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}',
         '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}',
@@ -440,26 +440,79 @@ fn op_control_and_whitespace_sets_match_postgres_log_event_and_event_schema_acro
             u32::from(ch)
         );
     }
+}
 
+/// Actions that `log_event()` of Auditstream 0.1.x accepted (1 to 64 characters, not only spaces,
+/// no reserved name after trimming spaces) and the current write rule rejects.
+const LEGACY_ACTIONS: [&str; 11] = [
+    " user.login",
+    "user.login ",
+    "user\u{1b}[31m.login",
+    "user\u{0085}.login",
+    "\u{00A0}user.login",
+    "user.login\u{3000}",
+    "\t",
+    "\n\t\r",
+    "insert\t",
+    "\tINSERT",
+    "INSERT\u{1b}",
+];
+
+#[test]
+fn stored_legacy_actions_decode_deserialize_and_validate_exactly_as_stored() {
     let validator = load_schema("schemas/event.schema.json");
     let base_raw =
         fs::read_to_string(spec_dir().join("schemas/examples/event/valid/app-event.json"))
             .expect("read app-event.json");
     let base: Value = serde_json::from_str(&base_raw).expect("parse app-event.json");
+
+    for action in LEGACY_ACTIONS {
+        assert!(Op::app(action).is_err(), "writes stay strict: {action:?}");
+        assert!(
+            Op::from_str(action).is_err(),
+            "writes stay strict: {action:?}"
+        );
+
+        let stored = Op::from_stored(action);
+        assert_eq!(stored, Op::App(action.to_owned()));
+        assert_eq!(stored.as_str(), action);
+        assert!(stored.is_legacy_action(), "{action:?}");
+
+        let wire = serde_json::to_string(&stored).expect("serialize stored op");
+        assert_eq!(
+            serde_json::from_str::<Op>(&wire).expect("deserialize stored op"),
+            stored
+        );
+
+        let mut exported = base.clone();
+        exported["op"] = serde_json::json!(action);
+        assert!(
+            validator.is_valid(&exported),
+            "event.schema.json must accept the stored op {action:?}"
+        );
+        let parsed: Event =
+            serde_json::from_value(exported).expect("an exported legacy event deserializes");
+        assert_eq!(parsed.op, stored);
+    }
+
+    for (stored, expected) in [
+        ("INSERT", Op::Insert),
+        ("UPDATE", Op::Update),
+        ("DELETE", Op::Delete),
+        ("TRUNCATE", Op::Truncate),
+        ("invoice.exported", Op::App("invoice.exported".to_owned())),
+        ("invoice exported", Op::App("invoice exported".to_owned())),
+    ] {
+        let op = Op::from_stored(stored);
+        assert_eq!(op, expected);
+        assert!(!op.is_legacy_action(), "{stored:?}");
+    }
+
+    // The bounds of specification 0.1.x stay: 1 to 64 characters and no NUL.
     for bad_op in [
-        " ",
-        "\n",
-        "\t",
-        "\u{00A0}",
-        " invoice.exported",
-        "invoice.exported ",
-        "\u{00A0}invoice.exported",
-        "invoice.exported\u{3000}",
-        "invoice\nexported",
-        "invoice\texported",
-        "invoice\x7fexported",
-        "invoice\u{0085}exported",
-        "invoice\u{009B}exported",
+        String::new(),
+        "a".repeat(65),
+        "invoice\u{0000}exported".to_owned(),
     ] {
         let mut invalid = base.clone();
         invalid["op"] = serde_json::json!(bad_op);
@@ -468,9 +521,7 @@ fn op_control_and_whitespace_sets_match_postgres_log_event_and_event_schema_acro
             "event.schema.json must reject op={bad_op:?}"
         );
     }
-    let mut valid_space = base;
-    valid_space["op"] = serde_json::json!("invoice exported");
-    assert!(validator.is_valid(&valid_space));
+    assert!(serde_json::from_str::<Op>("\"invoice\\u0000exported\"").is_err());
 }
 
 #[test]

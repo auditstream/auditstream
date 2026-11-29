@@ -10,7 +10,9 @@ use insta_cmd::assert_cmd_snapshot;
 use predicates::prelude::*;
 use tempfile::tempdir;
 
-use crate::support::{auditstream_cmd, auditstream_std_cmd};
+use crate::support::{
+    LEGACY_ACTIONS, auditstream_cmd, auditstream_std_cmd, install_v0_1_0, log_event, upgrade_v0_1_0,
+};
 
 fn load_event_schema() -> jsonschema::Validator {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
@@ -1255,4 +1257,71 @@ async fn history_redaction_fails_closed_on_non_object_payload() {
         .expect("run --unredacted on non-object payload");
     assert!(unredacted_out.status.success());
     assert!(String::from_utf8_lossy(&unredacted_out.stdout).contains("sensitive_array_element"));
+}
+
+#[tokio::test]
+async fn history_lists_actions_stored_by_v0_1_0_as_stored_and_quotes_them_in_tables() {
+    let mut db = TestDb::new().await.expect("create TestDb");
+    let app_role = install_v0_1_0(&mut db).await;
+    log_event(&db, "user.login").await;
+    for action in LEGACY_ACTIONS {
+        log_event(&db, action).await;
+    }
+    db.execute("INSERT INTO public.invoice (id, status) VALUES (1, 'open')")
+        .await
+        .expect("database event");
+    upgrade_v0_1_0(&db, &app_role).await;
+
+    let mut expected: Vec<&str> = vec!["user.login"];
+    expected.extend(LEGACY_ACTIONS);
+    expected.push("INSERT");
+    let dir = tempdir().expect("tempdir");
+    let run = |args: &[&str]| {
+        let out = auditstream_cmd()
+            .current_dir(dir.path())
+            .env("AUDITSTREAM_DATABASE_URL", db.url())
+            .arg("history")
+            .args(args)
+            .output()
+            .expect("run history");
+        assert!(
+            out.status.success(),
+            "history {args:?} must not stop on a stored action: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    };
+
+    // JSON lines carry every action exactly as stored and match the event schema.
+    let validator = load_event_schema();
+    let events = parse_json_lines(run(&["--limit", "50", "--format", "json"]).as_bytes());
+    for event in &events {
+        assert!(validator.is_valid(event), "{event}");
+    }
+    let ops: Vec<&str> = events
+        .iter()
+        .rev()
+        .map(|e| e["op"].as_str().expect("op string"))
+        .collect();
+    assert_eq!(ops, expected);
+
+    // Tables and diff headers quote and escape them, so none passes for another action or a
+    // database operation, and no control character reaches the terminal.
+    for args in [&["--limit", "50"][..], &["--limit", "50", "--diff"][..]] {
+        let out = run(args);
+        assert!(
+            !out.chars().any(|ch| ch.is_control() && ch != '\n'),
+            "{args:?} leaked a control character: {out:?}"
+        );
+        for action in LEGACY_ACTIONS {
+            let shown = format!("\"{}\"", action.escape_debug());
+            assert!(out.contains(&shown), "{args:?} must show {shown}: {out}");
+        }
+        assert!(out.contains("  user.login  "), "{out}");
+        let inserts = out
+            .lines()
+            .filter(|line| line.split_whitespace().nth(1) == Some("INSERT"))
+            .count();
+        assert_eq!(inserts, 1, "only the database row is an INSERT: {out}");
+    }
 }

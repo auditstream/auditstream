@@ -76,6 +76,7 @@ SELECT auditstream.log_event(
 
 - `action` must be non-NULL, 1 to 64 characters long, contain no control characters (`Cc`), have no leading or trailing ASCII or Unicode whitespace (`White_Space`), and not match `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` (ASCII case-insensitively).
 - Invalid actions raise PostgreSQL error `22023` (`invalid_parameter_value`).
+- These rules apply to new events. Auditstream 0.1.x accepted actions with leading or trailing whitespace or control characters (for example `' user.login'`), and also whitespace-only actions and padded reserved names (`E'\t'`, `E'insert\t'`). Such rows stay in the history as they are: `history` and `export` read them exactly as stored and never stop on them.
 - Rows written by `log_event` set `source = 'app'`, `op = action`, `record_id = target`, and `after = data`.
 - `log_event` resolves `actor`, `context`, and `actor_source` using `auditstream.resolve_actor()`, and returns the generated `event_id`.
 

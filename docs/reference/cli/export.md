@@ -40,6 +40,8 @@ A sidecar named `<cursor-file>.lock` (mode `0600` on Unix; pre-existing lock fil
 
 For non-loopback PostgreSQL hosts, pass `sslmode=verify-full` in `AUDITSTREAM_DATABASE_URL` / `--database-url` so exported audit data is encrypted and server certificates are verified; `disable`, `allow`, `prefer`, `require`, and `verify-ca` emit a stderr warning.
 
+Application events are exported with `op` exactly as stored. Histories recorded by Auditstream 0.1.x can hold actions that today's `log_event()` rejects, such as `" user.login"` or `"insert\t"`; export writes them unchanged and advances past them.
+
 ## Export-time redaction
 
 Configure `[[export.redaction.rules]]` in `auditstream.toml` to mask (`"[redacted]"`) or remove top-level keys inside `before` and `after` before any sink (`jsonl` or `csv`) writes a batch. See [Configuration reference: Export redaction](../config.md#export-redaction-exportredactionrules).

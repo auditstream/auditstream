@@ -101,6 +101,33 @@ impl Op {
         Ok(Self::App(action))
     }
 
+    /// Decodes an `op` value as stored in `auditstream.changes`, without the write-side rule of
+    /// [`Op::app`].
+    ///
+    /// `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE` map to the DML variants; every other value,
+    /// including actions that `log_event()` of an earlier release accepted and [`Op::app`] now
+    /// rejects (leading or trailing whitespace, control characters, whitespace only, or a
+    /// reserved name with padding), becomes [`Op::App`] exactly as stored, so readers never stop
+    /// on a stored row (`spec/history-table.md`).
+    #[must_use]
+    pub fn from_stored(op: &str) -> Self {
+        match op {
+            "INSERT" => Self::Insert,
+            "UPDATE" => Self::Update,
+            "DELETE" => Self::Delete,
+            "TRUNCATE" => Self::Truncate,
+            other => Self::App(other.to_owned()),
+        }
+    }
+
+    /// Returns `true` for an [`Op::App`] action that [`Op::app`] rejects, such as an action that
+    /// `log_event()` of Auditstream 0.1.x recorded with leading or trailing whitespace or a
+    /// control character.
+    #[must_use]
+    pub fn is_legacy_action(&self) -> bool {
+        matches!(self, Self::App(action) if Self::app(action.as_str()).is_err())
+    }
+
     /// Returns the wire string representation of this operation.
     pub fn as_str(&self) -> &str {
         match self {
@@ -142,6 +169,9 @@ impl Serialize for Op {
     }
 }
 
+/// Deserializes an exported `op` value as [`Op::from_stored`] does, so every event that
+/// `auditstream export` writes can be read back; only values containing NUL, which PostgreSQL
+/// `text` cannot store, are rejected.
 impl<'de> Deserialize<'de> for Op {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -153,14 +183,19 @@ impl<'de> Deserialize<'de> for Op {
             type Value = Op;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a non-empty operation string (1..=64 characters)")
+                f.write_str("an operation string without NUL characters")
             }
 
             fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
             where
                 E: de::Error,
             {
-                Op::from_str(v).map_err(de::Error::custom)
+                if v.contains('\0') {
+                    return Err(de::Error::custom(CoreError::NullByteInField {
+                        field: "op",
+                    }));
+                }
+                Ok(Op::from_stored(v))
             }
         }
 

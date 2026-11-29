@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
-use auditstream_pg::migrations::drizzle::STATEMENT_BREAKPOINT;
+use auditstream_pg::ddl::{self, DdlOptions};
+use auditstream_pg::migrations::{self, drizzle::STATEMENT_BREAKPOINT};
+use auditstream_pg::triggers::TableTriggerSpec;
 use auditstream_testkit::TestDb;
 
 /// Builds a fresh `auditstream` [`Command`] with all `AUDITSTREAM_*` variables and `DATABASE_URL` removed.
@@ -42,4 +44,89 @@ pub(crate) async fn apply_generated_migration(db: &TestDb, format: &str, path: &
             .await
             .expect("apply Prisma/SQL migration");
     }
+}
+
+/// `plain_sql` migration at tag `auditstream-v0.1.0`, whose `log_event()` only checks the length
+/// of `action`, that it is not only spaces, and that it is no reserved name once spaces are
+/// trimmed.
+const V0_1_0_PLAIN_SQL: &str =
+    include_str!("../../../auditstream-pg/tests/it/fixtures/v0.1.0/plain_sql.sql");
+
+/// Actions that `log_event()` of v0.1.0 stores and the current write rule rejects (#225),
+/// including the whitespace-only action and the padded reserved names that v0.1.0's own reader
+/// already rejected.
+pub(crate) const LEGACY_ACTIONS: [&str; 11] = [
+    " user.login",
+    "user.login ",
+    "user\u{1b}[31m.login",
+    "user\u{0085}.login",
+    "\u{00A0}user.login",
+    "user.login\u{3000}",
+    "\t",
+    "\n\t\r",
+    "insert\t",
+    "\tINSERT",
+    "INSERT\u{1b}",
+];
+
+/// Installs the v0.1.0 migration on fresh `invoice` and `line_item` tables, with its own owner
+/// and application roles (dropped with `db`), and returns the application role.
+pub(crate) async fn install_v0_1_0(db: &mut TestDb) -> String {
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let legacy = format!("legacy_owner_{}", db.database_name());
+    let app_role = format!("legacy_app_{}", db.database_name());
+    db.execute(&format!(
+        "CREATE ROLE {} NOLOGIN",
+        ddl::quote_ident(&app_role)
+    ))
+    .await
+    .expect("create app role");
+    db.track_role(&app_role);
+    db.track_role(&legacy);
+    db.execute_batch(
+        "CREATE TABLE public.invoice (id int PRIMARY KEY, status text, password_hash text); \
+         CREATE TABLE public.line_item (id int PRIMARY KEY, invoice_id int, qty int)",
+    )
+    .await
+    .expect("tables");
+    db.execute_batch(
+        &V0_1_0_PLAIN_SQL
+            .replace("auditstream_owner", &legacy)
+            .replace("app_user", &app_role),
+    )
+    .await
+    .expect("v0.1.0 install");
+    app_role
+}
+
+/// Records `action` through the installed `auditstream.log_event()`.
+pub(crate) async fn log_event(db: &TestDb, action: &str) {
+    db.execute(&format!(
+        "SELECT auditstream.log_event({})",
+        ddl::quote_literal(action)
+    ))
+    .await
+    .unwrap_or_else(|err| panic!("log_event({action:?}): {err}"));
+}
+
+/// Applies this release's migration over the v0.1.0 install of [`install_v0_1_0`].
+pub(crate) async fn upgrade_v0_1_0(db: &TestDb, app_role: &str) {
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let tables = [
+        TableTriggerSpec::new(
+            "public",
+            "invoice",
+            vec!["id".to_owned()],
+            vec!["password_hash".to_owned()],
+        ),
+        TableTriggerSpec::new("public", "line_item", vec!["id".to_owned()], Vec::new()),
+    ];
+    let sql = migrations::render_install_sql(
+        &DdlOptions::new(ddl::DEFAULT_SCHEMA, vec![app_role.to_owned()]),
+        &tables,
+    )
+    .expect("render upgrade");
+    db.execute_batch(&sql)
+        .await
+        .expect("upgrade v0.1.0 install");
 }

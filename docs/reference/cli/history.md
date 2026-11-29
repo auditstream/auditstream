@@ -92,7 +92,7 @@ Columns appear in fixed order:
 | Column | Content |
 | --- | --- |
 | `OCCURRED_AT` | UTC RFC 3339 timestamp with microsecond precision |
-| `OP` | DML operation (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) or app action |
+| `OP` | DML operation (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) or app action; an app action recorded by Auditstream 0.1.x that today's `log_event()` would reject (leading or trailing whitespace, control characters) appears in double quotes with whitespace and control characters escaped, such as `" user.login"` or `"insert\t"`. `--format json` prints the action exactly as stored. |
 | `TABLE` | `<schema>.<table>`, or `-` for application events |
 | `RECORD_ID` | Compact JSON primary key object, or `-` when absent |
 | `ACTOR` | `type:id` (plus ` for type:id` when `onBehalfOf` is set), or `-` |
