@@ -72,7 +72,21 @@ jobs:
       - name: Generate Clippy JSON report
         run: cargo clippy --workspace --all-targets --locked --message-format=json > clippy-report.json || true
 
+      - name: Install psql and the v0.1.0 CLI for upgrade end-to-end tests
+        id: v010
+        env:
+          INPUT_VERSION: "0.1.0"
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client
+          fi
+          env GITHUB_PATH="" bash actions/setup/install.sh
+
       - name: Generate LCOV coverage report
+        env:
+          AUDITSTREAM_TEST_V0_1_0_BIN: ${{ steps.v010.outputs.binary-path }}
         run: cargo llvm-cov nextest --workspace --locked --profile ci --lcov --output-path lcov.info
 
       - name: Run SonarQube Cloud scan

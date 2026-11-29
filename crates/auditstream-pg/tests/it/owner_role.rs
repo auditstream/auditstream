@@ -959,7 +959,7 @@ async fn verify_warns_about_roles_that_reach_the_owner_role_through_a_trusted_mi
         warning.detail
     );
     assert!(!report.has_errors(), "{:?}", report.findings);
-    let trusted = verify::check_in_transaction(
+    let accepted = verify::check_in_transaction(
         &mut tx,
         &options
             .clone()
@@ -967,7 +967,7 @@ async fn verify_warns_about_roles_that_reach_the_owner_role_through_a_trusted_mi
     )
     .await
     .expect("verify");
-    assert!(trusted.findings.is_empty(), "{:?}", trusted.findings);
+    assert!(accepted.findings.is_empty(), "{:?}", accepted.findings);
     tx.rollback().await.expect("rollback");
 
     // SET on the migrator is an error, as is ADMIN OPTION held by a role without CREATEROLE.
@@ -1065,13 +1065,13 @@ async fn verify_explains_capture_migrator_roles_when_the_migrator_does_not_own_t
             finding.detail
         );
     }
-    let trusted = verify::check_with_options(
+    let accepted = verify::check_with_options(
         db.pool(),
         &options.with_migrator_roles(vec![migrator.clone()]),
     )
     .await
     .expect("verify");
-    assert!(trusted.findings.is_empty(), "{:?}", trusted.findings);
+    assert!(accepted.findings.is_empty(), "{:?}", accepted.findings);
 }
 
 #[tokio::test]
