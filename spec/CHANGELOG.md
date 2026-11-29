@@ -6,7 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-The next release is `0.2.0` because it contains a breaking change.
+## [0.2.0] - 2026-11-29
+
+Tag: `spec-v0.2.0` (`auditstream-spec-0.2.0.tar.gz`).
+
+Breaking: one owner role per database, and the active actor scope replaces an existing tag.
 
 ### Added
 

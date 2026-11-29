@@ -36,13 +36,14 @@ Each release line is versioned independently during `0.x` so engine fixes, TypeS
 
 | Engine CLI (`auditstream`) | Specification (`spec-v*`) | TypeScript SDK (`@auditstream/*`) | History `schema_version` | PostgreSQL |
 | --- | --- | --- | :---: | --- |
+| `0.2.x` | `0.2.0` | `0.3.x` | `1` | `15` – `19` |
 | `0.1.x` | `0.1.0` – `0.1.1` | `0.2.x` | `1` | `15` – `19` |
 
 Adapters pin a specific tagged conformance fixture archive (`spec-v<version>`) in CI; see [`spec/compliance.md`](../../spec/compliance.md) for the per-feature conformance matrix.
 
 ## Supported versions
 
-| Dependency | Supported in v0.1 |
+| Dependency | Supported in v0.2 |
 | --- | --- |
 | PostgreSQL | 15 to 19 (14 reached end of life on 2026-11-12) |
 | Node.js | 22.12 or newer; tested on 22, 24 and 26 |

@@ -272,9 +272,9 @@ jobs:
           # 5. Validate supported version references against docs/handbook/releases.md.
           releases_md = (root / "docs/handbook/releases.md").read_text(encoding="utf-8")
           for label, (skill_pat, rel_pat) in [
-              ("Engine CLI 0.1.x", (r"Engine CLI `0\.1\.x`", r"\|\s*`0\.1\.x`\s*\|")),
-              ("Spec 0.1.0-0.1.1", (r"Spec `0\.1\.0`[–-]`0\.1\.1`", r"`0\.1\.0`\s*[–-]\s*`0\.1\.1`")),
-              ("TypeScript SDK 0.2.x", (r"`@auditstream/\*`\s+`0\.2\.x`", r"\|\s*`0\.2\.x`\s*\|")),
+              ("Engine CLI 0.2.x", (r"Engine CLI `0\.2\.x`", r"\|\s*`0\.2\.x`\s*\|\s*`0\.2\.0`")),
+              ("Spec 0.2.0", (r"Spec `0\.2\.0`", r"\|\s*`0\.2\.0`\s*\|")),
+              ("TypeScript SDK 0.3.x", (r"`@auditstream/\*`\s+`0\.3\.x`", r"\|\s*`0\.3\.x`\s*\|")),
               ("PostgreSQL 15-19", (r"PostgreSQL\s+`15`[–-]`19`", r"PostgreSQL\s*\|\s*15 to 19")),
               ("Node.js 22.12+", (r"Node\.js\s+`22\.12\+`", r"Node\.js\s*\|\s*22\.12")),
               ("Prisma 7.1+ (7.x)", (r"`@prisma/client`\s+`7\.1\+`\s+\(`7\.x`", r"@prisma/client`\s+7\.1\s+and\s+newer\s+within\s+7\.x")),

@@ -11,7 +11,7 @@ Auditstream is a transactional PostgreSQL audit trail — built for humans and A
 
 - **Exact CLI flags:** run `auditstream --help` or `auditstream <cmd> --help` (`init`, `status`, `verify`, `history`, `export`). Do not memorize flags from stale examples.
 - **Documentation & exit codes:** `https://auditstream.dev/docs` (CLI exit codes at `https://auditstream.dev/docs/cli/`; LLM index: `https://auditstream.dev/llms.txt`).
-- **Supported versions:** Engine CLI `0.1.x` (`v0.2.0+` for RLS guards and `history` redaction), Spec `0.1.0`–`0.1.1`, TypeScript SDK `@auditstream/*` `0.2.x`, PostgreSQL `15`–`19`, Node.js `22.12+`, `@prisma/client` `7.1+` (`7.x`; Prisma 6 is unsupported), Drizzle `0.45` and `1.x`.
+- **Supported versions:** Engine CLI `0.2.x`, Spec `0.2.0`, TypeScript SDK `@auditstream/*` `0.3.x`, PostgreSQL `15`–`19`, Node.js `22.12+`, `@prisma/client` `7.1+` (`7.x`; Prisma 6 is unsupported), Drizzle `0.45` and `1.x`.
 
 ## 1. Before generating migrations (`auditstream init`)
 
