@@ -125,9 +125,9 @@ Each database has its own owner role.
   Its statements therefore bind only built-in operators, functions, and catalogs, whatever objects other roles create in `public` or in schemas they put on the database's `search_path`.
   Every query the CLI runs happens in a transaction that starts with `SET LOCAL search_path = pg_catalog, pg_temp`; the setting never stays on the session, so a transaction-mode connection pooler cannot hand it to another client or run a CLI statement without it.
   The CLI never looks up user tables through the `search_path`: an unqualified `--table` name means `public.<name>`.
-- **Anti-forgery partition check:** As defense-in-depth at trigger execution time, explicit parent-table arguments (`TG_NARGS >= 4`) trigger a partition-ancestor check.
-  `auditstream.capture()` verifies `TG_RELID` against `pg_catalog.pg_partition_ancestors(TG_RELID)` and raises `SQLSTATE 42501` if unrelated.
-  An unrelated trigger cannot spoof `source = 'db'` rows attributed to another table.
+- **Table identity from the catalog:** `auditstream.capture()` records the table on which the firing trigger was created, with its current schema and name: the relation itself for statement-level triggers, and for row-level triggers that PostgreSQL cloned onto partitions, the partitioned table whose trigger they were cloned from (`pg_trigger.tgparentid`).
+  The schema and table names that generated triggers of partitioned tables carry as arguments only let `capture()` skip that lookup while they name the root of the partition tree.
+  A trigger attached to an unrelated table, even by a superuser with arguments naming an audited table, records `source = 'db'` rows for that unrelated table only, and renaming an audited table, its schema, or a partition never makes writes fail.
 - **Stateless actor resolution:** Per [ADR-0010](../decisions/0010-no-guc-actor-caching-in-capture-trigger.md), `capture()` never caches parsed actors in custom PostgreSQL placeholder GUCs.
   Custom GUCs are `PGC_USERSET`, so any application session could poison a cache to abort writes, bypass validation, or leak state across PgBouncer.
 - **Private row-movement state:** On partitioned tables, `capture_move()` joins the two halves of a row that an `UPDATE` moves to another partition ([ADR-0011](../decisions/0011-capture-partition-row-movement-as-one-update-event.md)).

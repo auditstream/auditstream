@@ -3267,6 +3267,16 @@ struct TriggerCatalogRow {
     is_constraint: bool,
 }
 
+/// A partitioned table whose `auditstream_insert` trigger names, in `TG_ARGV[2]`/`TG_ARGV[3]`, the
+/// table it was generated for.
+#[derive(Debug, FromRow)]
+struct GeneratedForRow {
+    schema_name: String,
+    table_name: String,
+    tgnargs: i16,
+    tgargs: Vec<u8>,
+}
+
 #[derive(Debug, FromRow)]
 struct LateTriggerRow {
     root_oid: i64,
@@ -3341,6 +3351,11 @@ async fn check_tables(
         .map(|r| r.oid)
         .collect();
 
+    let renamed = if present_oids.len() < tables.len() {
+        fetch_renamed_tables(tx, audit_schema).await?
+    } else {
+        HashMap::new()
+    };
     let triggers_by_rel = fetch_table_triggers(tx, &present_oids).await?;
     let columns_by_rel = fetch_table_columns(tx, &present_oids).await?;
 
@@ -3383,6 +3398,7 @@ async fn check_tables(
         partition_clones: &partition_clones,
         quoted_partition_keys: &quoted_partition_keys,
         late_update_triggers: &late_update_triggers,
+        renamed: &renamed,
     };
     for spec in tables {
         check_single_table(spec, &ctx, findings);
@@ -3403,6 +3419,55 @@ struct TableCheckContext<'a> {
     /// `BEFORE UPDATE` row triggers of audited partitioned tables (and their partitions) that
     /// fire after the row-movement trigger.
     late_update_triggers: &'a HashMap<i64, Vec<LateTriggerRow>>,
+    /// Current `schema.table` of partitioned tables whose triggers were generated for another
+    /// `(schema, table)`, keyed by that name; filled only when a configured table is missing.
+    renamed: &'a HashMap<(String, String), Vec<String>>,
+}
+
+/// Finds partitioned tables whose top-level `auditstream_insert` trigger calls
+/// `{audit_schema}.capture()` with `TG_ARGV[2]`/`TG_ARGV[3]` naming another table: the name they
+/// had when the triggers were generated, before the table or its schema was renamed.
+async fn fetch_renamed_tables(
+    tx: &mut Transaction<'_, Postgres>,
+    audit_schema: &str,
+) -> Result<HashMap<(String, String), Vec<String>>, sqlx::Error> {
+    let rows: Vec<GeneratedForRow> = sqlx::query_as(
+        "SELECT \
+           n.nspname AS schema_name, \
+           c.relname AS table_name, \
+           t.tgnargs, \
+           t.tgargs \
+         FROM pg_catalog.pg_trigger t \
+         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid \
+         JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace \
+        WHERE NOT t.tgisinternal \
+          AND t.tgparentid = 0 \
+          AND t.tgname = 'auditstream_insert' \
+          AND t.tgnargs >= 4 \
+          AND c.relkind = 'p' \
+          AND pn.nspname = $1 \
+          AND p.proname = 'capture' \
+        ORDER BY n.nspname, c.relname",
+    )
+    .bind(audit_schema)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut renamed: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for row in rows {
+        let args = decode_tgargs(&row.tgargs, row.tgnargs);
+        if let [_, _, schema, table, ..] = args.as_slice()
+            && (schema, table) != (&row.schema_name, &row.table_name)
+        {
+            renamed
+                .entry((schema.clone(), table.clone()))
+                .or_default()
+                .push(format!("{}.{}", row.schema_name, row.table_name));
+        }
+    }
+    Ok(renamed)
 }
 
 async fn fetch_table_columns(
@@ -3457,13 +3522,7 @@ fn check_single_table(
         .table_map
         .get(&(spec.schema.clone(), spec.table.clone()))
     else {
-        findings.push(Finding {
-            kind: FindingKind::Missing,
-            severity: Severity::Error,
-            table: Some(fq_table.clone()),
-            object: fq_table.clone(),
-            detail: format!("audited table `{fq_table}` does not exist"),
-        });
+        findings.push(missing_table_finding(spec, &fq_table, ctx.renamed));
         return;
     };
 
@@ -3548,6 +3607,8 @@ fn check_single_table(
             });
         }
     }
+
+    findings.extend(rel_triggers.and_then(|map| generated_for_finding(map, spec, &fq_table)));
 
     if is_partitioned_live && let Some(clones) = ctx.partition_clones.get(&cat.oid) {
         check_partition_update_clones(&fq_table, clones, findings);
@@ -4138,13 +4199,83 @@ fn diff_trigger(
     diffs
 }
 
+/// The `missing` finding of a configured table that does not exist, naming the partitioned tables
+/// whose triggers were generated for it (`renamed`, see [`fetch_renamed_tables`]).
+fn missing_table_finding(
+    spec: &TableTriggerSpec,
+    fq_table: &str,
+    renamed: &HashMap<(String, String), Vec<String>>,
+) -> Finding {
+    let detail = match renamed
+        .get(&(spec.schema.clone(), spec.table.clone()))
+        .map(Vec::as_slice)
+    {
+        Some([current]) => format!(
+            "audited table `{fq_table}` does not exist; `{current}` has the capture triggers generated for it and still records its writes, so it was probably renamed: configure `{current}` instead"
+        ),
+        Some(several) => format!(
+            "audited table `{fq_table}` does not exist; {} have capture triggers generated for it",
+            several
+                .iter()
+                .map(|t| format!("`{t}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => format!("audited table `{fq_table}` does not exist"),
+    };
+    Finding {
+        kind: FindingKind::Missing,
+        severity: Severity::Error,
+        table: Some(fq_table.to_owned()),
+        object: fq_table.to_owned(),
+        detail,
+    }
+}
+
+/// Warns when `TG_ARGV[2]`/`TG_ARGV[3]` of one of `spec`'s triggers name a table other than
+/// `spec`: the table's name when its triggers were generated, before a rename.
+fn generated_for_finding(
+    triggers: &HashMap<String, TriggerCatalogRow>,
+    spec: &TableTriggerSpec,
+    fq_table: &str,
+) -> Option<Finding> {
+    let generated_for = EXPECTED_TRIGGERS
+        .iter()
+        .chain(&PARTITION_MOVE_TRIGGERS)
+        .filter_map(|expected| triggers.get(expected.name))
+        .find_map(
+            |trig| match decode_tgargs(&trig.tgargs, trig.tgnargs).as_slice() {
+                [_, _, schema, table] if (schema, table) != (&spec.schema, &spec.table) => {
+                    Some(format!("{schema}.{table}"))
+                }
+                _ => None,
+            },
+        )?;
+    Some(Finding {
+        kind: FindingKind::Outdated,
+        severity: Severity::Warning,
+        table: Some(fq_table.to_owned()),
+        object: fq_table.to_owned(),
+        detail: format!(
+            "the triggers on `{fq_table}` were generated for `{generated_for}` (the table or its schema was renamed); they record the current name, but look it up in the catalog for every row until `auditstream init` generates them again"
+        ),
+    })
+}
+
 fn diff_trigger_args(
     actual: &TriggerCatalogRow,
     expected_args: &[String],
     diffs: &mut Vec<String>,
 ) {
     let actual_args = decode_tgargs(&actual.tgargs, actual.tgnargs);
-    if actual_args == expected_args {
+    // `TG_ARGV[2]`/`TG_ARGV[3]` of a partitioned table name the table the triggers were generated
+    // for; `capture()` takes the table from the catalog, so other names are only reported by
+    // `generated_for_finding` as a warning.
+    if actual_args == expected_args
+        || (actual_args.len() == 4
+            && expected_args.len() == 4
+            && actual_args[..2] == expected_args[..2])
+    {
         return;
     }
     if actual_args.len() >= 2

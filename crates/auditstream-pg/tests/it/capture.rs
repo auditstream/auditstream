@@ -1298,6 +1298,186 @@ async fn partitioned_table_captures_parent_writes_and_pins_direct_partition_inse
     );
 }
 
+/// `(schema_name, table_name, table_oid, op)` of the history rows written after `after_id`.
+async fn identities_since(
+    fx: &mut CaptureFixture,
+    after_id: i64,
+) -> Vec<(String, String, i64, String)> {
+    sqlx::query_as(
+        "SELECT schema_name, table_name, table_oid::bigint, op \
+           FROM auditstream.changes WHERE id > $1 ORDER BY id",
+    )
+    .bind(after_id)
+    .fetch_all(&mut fx.app_conn)
+    .await
+    .expect("read recorded identities")
+}
+
+/// Runs one insert, update, two moves (between list partitions and between the range partitions
+/// of a sub-partitioned partition), delete, and truncate through `table`, and asserts that every
+/// one succeeds and is recorded under `(schema, name, oid)`.
+async fn assert_writes_recorded_as(
+    fx: &mut CaptureFixture,
+    table: &str,
+    id: i32,
+    (schema, name, oid): (&str, &str, i64),
+) {
+    let mark = fx.max_change_id().await;
+    for sql in [
+        format!("INSERT INTO {table} VALUES ({id}, 'eu', 'new')"),
+        format!("UPDATE {table} SET status = 'late' WHERE id = {id}"),
+        format!("UPDATE {table} SET region = 'us' WHERE id = {id}"),
+        format!("UPDATE {table} SET id = {} WHERE id = {id}", id + 100),
+        format!("DELETE FROM {table} WHERE id = {}", id + 100),
+        format!("TRUNCATE {table}"),
+    ] {
+        fx.exec_app(&format!("{sql} {COMMENT_USER_42}")).await;
+    }
+    let expected: Vec<(String, String, i64, String)> =
+        ["INSERT", "UPDATE", "UPDATE", "UPDATE", "DELETE", "TRUNCATE"]
+            .iter()
+            .map(|op| (schema.to_owned(), name.to_owned(), oid, (*op).to_owned()))
+            .collect();
+    assert_eq!(
+        identities_since(fx, mark).await,
+        expected,
+        "writes through {table}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn renamed_partitioned_tables_schemas_and_partitions_keep_recording_under_current_names() {
+    let schema_sql = [
+        "CREATE SCHEMA shop",
+        "CREATE TABLE shop.orders (\
+            id int NOT NULL, \
+            region text NOT NULL, \
+            status text, \
+            PRIMARY KEY (id, region)\
+         ) PARTITION BY LIST (region)",
+        "CREATE TABLE shop.orders_eu PARTITION OF shop.orders FOR VALUES IN ('eu')",
+        "CREATE TABLE shop.orders_us PARTITION OF shop.orders FOR VALUES IN ('us') \
+         PARTITION BY RANGE (id)",
+        "CREATE TABLE shop.orders_us_lo PARTITION OF shop.orders_us FOR VALUES FROM (MINVALUE) TO (100)",
+        "CREATE TABLE shop.orders_us_hi PARTITION OF shop.orders_us FOR VALUES FROM (100) TO (MAXVALUE)",
+    ];
+    let spec = TableTriggerSpec::new(
+        "shop",
+        "orders",
+        vec!["id".to_owned(), "region".to_owned()],
+        vec![],
+    )
+    .partitioned();
+    let mut fx = CaptureFixture::with_schema(
+        &schema_sql,
+        vec![spec],
+        &["GRANT USAGE ON SCHEMA shop TO {app_role}"],
+    )
+    .await;
+    let oid: i64 = sqlx::query_scalar("SELECT 'shop.orders'::regclass::oid::bigint")
+        .fetch_one(&mut fx.app_conn)
+        .await
+        .expect("parent oid");
+
+    assert_writes_recorded_as(&mut fx, "shop.orders", 1, ("shop", "orders", oid)).await;
+
+    fx.exec_ddl(&["ALTER TABLE shop.orders RENAME TO purchase_orders"])
+        .await;
+    assert_writes_recorded_as(
+        &mut fx,
+        "shop.purchase_orders",
+        2,
+        ("shop", "purchase_orders", oid),
+    )
+    .await;
+
+    fx.exec_ddl(&["ALTER SCHEMA shop RENAME TO store"]).await;
+    assert_writes_recorded_as(
+        &mut fx,
+        "store.purchase_orders",
+        3,
+        ("store", "purchase_orders", oid),
+    )
+    .await;
+
+    fx.exec_ddl(&[
+        "ALTER TABLE store.orders_eu RENAME TO purchase_orders_eu",
+        "ALTER TABLE store.orders_us RENAME TO purchase_orders_us",
+        "ALTER TABLE store.orders_us_lo RENAME TO purchase_orders_us_lo",
+    ])
+    .await;
+    assert_writes_recorded_as(
+        &mut fx,
+        "store.purchase_orders",
+        4,
+        ("store", "purchase_orders", oid),
+    )
+    .await;
+
+    // Partitions attached or created after the renames get the cloned row triggers too.
+    fx.exec_ddl(&[
+        "CREATE TABLE store.po_apac (LIKE store.purchase_orders)",
+        "ALTER TABLE store.purchase_orders ATTACH PARTITION store.po_apac FOR VALUES IN ('apac')",
+        "CREATE TABLE store.po_sa PARTITION OF store.purchase_orders FOR VALUES IN ('sa')",
+    ])
+    .await;
+    let mark = fx.max_change_id().await;
+    for sql in [
+        "INSERT INTO store.purchase_orders VALUES (5, 'apac', 'new'), (6, 'sa', 'new')",
+        "UPDATE store.purchase_orders SET status = 'late' WHERE id IN (5, 6)",
+        "UPDATE store.purchase_orders SET region = 'apac' WHERE id = 6",
+        "DELETE FROM store.purchase_orders WHERE id IN (5, 6)",
+    ] {
+        fx.exec_app(&format!("{sql} {COMMENT_USER_42}")).await;
+    }
+    let recorded = identities_since(&mut fx, mark).await;
+    assert_eq!(recorded.len(), 7, "{recorded:?}");
+    for (schema, name, table_oid, _) in &recorded {
+        assert_eq!(
+            (schema.as_str(), name.as_str(), *table_oid),
+            ("store", "purchase_orders", oid)
+        );
+    }
+
+    // A trigger created on a partition by a privileged role, naming another table, records the
+    // partition it was created on, never the named table.
+    fx.exec_ddl(&[
+        "CREATE TRIGGER spoof AFTER UPDATE ON store.po_sa FOR EACH ROW \
+         EXECUTE FUNCTION auditstream.capture('[\"id\"]', '[]', 'public', 'invoice')",
+        "INSERT INTO store.purchase_orders VALUES (7, 'sa', 'new')",
+    ])
+    .await;
+    let mark = fx.max_change_id().await;
+    fx.exec_app(&format!(
+        "UPDATE store.purchase_orders SET status = 'late' WHERE id = 7 {COMMENT_USER_42}"
+    ))
+    .await;
+    let partition_oid: i64 = sqlx::query_scalar("SELECT 'store.po_sa'::regclass::oid::bigint")
+        .fetch_one(&mut fx.app_conn)
+        .await
+        .expect("partition oid");
+    let mut recorded = identities_since(&mut fx, mark).await;
+    recorded.sort();
+    assert_eq!(
+        recorded,
+        vec![
+            (
+                "store".to_owned(),
+                "po_sa".to_owned(),
+                partition_oid,
+                "UPDATE".to_owned()
+            ),
+            (
+                "store".to_owned(),
+                "purchase_orders".to_owned(),
+                oid,
+                "UPDATE".to_owned()
+            ),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn partitioned_table_in_private_schema_captures_dml_without_public_usage() {
     let schema_sql = [

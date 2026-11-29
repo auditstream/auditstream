@@ -65,9 +65,12 @@ pub struct TableTriggerSpec {
 
     /// Whether the audited table is a partitioned parent table (`relkind = 'p'`).
     ///
-    /// When `true`, triggers pass the logical parent `(schema, table)` via `TG_ARGV` so
-    /// row-level `AFTER UPDATE` triggers cloned onto child partitions still record the
-    /// audited parent's `schema_name`, `table_name`, and `table_oid`.
+    /// When `true`, triggers pass the parent's `(schema, table)` at generation time as
+    /// `TG_ARGV[2]`/`TG_ARGV[3]`. Row-level triggers that PostgreSQL clones onto partitions record
+    /// the audited parent's `schema_name`, `table_name`, and `table_oid`: `capture()` finds the
+    /// parent through `pg_trigger.tgparentid`, with its current names, and uses the arguments only
+    /// to skip that lookup while they name the root of the partition tree, so renaming the table,
+    /// its schema, or a partition never makes writes fail (#204).
     pub is_partitioned: bool,
 
     /// Partition key columns of a partitioned table, at every level of its partition tree,
@@ -1812,9 +1815,9 @@ const MOVE_INSERT_NOTED_TEMPLATE: &str = r"    IF v_mv_sub THEN
       RETURN NULL;
     END IF;";
 
-/// Row-movement entry block of `capture()`, run after the parent validation and the argument
-/// parsing. `capture()` is never installed as a `BEFORE` trigger; the guard keeps the row
-/// unchanged if it ever is. In transactions that created the marker, the `INSERT` and `DELETE`
+/// Row-movement entry block of `capture()`, run after the audited table is resolved and the
+/// arguments are parsed. `capture()` is never installed as a `BEFORE` trigger; the guard keeps the
+/// row unchanged if it ever is. In transactions that created the marker, the `INSERT` and `DELETE`
 /// statement triggers of partitioned tables claim the halves their transition tables report.
 const CAPTURE_MOVE_ENTRY_TEMPLATE: &str = r"  IF TG_WHEN = 'BEFORE' THEN
     IF TG_LEVEL = 'ROW' THEN
@@ -1833,8 +1836,8 @@ const CAPTURE_MOVE_ENTRY_TEMPLATE: &str = r"  IF TG_WHEN = 'BEFORE' THEN
 __CLAIM__
   END IF;";
 
-/// Entry block of `capture_move()`, run after the parent validation and the argument parsing:
-/// the `BEFORE UPDATE` row trigger (always returns `NEW` unchanged), the `BEFORE` statement
+/// Entry block of `capture_move()`, run after the audited table is resolved and the arguments are
+/// parsed: the `BEFORE UPDATE` row trigger (always returns `NEW` unchanged), the `BEFORE` statement
 /// trigger, the two row halves, and the `AFTER UPDATE` statement trigger, which falls through to
 /// resolve the actor and record the halves.
 const MOVE_FUNCTION_ENTRY_TEMPLATE: &str = r"  IF TG_WHEN = 'BEFORE' THEN
@@ -1904,29 +1907,36 @@ BEGIN
   has_ex := false;
 
   IF TG_NARGS >= 4 THEN
-    v_schema := TG_ARGV[2];
-    v_table := TG_ARGV[3];
     v_relid := pg_catalog.pg_partition_root(TG_RELID);
-    IF v_relid IS NULL
-       OR v_relid::pg_catalog.regclass::pg_catalog.text
-          <> pg_catalog.quote_ident(v_schema) || '.' || pg_catalog.quote_ident(v_table) THEN
-      SELECT c.oid
-        INTO v_relid
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-       WHERE n.nspname = v_schema
-         AND c.relname = v_table;
-      IF v_relid IS NULL OR (
-        v_relid <> TG_RELID
-        AND NOT EXISTS (
-          SELECT 1
-            FROM pg_catalog.pg_partition_ancestors(TG_RELID) AS a(relid)
-           WHERE a.relid = v_relid
-        )
-      ) THEN
-        RAISE EXCEPTION 'auditstream.capture: trigger relation % is not a partition of %.%',
-          TG_RELID::pg_catalog.regclass, v_schema, v_table
-          USING ERRCODE = '42501';
+    IF v_relid IS NOT NULL
+       AND v_relid::pg_catalog.regclass::pg_catalog.text
+           = pg_catalog.quote_ident(TG_ARGV[2]) || '.' || pg_catalog.quote_ident(TG_ARGV[3]) THEN
+      v_schema := TG_ARGV[2];
+      v_table := TG_ARGV[3];
+    ELSIF TG_LEVEL = 'STATEMENT' THEN
+      v_schema := TG_TABLE_SCHEMA;
+      v_table := TG_TABLE_NAME;
+      v_relid := TG_RELID;
+    ELSE
+      WITH RECURSIVE chain(relid, parent) AS (
+        SELECT t.tgrelid, t.tgparentid
+          FROM pg_catalog.pg_trigger AS t
+         WHERE t.tgrelid = TG_RELID
+           AND t.tgname = TG_NAME
+        UNION ALL
+        SELECT p.tgrelid, p.tgparentid
+          FROM chain
+          JOIN pg_catalog.pg_trigger AS p ON p.oid = chain.parent
+      )
+      SELECT n.nspname, c.relname, c.oid
+        INTO v_schema, v_table, v_relid
+        FROM chain
+        JOIN pg_catalog.pg_class AS c ON c.oid = chain.relid
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+       WHERE chain.parent = 0;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'auditstream.capture: trigger % of relation % is missing from the catalog',
+          TG_NAME, TG_RELID::pg_catalog.regclass;
       END IF;
     END IF;
   ELSE
@@ -2231,8 +2241,8 @@ fn capture_function_sql(schema_q: &str) -> String {
 }
 
 /// Generates `{schema}.capture_move()`, the function of the five row-movement triggers
-/// (ADR-0011): the parent validation and argument parsing of `capture()`, then the announcement,
-/// reset, halves and recording of moves, with the same inlined actor resolution.
+/// (ADR-0011): the resolution of the audited table and the argument parsing of `capture()`, then
+/// the announcement, reset, halves and recording of moves, with the same inlined actor resolution.
 fn capture_move_function_sql(schema_q: &str, schema_lit: &str) -> String {
     let inlined_actor = render_actor_resolution_body(&ActorResolutionTargets {
         actor_var: "v_actor",
