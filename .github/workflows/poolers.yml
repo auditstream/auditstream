@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - "crates/auditstream-pg/src/**"
+      - "crates/auditstream/src/**"
+      - "crates/auditstream-testkit/src/**"
       - "crates/auditstream-pg/examples/pooler_schema.rs"
       - "bench/poolers/**"
       - ".github/workflows/poolers.yml"
@@ -95,3 +97,9 @@ jobs:
           BENCH_CLIENTS: "16"
           BENCH_SECONDS: "5"
         run: bench/poolers/run.sh
+      - name: Run the CLI through PgBouncer next to an application client
+        env:
+          ADMIN_URL: postgres://postgres:pg@127.0.0.1:5432/postgres
+          APP_URL: postgres://app_user:app@127.0.0.1:6432/postgres
+          ROUNDS: "5"
+        run: bench/poolers/search_path.sh

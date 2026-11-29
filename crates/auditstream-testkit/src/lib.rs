@@ -12,6 +12,7 @@
 //!   container per major version (`AUDITSTREAM_TEST_PG`, defaulting to
 //!   [`DEFAULT_PG_MAJOR`]).
 
+pub mod hijack;
 mod server;
 
 use std::path::PathBuf;
@@ -324,6 +325,48 @@ impl TestDb {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows)
+    }
+
+    /// Plants, in schema `public`, the objects described in [`hijack`]; each records when SQL that
+    /// resolves names through the `search_path` binds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlx`] if creating the objects fails.
+    pub async fn plant_search_path_hijacks(&self) -> Result<(), Error> {
+        self.execute_batch(&hijack::plant_sql()).await
+    }
+
+    /// Sets this database's default `search_path` (`ALTER DATABASE ... SET search_path`), as its
+    /// owner can, then reconnects [`TestDb::pool`] so that every later helper call runs in a new
+    /// session that uses it, as a migration runner or an application connecting afterwards would.
+    /// `search_path` is SQL (for example [`hijack::HOSTILE_SEARCH_PATH`]), not a quoted value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlx`] if the setting cannot be changed or the pool cannot reconnect.
+    pub async fn set_database_search_path(&mut self, search_path: &str) -> Result<(), Error> {
+        let sql = format!(
+            "ALTER DATABASE {} SET search_path = {search_path}",
+            quote_ident(&self.database_name)
+        );
+        self.pool.execute(AssertSqlSafe(sql)).await?;
+        self.pool.close().await;
+        self.pool = PgPoolOptions::new()
+            .max_connections(DEFAULT_POOL_MAX_CONNECTIONS)
+            .connect(&self.url)
+            .await?;
+        Ok(())
+    }
+
+    /// Returns what the objects planted by [`TestDb::plant_search_path_hijacks`] recorded
+    /// ([`hijack::HITS_SQL`]); empty when none of them ran.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlx`] if the query fails.
+    pub async fn search_path_hijack_hits(&self) -> Result<Vec<String>, Error> {
+        self.query_strings(hijack::HITS_SQL).await
     }
 
     /// Opens a dedicated connection with an explicit transaction and allocates a real `xid8` via

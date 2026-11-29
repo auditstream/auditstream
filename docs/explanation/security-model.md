@@ -61,6 +61,11 @@ Auditstream isolates audit storage behind a dedicated `NOLOGIN` role (`auditstre
 
 - **Hardened `SECURITY DEFINER`:** `auditstream.capture()`, `auditstream.resolve_actor()`, and `auditstream.log_event()` run as `SECURITY DEFINER`.
   Each pins `SET search_path = pg_catalog, pg_temp` and uses schema-qualified calls to prevent search-path hijacking.
+- **Pinned `search_path` in migrations and the CLI:** Every generated migration sets `search_path = pg_catalog, pg_temp` for its own statements as its first statement, inside the migration transaction, and restores the runner's `search_path` as its last.
+  When the pin is not in effect, its second statement pins `search_path` for the session and ends the session where it can (resetting `role` for the session first, so a `role` setting cannot prevent it), so a runner that sends each statement in its own transaction and ignores errors stops before any change or, when the session cannot be ended, runs the rest without one transaction but, on a direct connection, only with the pinned `search_path`.
+  Its statements therefore bind only built-in operators, functions, and catalogs, whatever objects other roles create in `public` or in schemas they put on the database's `search_path`.
+  Every query the CLI runs happens in a transaction that starts with `SET LOCAL search_path = pg_catalog, pg_temp`; the setting never stays on the session, so a transaction-mode connection pooler cannot hand it to another client or run a CLI statement without it.
+  The CLI never looks up user tables through the `search_path`: an unqualified `--table` name means `public.<name>`.
 - **Anti-forgery partition check:** As defense-in-depth at trigger execution time, explicit parent-table arguments (`TG_NARGS >= 4`) trigger a partition-ancestor check.
   `auditstream.capture()` verifies `TG_RELID` against `pg_catalog.pg_partition_ancestors(TG_RELID)` and raises `SQLSTATE 42501` if unrelated.
   An unrelated trigger cannot spoof `source = 'db'` rows attributed to another table.

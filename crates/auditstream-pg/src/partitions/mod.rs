@@ -293,7 +293,7 @@ pub async fn ensure_ahead_with_options(
     pool: &PgPool,
     options: &EnsureOptions,
 ) -> Result<EnsureReport, PartitionError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::begin_pinned(pool).await?;
 
     let lock_key = partition_lock_key(&options.schema);
     sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
@@ -444,6 +444,7 @@ pub async fn coverage(pool: &PgPool, schema: &str) -> Result<PartitionCoverage, 
     sqlx::query("SET TRANSACTION READ ONLY")
         .execute(&mut *tx)
         .await?;
+    crate::pin_search_path(&mut tx).await?;
 
     let rls = crate::rls::inspect_parent_rls_on_conn(&mut tx, schema).await?;
     if !rls.status.safe_for_catalog_probe() {
@@ -577,6 +578,7 @@ pub async fn history_stats(
     sqlx::query("SET TRANSACTION READ ONLY")
         .execute(&mut *tx)
         .await?;
+    crate::pin_search_path(&mut tx).await?;
 
     let rls = crate::rls::inspect_parent_rls_on_conn(&mut tx, schema).await?;
     if !rls.status.table_exists {

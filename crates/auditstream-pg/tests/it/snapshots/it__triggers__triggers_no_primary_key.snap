@@ -4,6 +4,31 @@ expression: "no_pk.join(\";\\n\\n\")"
 ---
 DO $$
 BEGIN
+  PERFORM pg_catalog.set_config('auditstream._search_path', pg_catalog.current_setting('search_path'), true);
+  PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
+END
+$$;
+
+DO $$
+DECLARE
+  caller_path pg_catalog.text := pg_catalog.current_setting('search_path');
+BEGIN
+  IF NOT pg_catalog.texteq(pg_catalog.replace(caller_path, ' ', ''), 'pg_catalog,pg_temp') THEN
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', false);
+    RAISE WARNING 'Auditstream setup is not running in one transaction: search_path was %, not pg_catalog, pg_temp; this session now uses pg_catalog, pg_temp and is being ended before any change', caller_path
+      USING HINT = 'Run the generated statements in one transaction, for example with psql -1 -v ON_ERROR_STOP=1, Prisma Migrate or Drizzle''s migrator.';
+    BEGIN
+      PERFORM pg_catalog.set_config('role', 'none', false);
+      PERFORM pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid());
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'Auditstream could not end this session (%); its search_path stays pg_catalog, pg_temp, so the remaining statements run without the transaction but with the pinned search_path', SQLERRM;
+    END;
+  END IF;
+END
+$$;
+
+DO $$
+BEGIN
   PERFORM pg_catalog.set_config('auditstream._migration_tx', 'on', true);
 END
 $$;
@@ -88,7 +113,7 @@ BEGIN
        AND p.proname IN ('resolve_actor', 'capture')
        AND p.prokind = 'f'
        AND p.pronargs = 0
-       AND p.proowner <> 'auditstream_owner'::pg_catalog.regrole
+       AND p.proowner OPERATOR(pg_catalog.<>) 'auditstream_owner'::pg_catalog.regrole::pg_catalog.oid
   ) INTO need_reconcile;
 
   IF NOT need_reconcile THEN
@@ -124,7 +149,7 @@ BEGIN
          AND p.proname = fn_name
          AND p.prokind = 'f'
          AND p.pronargs = 0
-         AND p.proowner <> 'auditstream_owner'::pg_catalog.regrole
+         AND p.proowner OPERATOR(pg_catalog.<>) 'auditstream_owner'::pg_catalog.regrole::pg_catalog.oid
     ) THEN
       EXECUTE pg_catalog.format('ALTER FUNCTION %I.%I() OWNER TO %I', 'auditstream', fn_name, 'auditstream_owner');
     END IF;
@@ -1194,5 +1219,11 @@ BEGIN
   IF grantor_role IS NOT NULL AND grantor_role <> '' THEN
     PERFORM pg_catalog.set_config('auditstream._triggers_granted_self_grantor', '', true);
   END IF;
+END
+$$;
+
+DO $$
+BEGIN
+  PERFORM pg_catalog.set_config('search_path', pg_catalog.current_setting('auditstream._search_path'), true);
 END
 $$

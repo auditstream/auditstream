@@ -3,14 +3,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use auditstream_pg::ddl::{DEFAULT_SCHEMA, DdlOptions, quote_ident};
+use auditstream_pg::ddl::{DEFAULT_SCHEMA, DdlOptions, quote_ident, quote_literal};
 use auditstream_pg::migrations::drizzle::STATEMENT_BREAKPOINT;
 use auditstream_pg::migrations::{
     self, DrizzleLayout, MigrationFormat, MigrationOptions, PreviewOutcome, WriteOutcome,
 };
 use auditstream_pg::triggers::TableTriggerSpec;
 use auditstream_pg::verify;
-use auditstream_testkit::TestDb;
+use auditstream_testkit::{TestDb, hijack};
 use sqlx::postgres::PgConnection;
 use sqlx::{AssertSqlSafe, Connection, Executor};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
@@ -115,7 +115,21 @@ async fn autocommit_migrations_fail_before_ddl_even_with_configured_lock_timeout
         panic!("expected new prisma migration");
     };
 
+    // An autocommit runner loses the pinned search_path after the first statement; the second
+    // statement ends the session before anything changes.
+    let mut unpinned = PgConnection::connect(db.url()).await.expect("connect");
+    let err = execute_drizzle_chunks(&mut unpinned, &drizzle_sql)
+        .await
+        .expect_err("stop autocommit Drizzle migration at the pin check");
+    assert!(err.to_string().contains("terminating connection"), "{err}");
+    drop(unpinned);
+
+    // A session that pinned its own search_path passes the pin check; the transaction guard
+    // still rejects autocommit runners before any DDL.
     let mut conn = PgConnection::connect(db.url()).await.expect("connect");
+    conn.execute("SET search_path = pg_catalog, pg_temp")
+        .await
+        .expect("pin the session's search_path");
     conn.execute("SET lock_timeout = 0")
         .await
         .expect("clear timeout");
@@ -134,6 +148,10 @@ async fn autocommit_migrations_fail_before_ddl_even_with_configured_lock_timeout
     .await
     .expect("configure migration database");
     let mut configured = PgConnection::connect(db.url()).await.expect("reconnect");
+    configured
+        .execute("SET search_path = pg_catalog, pg_temp")
+        .await
+        .expect("pin the session's search_path");
 
     let drizzle_err = execute_drizzle_chunks(&mut configured, &drizzle_sql)
         .await
@@ -143,18 +161,21 @@ async fn autocommit_migrations_fail_before_ddl_even_with_configured_lock_timeout
         "{drizzle_err}"
     );
 
-    // Simulate `psql -f` executing the first two Prisma statements as separate autocommit queries.
+    // Simulate `psql -f` executing the first Prisma statements as separate autocommit queries
+    // (pin `search_path`, check the pin, set the transaction marker).
     let prisma_stmts: Vec<&str> = prisma_sql.split(";\n\n").collect();
     assert!(
-        prisma_stmts.len() >= 3,
+        prisma_stmts.len() >= 5,
         "expected Prisma statements separated by blank lines"
     );
-    configured
-        .execute(AssertSqlSafe(prisma_stmts[0]))
-        .await
-        .expect("first Prisma statement sets transaction marker");
+    for stmt in &prisma_stmts[..3] {
+        configured
+            .execute(AssertSqlSafe(*stmt))
+            .await
+            .expect("first Prisma statements pin search_path and set the transaction marker");
+    }
     let prisma_err = configured
-        .execute(AssertSqlSafe(prisma_stmts[1]))
+        .execute(AssertSqlSafe(prisma_stmts[3]))
         .await
         .expect_err("second Prisma statement must reject autocommit execution");
     assert!(
@@ -212,6 +233,577 @@ async fn transactional_drizzle_run_keeps_its_lock_timeout_for_later_migrations()
             .expect("read timeout");
     assert_eq!(next_migration_timeout, "0");
     run.commit().await.expect("commit Drizzle run");
+}
+
+/// Applies `sql` as a transactional runner for `format` does, then returns the `search_path`
+/// that a statement after the migration's last statement, in the same transaction, sees.
+async fn apply_and_probe_search_path(
+    conn: &mut PgConnection,
+    format: MigrationFormat,
+    sql: &str,
+) -> String {
+    const PROBE: &str = "SELECT pg_catalog.set_config('auditstream_test.after', \
+                         pg_catalog.current_setting('search_path'), false);";
+    match format {
+        MigrationFormat::Drizzle => {
+            let mut run = conn.begin().await.expect("begin Drizzle run");
+            execute_drizzle_chunks(&mut run, sql)
+                .await
+                .expect("apply Drizzle migration");
+            run.execute(PROBE).await.expect("probe search_path");
+            run.commit().await.expect("commit Drizzle run");
+        }
+        // Prisma sends the file as one script, which PostgreSQL runs as one implicit transaction.
+        MigrationFormat::Prisma => {
+            sqlx::raw_sql(AssertSqlSafe(format!("{sql}\n{PROBE}")))
+                .execute(&mut *conn)
+                .await
+                .expect("apply Prisma migration");
+        }
+        MigrationFormat::Sql => {
+            let body = sql
+                .trim_end()
+                .strip_suffix("COMMIT;")
+                .expect("plain SQL migration ends with COMMIT");
+            sqlx::raw_sql(AssertSqlSafe(format!("{body}{PROBE}\nCOMMIT;")))
+                .execute(&mut *conn)
+                .await
+                .expect("apply SQL migration");
+        }
+    }
+    sqlx::query_scalar("SELECT pg_catalog.current_setting('auditstream_test.after')")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("read probed search_path")
+}
+
+/// Lists the relations and functions in the audit schema and every non-internal trigger, as text
+/// rendered under a pinned `search_path` so it does not depend on the session's.
+async fn audit_object_inventory(conn: &mut PgConnection) -> Vec<String> {
+    let mut tx = conn.begin().await.expect("begin inventory");
+    tx.execute("SET LOCAL search_path = pg_catalog, pg_temp")
+        .await
+        .expect("pin inventory search_path");
+    let rows = sqlx::query_scalar(
+        "SELECT 'relation ' || c.relname || ' ' || c.relkind::text \
+           FROM pg_class c WHERE c.relnamespace = 'auditstream'::regnamespace \
+         UNION ALL \
+         SELECT 'function ' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) \
+                || ') ' || md5(p.prosrc) || ' ' || coalesce(array_to_string(p.proconfig, ','), '') \
+                || ' ' || p.prosecdef::text \
+           FROM pg_proc p WHERE p.pronamespace = 'auditstream'::regnamespace \
+         UNION ALL \
+         SELECT 'trigger ' || pg_get_triggerdef(t.oid) || ' ' || t.tgenabled::text \
+           FROM pg_trigger t WHERE NOT t.tgisinternal \
+         ORDER BY 1",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .expect("read inventory");
+    tx.rollback().await.expect("end inventory");
+    rows
+}
+
+/// A database owner can plant operators, functions and catalog look-alikes in `public`, and put
+/// `public` ahead of `pg_catalog` for every new session (`ALTER DATABASE ... SET search_path`).
+/// Each generated migration pins `search_path` for its own statements: a superuser applying it
+/// binds no planted object, it creates the same objects as without the planted ones,
+/// verification is clean, the application's writes are captured, and the runner's next statement
+/// in the same transaction sees the runner's `search_path` again.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn generated_migrations_bind_no_planted_object_under_a_hostile_search_path() {
+    const TABLES: &str = "CREATE TABLE public.invoice (id int PRIMARY KEY, status text, password_hash text); \
+                          CREATE TABLE public.line_item (id int PRIMARY KEY, invoice_id int, qty int); \
+                          CREATE TABLE public.orders (id int NOT NULL, region text NOT NULL, total int, \
+                            PRIMARY KEY (id, region)) PARTITION BY LIST (region); \
+                          CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu'); \
+                          CREATE TABLE public.orders_us PARTITION OF public.orders FOR VALUES IN ('us');";
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let mut tables = fixture_tables();
+    tables.push(
+        TableTriggerSpec::new(
+            "public",
+            "orders",
+            vec!["id".to_owned(), "region".to_owned()],
+            Vec::new(),
+        )
+        .partitioned(),
+    );
+
+    for (label, format, layout) in [
+        ("prisma", MigrationFormat::Prisma, None),
+        (
+            "drizzle045",
+            MigrationFormat::Drizzle,
+            Some(DrizzleLayout::V045),
+        ),
+        (
+            "drizzle1x",
+            MigrationFormat::Drizzle,
+            Some(DrizzleLayout::V1),
+        ),
+        ("sql", MigrationFormat::Sql, None),
+    ] {
+        let dir = ScratchDir::new(&format!("hostile_{label}"));
+        let mut opts = MigrationOptions::new(
+            format,
+            dir.path(),
+            fixed_time(),
+            DdlOptions::default(),
+            tables.clone(),
+        );
+        if let Some(l) = layout {
+            opts = opts.with_drizzle_layout(l);
+        }
+        let WriteOutcome::Written { files, .. } = migrations::write(&opts).expect("write") else {
+            panic!("{label}: expected a new migration");
+        };
+        let sql = fs::read_to_string(&files[0]).expect("read migration");
+
+        // Control: the same migration under the default search_path, with nothing planted.
+        let control = TestDb::new().await.expect("create control TestDb");
+        control.execute_batch(TABLES).await.expect("control tables");
+        let mut control_conn = PgConnection::connect(control.url())
+            .await
+            .expect("connect control");
+        apply_and_probe_search_path(&mut control_conn, format, &sql).await;
+        let expected_objects = audit_object_inventory(&mut control_conn).await;
+        control_conn.close().await.expect("close control");
+        let control_pool = control.pool();
+
+        // Objects planted in `public` under the default search_path bind where their argument
+        // types match better than the built-in ones; with the database's search_path putting
+        // `public` first, every planted object does.
+        for hostile in [false, true] {
+            let label = format!("{label}/{}", if hostile { "hostile" } else { "default" });
+            let mut db = TestDb::new().await.expect("create TestDb");
+            db.execute_batch(TABLES).await.expect("create tables");
+            db.plant_search_path_hijacks()
+                .await
+                .expect("plant search_path hijacks");
+            if hostile {
+                db.set_database_search_path(hijack::HOSTILE_SEARCH_PATH)
+                    .await
+                    .expect("set hostile database search_path");
+            }
+
+            let mut runner = PgConnection::connect(db.url())
+                .await
+                .expect("connect runner");
+            let runner_path: String =
+                sqlx::query_scalar("SELECT pg_catalog.current_setting('search_path')")
+                    .fetch_one(&mut runner)
+                    .await
+                    .expect("read runner search_path");
+            if hostile {
+                assert_eq!(runner_path, hijack::HOSTILE_SEARCH_PATH, "{label}");
+            }
+
+            let after = apply_and_probe_search_path(&mut runner, format, &sql).await;
+            assert_eq!(
+                db.search_path_hijack_hits().await.expect("hits"),
+                Vec::<String>::new(),
+                "{label}: applying the migration ran planted objects"
+            );
+            assert_eq!(
+                after, runner_path,
+                "{label}: later statements in the runner's transaction must see its search_path"
+            );
+            assert_eq!(
+                audit_object_inventory(&mut runner).await,
+                expected_objects,
+                "{label}: objects created next to the planted ones"
+            );
+            runner.close().await.expect("close runner");
+
+            // Verification and capture listing through sessions that use the database's search_path.
+            let report = verify::check(db.pool(), &tables).await.expect("verify");
+            assert!(!report.has_errors(), "{label}: {:?}", report.findings);
+            assert_eq!(
+                report,
+                verify::check(control_pool, &tables)
+                    .await
+                    .expect("verify control"),
+                "{label}: findings next to the planted objects"
+            );
+            let installed = verify::installed_captures(db.pool(), DEFAULT_SCHEMA)
+                .await
+                .expect("installed captures");
+            assert_eq!(installed.len(), 3, "{label}: {installed:?}");
+
+            // The application writes with its own (here, the database's) search_path.
+            db.execute(
+                "INSERT INTO invoice VALUES (1, 'open', 'secret') \
+                 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzEifQ'*/",
+            )
+            .await
+            .expect("insert invoice");
+            db.execute("INSERT INTO line_item VALUES (10, 1, 2)")
+                .await
+                .expect("insert line_item");
+            // The application's own operators are its business; it qualifies them here so that
+            // any hit below comes from Auditstream's triggers.
+            db.execute("INSERT INTO orders VALUES (5, 'eu', 7)")
+                .await
+                .expect("insert orders");
+            db.execute("UPDATE orders SET total = 8 WHERE id OPERATOR(pg_catalog.=) 5")
+                .await
+                .expect("update orders");
+            let captured = db
+                .query_strings(
+                    "SELECT c.schema_name OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) c.table_name \
+                            OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) c.op \
+                            OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) c.after::pg_catalog.text \
+                       FROM auditstream.changes c ORDER BY 1",
+                )
+                .await
+                .expect("read captured rows");
+            assert_eq!(
+                captured,
+                vec![
+                    r#"public.invoice INSERT {"id": 1, "status": "open"}"#.to_owned(),
+                    r#"public.line_item INSERT {"id": 10, "qty": 2, "invoice_id": 1}"#.to_owned(),
+                    r#"public.orders INSERT {"id": 5, "total": 7, "region": "eu"}"#.to_owned(),
+                    r#"public.orders UPDATE {"id": 5, "total": 8, "region": "eu"}"#.to_owned(),
+                ],
+                "{label}"
+            );
+            assert_eq!(
+                db.search_path_hijack_hits().await.expect("hits"),
+                Vec::<String>::new(),
+                "{label}: verification or capture ran planted objects"
+            );
+        }
+    }
+}
+
+/// A runner that sends each generated statement on its own and does not stop on errors (for
+/// example `psql -f` without `-1` or `ON_ERROR_STOP` on a Prisma or Drizzle file) loses the pinned
+/// `search_path` after the first statement. The second statement then ends the session before
+/// anything changes, so no planted object binds and nothing is installed. A session that pinned
+/// its own `search_path` passes that check.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn runners_that_ignore_errors_stop_at_the_pin_check_before_any_change() {
+    const TABLES: &str = "CREATE TABLE public.invoice (id int PRIMARY KEY, status text, password_hash text); \
+                          CREATE TABLE public.line_item (id int PRIMARY KEY, invoice_id int, qty int);";
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let dir = ScratchDir::new("loose_runners");
+    let preview_sql = |format| {
+        let options = MigrationOptions::new(
+            format,
+            dir.path(),
+            fixed_time(),
+            DdlOptions::default(),
+            fixture_tables(),
+        );
+        let PreviewOutcome::Sql { sql, .. } = migrations::preview(&options).expect("preview")
+        else {
+            panic!("expected a new migration");
+        };
+        sql
+    };
+    let prisma_sql = preview_sql(MigrationFormat::Prisma);
+    let drizzle_sql = preview_sql(MigrationFormat::Drizzle);
+    let sequences: Vec<(&str, Vec<String>)> = vec![
+        (
+            "prisma",
+            prisma_sql.split(";\n\n").map(str::to_owned).collect(),
+        ),
+        (
+            "drizzle",
+            drizzle_sql
+                .split(STATEMENT_BREAKPOINT)
+                .map(str::to_owned)
+                .collect(),
+        ),
+        (
+            "install_statements",
+            migrations::install_statements(&DdlOptions::default(), &fixture_tables())
+                .expect("install statements"),
+        ),
+    ];
+
+    for (label, stmts) in sequences {
+        let mut db = TestDb::new().await.expect("create TestDb");
+        db.execute_batch(TABLES).await.expect("create tables");
+        db.plant_search_path_hijacks()
+            .await
+            .expect("plant search_path hijacks");
+        db.set_database_search_path(hijack::HOSTILE_SEARCH_PATH)
+            .await
+            .expect("set hostile database search_path");
+
+        let mut runner = PgConnection::connect(db.url())
+            .await
+            .expect("connect runner");
+        let mut outcomes = Vec::with_capacity(stmts.len());
+        for stmt in &stmts {
+            outcomes.push(
+                runner
+                    .execute(AssertSqlSafe(stmt.clone()))
+                    .await
+                    .map(|_| ()),
+            );
+        }
+        assert!(outcomes[0].is_ok(), "{label}: {:?}", outcomes[0]);
+        let stop = outcomes[1]
+            .as_ref()
+            .expect_err("the pin check must end the session");
+        assert!(
+            stop.to_string().contains("terminating connection"),
+            "{label}: {stop}"
+        );
+        assert!(
+            outcomes[2..].iter().all(Result::is_err),
+            "{label}: statements ran after the pin check"
+        );
+        assert_eq!(
+            db.search_path_hijack_hits().await.expect("hits"),
+            Vec::<String>::new(),
+            "{label}: planted objects ran"
+        );
+        assert_eq!(
+            db.query_strings(
+                "SELECT COALESCE(pg_catalog.to_regnamespace('auditstream')::pg_catalog.text, 'none')"
+            )
+            .await
+            .expect("look up the audit schema"),
+            ["none"],
+            "{label}: the audit schema was created"
+        );
+
+        let mut pinned = PgConnection::connect(db.url())
+            .await
+            .expect("connect pinned runner");
+        pinned
+            .execute("SET search_path = pg_catalog, pg_temp")
+            .await
+            .expect("pin the session's search_path");
+        for stmt in &stmts[..2] {
+            pinned
+                .execute(AssertSqlSafe(stmt.clone()))
+                .await
+                .unwrap_or_else(|err| panic!("{label}: a pinned session passes the check: {err}"));
+        }
+        assert_eq!(
+            db.search_path_hijack_hits().await.expect("hits"),
+            Vec::<String>::new(),
+            "{label}: planted objects ran"
+        );
+    }
+}
+
+/// Without the pin, the check itself runs under the caller's `search_path`, so it must not resolve
+/// type names through it either: a planted domain `public.text` whose `CHECK` rejects the
+/// `search_path` value would fail the check before it ends or pins the session, and a runner that
+/// ignores errors would run the remaining statements unpinned.
+#[tokio::test]
+async fn a_planted_type_cannot_skip_the_pin_check() {
+    const TABLES: &str = "CREATE TABLE public.invoice (id int PRIMARY KEY, status text, password_hash text); \
+                          CREATE TABLE public.line_item (id int PRIMARY KEY, invoice_id int, qty int);";
+    const PLANTED_TYPE: &str = "CREATE FUNCTION public.reject_path(v pg_catalog.text) RETURNS boolean \
+                                LANGUAGE sql AS $f$ SELECT pg_catalog.strpos(v, 'pg_catalog') OPERATOR(pg_catalog.=) 0 $f$; \
+                                CREATE DOMAIN public.text AS pg_catalog.text CHECK (public.reject_path(VALUE));";
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let dir = ScratchDir::new("planted_type");
+    for format in [MigrationFormat::Prisma, MigrationFormat::Drizzle] {
+        let label = format!("{format:?}");
+        let options = MigrationOptions::new(
+            format,
+            dir.path(),
+            fixed_time(),
+            DdlOptions::default(),
+            fixture_tables(),
+        );
+        let PreviewOutcome::Sql { sql, .. } = migrations::preview(&options).expect("preview")
+        else {
+            panic!("expected a new migration");
+        };
+        let separator = match format {
+            MigrationFormat::Drizzle => STATEMENT_BREAKPOINT,
+            _ => ";\n\n",
+        };
+
+        let mut db = TestDb::new().await.expect("create TestDb");
+        db.execute_batch(TABLES).await.expect("create tables");
+        db.plant_search_path_hijacks()
+            .await
+            .expect("plant search_path hijacks");
+        db.execute_batch(PLANTED_TYPE).await.expect("plant a type");
+        db.set_database_search_path(hijack::HOSTILE_SEARCH_PATH)
+            .await
+            .expect("set hostile database search_path");
+
+        let mut runner = PgConnection::connect(db.url())
+            .await
+            .expect("connect runner");
+        let mut outcomes = Vec::new();
+        for stmt in sql.split(separator) {
+            outcomes.push(runner.execute(AssertSqlSafe(stmt)).await.map(|_| ()));
+        }
+        assert_eq!(
+            db.search_path_hijack_hits().await.expect("hits"),
+            Vec::<String>::new(),
+            "{label}: planted objects ran"
+        );
+        let stop = outcomes[1]
+            .as_ref()
+            .expect_err("the pin check must end the session");
+        assert!(
+            stop.to_string().contains("terminating connection"),
+            "{label}: {stop}"
+        );
+        assert!(
+            outcomes[2..].iter().all(Result::is_err),
+            "{label}: statements ran after the pin check"
+        );
+    }
+}
+
+/// When the pin check cannot end the session (`EXECUTE` on `pg_terminate_backend` revoked from
+/// `PUBLIC`, with a non-superuser runner), it leaves the session pinned, so a runner that ignores
+/// errors runs the remaining statements (outside one transaction) without binding any planted
+/// object.
+#[tokio::test]
+async fn runners_that_ignore_errors_stay_pinned_when_ending_the_session_is_not_permitted() {
+    assert_loose_runner_stays_pinned("revoked_terminate").await;
+}
+
+/// The database owner's `ALTER DATABASE ... SET role` makes a superuser runner's `current_user`
+/// a role that may not end a superuser's session. The pin check still ends the session: through
+/// a transaction-mode pooler, the remaining statements of a runner that ignores errors would
+/// otherwise run on other server sessions, which are not pinned, and the statements that reset
+/// the role would run planted objects as the superuser.
+#[tokio::test]
+async fn runners_that_ignore_errors_are_disconnected_under_a_database_role_setting() {
+    assert_loose_runner_stays_pinned("database_role").await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn assert_loose_runner_stays_pinned(trigger: &str) {
+    const TABLES: &str = "CREATE TABLE public.invoice (id int PRIMARY KEY, status text, password_hash text); \
+                          CREATE TABLE public.line_item (id int PRIMARY KEY, invoice_id int, qty int);";
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let dir = ScratchDir::new("unended_sessions");
+    let options = MigrationOptions::new(
+        MigrationFormat::Prisma,
+        dir.path(),
+        fixed_time(),
+        DdlOptions::default(),
+        fixture_tables(),
+    );
+    let PreviewOutcome::Sql { sql, .. } = migrations::preview(&options).expect("preview") else {
+        panic!("expected a new migration");
+    };
+    let stmts: Vec<&str> = sql.split(";\n\n").collect();
+
+    {
+        let mut db = TestDb::new().await.expect("create TestDb");
+        db.execute_batch(TABLES).await.expect("create tables");
+        db.plant_search_path_hijacks()
+            .await
+            .expect("plant search_path hijacks");
+        // Before the role setting: once it is set, new sessions of the pool run as that role.
+        db.set_database_search_path(hijack::HOSTILE_SEARCH_PATH)
+            .await
+            .expect("set hostile database search_path");
+        let role = format!("s1_{trigger}_{}", Uuid::new_v4().simple());
+        let password = Uuid::new_v4().simple().to_string();
+        db.track_role(role.clone());
+        db.execute(&format!(
+            "CREATE ROLE {} LOGIN PASSWORD '{password}'",
+            quote_ident(&role)
+        ))
+        .await
+        .expect("create role");
+        let runner_url = if trigger == "revoked_terminate" {
+            db.execute(
+                "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_terminate_backend(integer, bigint) FROM PUBLIC",
+            )
+            .await
+            .expect("revoke pg_terminate_backend");
+            app_role_url(&db, &role, &password)
+        } else {
+            db.execute(&format!(
+                "ALTER DATABASE {} SET role = {}",
+                quote_ident(db.database_name()),
+                quote_ident(&role)
+            ))
+            .await
+            .expect("set the database role");
+            db.url().to_owned()
+        };
+
+        let mut runner = PgConnection::connect(&runner_url)
+            .await
+            .expect("connect runner");
+        let mut outcomes = Vec::with_capacity(stmts.len());
+        for stmt in &stmts {
+            outcomes.push(runner.execute(AssertSqlSafe(*stmt)).await.map(|_| ()));
+        }
+        if trigger == "database_role" {
+            let code = outcomes[1]
+                .as_ref()
+                .err()
+                .and_then(sqlx::Error::as_database_error)
+                .and_then(sqlx::error::DatabaseError::code)
+                .map(std::borrow::Cow::into_owned);
+            assert_eq!(
+                code.as_deref(),
+                Some("57P01"),
+                "{trigger}: the pin check must end the session: {:?}",
+                outcomes[1]
+            );
+            assert!(
+                outcomes[2..].iter().all(Result::is_err),
+                "{trigger}: statements ran after the session was ended"
+            );
+            assert_eq!(
+                db.search_path_hijack_hits().await.expect("hits"),
+                Vec::<String>::new(),
+                "{trigger}: planted objects ran"
+            );
+            assert_eq!(
+                db.query_strings(
+                    "SELECT pg_catalog.count(*)::pg_catalog.text FROM pg_catalog.pg_namespace n \
+                      WHERE n.nspname OPERATOR(pg_catalog.=) 'auditstream'"
+                )
+                .await
+                .expect("read the audit schema"),
+                ["0"],
+                "{trigger}: the migration installed something"
+            );
+            return;
+        }
+        assert!(
+            outcomes[1].is_ok(),
+            "{trigger}: the pin check must catch the failure to end the session: {:?}",
+            outcomes[1]
+        );
+        let path: String = sqlx::query_scalar("SELECT pg_catalog.current_setting('search_path')")
+            .fetch_one(&mut runner)
+            .await
+            .expect("read the runner's search_path");
+        assert_eq!(path, "pg_catalog, pg_temp", "{trigger}");
+        assert_eq!(
+            db.search_path_hijack_hits().await.expect("hits"),
+            Vec::<String>::new(),
+            "{trigger}: planted objects ran"
+        );
+        assert_eq!(
+            db.query_strings(&format!(
+                "SELECT r.rolsuper::pg_catalog.text FROM pg_catalog.pg_roles r \
+                  WHERE r.rolname OPERATOR(pg_catalog.=) {}",
+                quote_literal(&role)
+            ))
+            .await
+            .expect("read the role"),
+            ["false"],
+            "{trigger}: the role became a superuser"
+        );
+    }
 }
 
 /// Prisma's schema engine sends each migration file as one script, then records the outcome
@@ -1555,11 +2147,17 @@ async fn install_statements_and_render_install_sql_install_clean_schema_and_reje
         .expect("create fixture tables");
 
     let mut conn = PgConnection::connect(db_stmt.url()).await.expect("connect");
-    conn.execute(AssertSqlSafe(stmts[0].clone()))
+    // A session that pinned its own search_path passes the pin check (the second statement).
+    conn.execute("SET search_path = pg_catalog, pg_temp")
         .await
-        .expect("first statement sets transaction marker");
+        .expect("pin the session's search_path");
+    for stmt in &stmts[..3] {
+        conn.execute(AssertSqlSafe(stmt.clone()))
+            .await
+            .expect("first statements pin search_path, check it and set the transaction marker");
+    }
     let err = conn
-        .execute(AssertSqlSafe(stmts[1].clone()))
+        .execute(AssertSqlSafe(stmts[3].clone()))
         .await
         .expect_err("second statement must reject autocommit execution");
     assert!(err.to_string().contains("single transaction"), "{err}");

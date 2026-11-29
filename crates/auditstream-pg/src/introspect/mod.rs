@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use sqlx::postgres::PgConnection;
 use sqlx::{FromRow, PgPool};
 use thiserror::Error;
 
@@ -141,6 +142,7 @@ pub async fn user_schemas(
     pool: &PgPool,
     options: &IntrospectOptions,
 ) -> Result<Vec<String>, IntrospectError> {
+    let mut tx = crate::begin_pinned(pool).await?;
     let mut schemas: Vec<String> = sqlx::query_scalar(
         "SELECT n.nspname \
            FROM pg_catalog.pg_namespace n \
@@ -152,8 +154,9 @@ pub async fn user_schemas(
           ORDER BY n.nspname ASC",
     )
     .bind(&options.audit_schema)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     schemas.sort();
     Ok(schemas)
@@ -194,10 +197,14 @@ pub async fn tables_with_options(
     }
 
     let requested: Vec<String> = schemas.iter().map(|s| (*s).to_owned()).collect();
-    validate_schemas(pool, schemas, &requested).await?;
+    // One transaction for every catalog query, so the pinned `search_path` covers them all and
+    // they read the same catalog state.
+    let mut tx = crate::begin_pinned(pool).await?;
+    validate_schemas(&mut tx, schemas, &requested).await?;
 
-    let table_rows = fetch_table_rows(pool, &requested, &options.audit_schema).await?;
+    let table_rows = fetch_table_rows(&mut tx, &requested, &options.audit_schema).await?;
     if table_rows.is_empty() {
+        tx.commit().await?;
         return Ok(Vec::new());
     }
 
@@ -208,9 +215,10 @@ pub async fn tables_with_options(
         .map(|r| r.oid)
         .collect();
 
-    let column_rows = fetch_column_rows(pool, &table_oids).await?;
-    let pk_rows = fetch_pk_rows(pool, &table_oids).await?;
-    let partition_rows = fetch_partition_rows(pool, &partitioned_oids).await?;
+    let column_rows = fetch_column_rows(&mut tx, &table_oids).await?;
+    let pk_rows = fetch_pk_rows(&mut tx, &table_oids).await?;
+    let partition_rows = fetch_partition_rows(&mut tx, &partitioned_oids).await?;
+    tx.commit().await?;
 
     Ok(assemble_tables(
         table_rows,
@@ -221,7 +229,7 @@ pub async fn tables_with_options(
 }
 
 async fn validate_schemas(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     schemas: &[&str],
     requested: &[String],
 ) -> Result<(), IntrospectError> {
@@ -231,7 +239,7 @@ async fn validate_schemas(
           WHERE nspname = ANY($1)",
     )
     .bind(requested)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
 
     let existing_set: HashSet<&str> = existing.iter().map(String::as_str).collect();
@@ -246,7 +254,7 @@ async fn validate_schemas(
 }
 
 async fn fetch_table_rows(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     requested: &[String],
     audit_schema: &str,
 ) -> Result<Vec<TableRow>, sqlx::Error> {
@@ -279,12 +287,12 @@ async fn fetch_table_rows(
     )
     .bind(requested)
     .bind(audit_schema)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
 }
 
 async fn fetch_column_rows(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     table_oids: &[i64],
 ) -> Result<Vec<ColumnRow>, sqlx::Error> {
     sqlx::query_as(
@@ -302,11 +310,14 @@ async fn fetch_column_rows(
          ORDER BY a.attrelid ASC, a.attnum ASC",
     )
     .bind(table_oids)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
 }
 
-async fn fetch_pk_rows(pool: &PgPool, table_oids: &[i64]) -> Result<Vec<PkRow>, sqlx::Error> {
+async fn fetch_pk_rows(
+    conn: &mut PgConnection,
+    table_oids: &[i64],
+) -> Result<Vec<PkRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT \
            con.conrelid::bigint AS table_oid, \
@@ -320,12 +331,12 @@ async fn fetch_pk_rows(pool: &PgPool, table_oids: &[i64]) -> Result<Vec<PkRow>, 
          ORDER BY con.conrelid ASC, u.ord ASC",
     )
     .bind(table_oids)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
 }
 
 async fn fetch_partition_rows(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     partitioned_oids: &[i64],
 ) -> Result<Vec<PartitionRow>, sqlx::Error> {
     if partitioned_oids.is_empty() {
@@ -354,7 +365,7 @@ async fn fetch_partition_rows(
          ORDER BY n.nspname ASC, c.relname ASC",
     )
     .bind(partitioned_oids)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
 }
 

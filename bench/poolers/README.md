@@ -5,6 +5,13 @@ Runs Auditstream's engine-generated capture SQL (`D2` + `D3`) through a connecti
 1. **SQL capture & tamper suite (`T1`–`T9`)** as `app_user` through the pooler (17 expected rows matching `expected_capture.txt`, and exactly 3 `permission denied` tamper denials).
 2. **`pgbench` protocol matrix** with 16 clients over a smaller server pool (`default_pool_size = 4`, `max_prepared_statements = 200`) across `-M simple`, `-M extended`, and `-M prepared`, for both SQL comments and transaction-local `set_config` (0 failed transactions, 1 history row per transaction with the exact expected `actor_source`).
 3. **Actor leak test**: interleaves `set_config` transactions on `up_t` with actor-less writes on `up_plain` sharing the same pooled server connections, asserting zero actor bleed into `up_plain` and 100% `set_config` attribution on `up_t`.
+4. **CLI `search_path` isolation** (`search_path.sh`): runs `auditstream` `init`, `status`, `verify`, `history` and `export` through the pooler while an application client queries an unqualified table and reads `SHOW search_path`, in a database whose owner planted look-alike operators, functions and catalogs in `public` and set `search_path = public, pg_catalog`. Passes when the client sees no error and never sees `pg_catalog, pg_temp`, every CLI run exits `0` or `1`, and no planted object runs. With `MIGRATE_URL` (a role that may apply migrations, through the pooler), it also applies a generated migration that fails partway and then the full migration during the loop. Run it after `run.sh` (it uses `app_user`):
+
+   ```sh
+   ADMIN_URL=postgres://postgres:pg@127.0.0.1:5432/postgres \
+   APP_URL=postgres://app_user:app@127.0.0.1:6432/postgres \
+   bench/poolers/search_path.sh
+   ```
 
 ## Local run (PostgreSQL + PgBouncer 1.26)
 
