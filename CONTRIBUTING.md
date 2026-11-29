@@ -39,7 +39,7 @@ AI tools are welcome under the rules in [AI usage policy](docs/handbook/ai-polic
 
 See [Workflow: Review and merge](docs/handbook/workflow.md#review-and-merge):
 
-- Every pull request requires at least one human approval, green CI and resolved review conversations.
+- Every pull request requires green CI and resolved review conversations, and is read and merged by a maintainer. A second approval is not required while the project has one active maintainer.
 - Changes to `spec/` and `.github/workflows/` require one maintainer, who may be the author of the pull request.
 - Pull requests are squash-merged only, and branches are deleted after merge. Nobody approves their own pull request.
 
