@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-11-24
-decision-makers: Gabriel Lobo, Cleisson
+decision-makers: Auditstream maintainers
 ---
 
 # Hexagonal Cargo workspace with port traits

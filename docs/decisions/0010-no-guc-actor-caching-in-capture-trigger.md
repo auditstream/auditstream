@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-11-27
-decision-makers: Gabriel Lobo, Cleisson
+decision-makers: Auditstream maintainers
 ---
 
 # Do not use GUC-based actor caching or statement-level `AFTER UPDATE` in `auditstream.capture()`
