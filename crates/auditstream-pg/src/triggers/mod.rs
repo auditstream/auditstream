@@ -1493,7 +1493,7 @@ IF v_mv_lst = 'o' THEN
                   pg_catalog.count(*) FILTER (WHERE u.tid IS NULL) OVER (PARTITION BY u.img, u.rn) AS hit
              FROM (
                SELECT NULL::tid AS tid, s.img, pg_catalog.row_number() OVER (PARTITION BY s.img) AS rn
-                 FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS img FROM new_rows AS r) AS s
+                 FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r.*) - ex_cols ELSE pg_catalog.to_jsonb(r.*) END AS img FROM new_rows AS r) AS s
                UNION ALL
                SELECT x.ctid, x.image, pg_catalog.row_number() OVER (PARTITION BY x.image ORDER BY x.seq)
                  FROM pg_temp.auditstream_move AS x
@@ -1524,7 +1524,7 @@ IF v_mv_lst = 'o' THEN
                   pg_catalog.count(*) FILTER (WHERE u.tid IS NULL) OVER (PARTITION BY u.img, u.rn) AS hit
              FROM (
                SELECT NULL::tid AS tid, s.img, pg_catalog.row_number() OVER (PARTITION BY s.img) AS rn
-                 FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS img FROM old_rows AS r) AS s
+                 FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r.*) - ex_cols ELSE pg_catalog.to_jsonb(r.*) END AS img FROM old_rows AS r) AS s
                UNION ALL
                SELECT x.ctid, x.image, pg_catalog.row_number() OVER (PARTITION BY x.image ORDER BY x.seq)
                  FROM pg_temp.auditstream_move AS x
@@ -1605,11 +1605,11 @@ const MOVE_EMIT_TEMPLATE: &str = r#"  IF v_mv_emit = 'end' THEN
       UNION ALL
       SELECT 'T'::"char", NULL::bigint, 'D'::"char", 'p'::"char", s.img,
              pg_catalog.row_number() OVER (PARTITION BY s.img)
-        FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS img FROM old_rows AS r) AS s
+        FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r.*) - ex_cols ELSE pg_catalog.to_jsonb(r.*) END AS img FROM old_rows AS r) AS s
       UNION ALL
       SELECT 'T'::"char", NULL::bigint, 'I'::"char", 'p'::"char", s.img,
              pg_catalog.row_number() OVER (PARTITION BY s.img)
-        FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS img FROM new_rows AS r) AS s
+        FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r.*) - ex_cols ELSE pg_catalog.to_jsonb(r.*) END AS img FROM new_rows AS r) AS s
     ), c AS (
       SELECT k.seq, k.op, CASE WHEN k.q THEN 'p'::"char" ELSE k.st END AS st, k.img AS image, k.q
         FROM (
@@ -1764,7 +1764,7 @@ const MOVE_INSERT_NOTED_TEMPLATE: &str = r"    IF v_mv_sub THEN
                pg_catalog.count(*) FILTER (WHERE u.tid IS NOT NULL) OVER (PARTITION BY u.img, u.rn) AS noted
           FROM (
             SELECT NULL::tid AS tid, s.img, pg_catalog.row_number() OVER (PARTITION BY s.img) AS rn
-              FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS img FROM new_rows AS r) AS s
+              FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r.*) - ex_cols ELSE pg_catalog.to_jsonb(r.*) END AS img FROM new_rows AS r) AS s
             UNION ALL
             SELECT x.ctid, x.image, pg_catalog.row_number() OVER (PARTITION BY x.image ORDER BY x.seq)
               FROM pg_temp.auditstream_move AS x
@@ -2089,7 +2089,7 @@ __MOVE_INSERT_NOTED__
         session_user,
         1
       FROM (
-        SELECT pg_catalog.to_jsonb(r) AS row_after
+        SELECT pg_catalog.to_jsonb(r.*) AS row_after
           FROM new_rows AS r
         OFFSET 0
       ) AS s;
@@ -2121,7 +2121,7 @@ __MOVE_INSERT_NOTED__
         session_user,
         1
       FROM (
-        SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS row_after
+        SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r.*) - ex_cols ELSE pg_catalog.to_jsonb(r.*) END AS row_after
           FROM new_rows AS r
         OFFSET 0
       ) AS s;
@@ -2152,7 +2152,7 @@ __MOVE_INSERT_NOTED__
         session_user,
         1
       FROM (
-        SELECT pg_catalog.to_jsonb(r) AS row_before
+        SELECT pg_catalog.to_jsonb(r.*) AS row_before
           FROM old_rows AS r
         OFFSET 0
       ) AS s;
@@ -2184,7 +2184,7 @@ __MOVE_INSERT_NOTED__
         session_user,
         1
       FROM (
-        SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS row_before
+        SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r.*) - ex_cols ELSE pg_catalog.to_jsonb(r.*) END AS row_before
           FROM old_rows AS r
         OFFSET 0
       ) AS s;
