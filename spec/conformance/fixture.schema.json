@@ -17,6 +17,7 @@
         "transport_encode",
         "transport_decode",
         "transport_precedence",
+        "transport_active_scope",
         "capture"
       ]
     },
@@ -53,6 +54,16 @@
           "type": "array",
           "minItems": 1,
           "items": { "$ref": "#/$defs/precedenceCase" }
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": { "const": "transport_active_scope" },
+        "cases": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/activeScopeCase" }
         }
       }
     },
@@ -181,6 +192,36 @@
             "actor": { "$ref": "#/$defs/nullableObject" },
             "context": { "$ref": "#/$defs/nullableObject" },
             "actor_source": { "$ref": "#/$defs/actorSource" }
+          }
+        }
+      }
+    },
+    "activeScopeCase": {
+      "type": "object",
+      "required": ["name", "description", "input", "expected"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/caseName" },
+        "description": { "type": "string", "minLength": 1 },
+        "input": {
+          "type": "object",
+          "required": ["sql", "active_actor"],
+          "additionalProperties": false,
+          "properties": {
+            "sql": { "type": "string", "minLength": 1 },
+            "active_actor": { "$ref": "#/$defs/nullableObject" }
+          }
+        },
+        "expected": {
+          "type": "object",
+          "required": ["actor", "actor_source", "auditstream_keys", "kept_pairs", "may_send_unchanged"],
+          "additionalProperties": false,
+          "properties": {
+            "actor": { "$ref": "#/$defs/nullableObject" },
+            "actor_source": { "$ref": "#/$defs/actorSource" },
+            "auditstream_keys": { "type": "integer", "minimum": 0 },
+            "kept_pairs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "may_send_unchanged": { "type": "boolean" }
           }
         }
       }

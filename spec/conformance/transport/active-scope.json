@@ -1,0 +1,152 @@
+{
+  "spec": "0.1.0",
+  "kind": "transport_active_scope",
+  "cases": [
+    {
+      "name": "untagged-statement-gets-active-tag",
+      "description": "An untagged statement receives the active scope's tag.",
+      "input": {
+        "sql": "UPDATE invoice SET status = $1 WHERE id = $2",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": false
+      }
+    },
+    {
+      "name": "tag-for-another-actor-is-replaced",
+      "description": "A trailing tag that carries another actor's payload is replaced with the active scope's payload.",
+      "input": {
+        "sql": "UPDATE invoice SET status = $1 WHERE id = $2 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzcifQ'*/",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": false
+      }
+    },
+    {
+      "name": "merged-tag-for-another-actor-keeps-other-pairs",
+      "description": "An auditstream key for another actor merged with traceparent is replaced; the traceparent pair stays in the trailing comment run.",
+      "input": {
+        "sql": "UPDATE invoice SET status = $1 WHERE id = $2 /*traceparent='00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzcifQ'*/",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [
+          "traceparent='00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'"
+        ],
+        "may_send_unchanged": false
+      }
+    },
+    {
+      "name": "active-tag-may-be-sent-unchanged",
+      "description": "A final trailing comment that already carries the active scope's payload, with no other auditstream key in the run, may be sent unchanged.",
+      "input": {
+        "sql": "UPDATE invoice SET status = $1 WHERE id = $2 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": true
+      }
+    },
+    {
+      "name": "active-tag-not-extracted-by-readers-is-replaced",
+      "description": "The active payload sits in a comment whose opening /* directly follows *, which readers do not extract, so the statement may not be sent unchanged.",
+      "input": {
+        "sql": "UPDATE invoice SET status = $1 WHERE id = $2 RETURNING */*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": false
+      }
+    },
+    {
+      "name": "earlier-key-for-another-actor-is-removed",
+      "description": "The final trailing comment carries the active payload but an earlier comment in the run carries another actor's key, which must be removed.",
+      "input": {
+        "sql": "UPDATE invoice SET status = $1 WHERE id = $2 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzcifQ'*/ /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": false
+      }
+    },
+    {
+      "name": "outside-scope-existing-tag-is-kept",
+      "description": "Without an active scope, an existing trailing tag may be sent unchanged and readers extract its actor.",
+      "input": {
+        "sql": "UPDATE invoice SET status = $1 WHERE id = $2 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzcifQ'*/",
+        "active_actor": null
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_7"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": true
+      }
+    }
+  ]
+}
