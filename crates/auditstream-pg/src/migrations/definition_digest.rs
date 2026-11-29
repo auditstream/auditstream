@@ -39,7 +39,7 @@ mod tests {
             install_statements(&ddl::DdlOptions::default(), &[table]).expect("install statements");
         let original = from_statements(&statements);
 
-        for function in ["resolve_actor", "capture", "log_event"] {
+        for function in ["resolve_actor", "capture", "capture_move", "log_event"] {
             let prefix = format!(r#"CREATE OR REPLACE FUNCTION "auditstream".{function}("#);
             let revised = digest_after_edit(&statements, &prefix, "AS $fn$", "AS $fn$\n-- revised");
             assert_ne!(original, revised, "{function}");

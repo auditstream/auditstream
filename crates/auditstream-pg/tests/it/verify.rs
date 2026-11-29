@@ -3,7 +3,7 @@
 use auditstream_pg::ddl::{DEFAULT_SCHEMA, DdlOptions};
 use auditstream_pg::migrations;
 use auditstream_pg::triggers::{self, TableTriggerSpec, TriggerOptions};
-use auditstream_pg::verify::{self, FindingKind, Severity};
+use auditstream_pg::verify::{self, Finding, FindingKind, Severity};
 use auditstream_testkit::TestDb;
 use sqlx::{AssertSqlSafe, Executor};
 
@@ -347,6 +347,338 @@ async fn partitioned_table_warns_and_detects_disabled_child_partition_clone() {
 }
 
 #[tokio::test]
+async fn partitioned_table_without_row_movement_triggers_is_reported_until_refreshed() {
+    const MOVE_TRIGGERS: [&str; 5] = [
+        "auditstream_move_delete",
+        "auditstream_move_end",
+        "auditstream_move_insert",
+        "auditstream_move_reset",
+        "zz_auditstream_move_begin",
+    ];
+    let db = TestDb::new().await.expect("create TestDb");
+    db.pool()
+        .execute(
+            "CREATE TABLE public.orders (id int NOT NULL, region text NOT NULL, \
+               PRIMARY KEY (id, region)) PARTITION BY LIST (region); \
+             CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu')",
+        )
+        .await
+        .expect("create partitioned orders");
+    let specs = vec![
+        TableTriggerSpec::new(
+            "public",
+            "orders",
+            vec!["id".to_owned(), "region".to_owned()],
+            vec![],
+        )
+        .partitioned(),
+    ];
+    install_fixture(&db, &specs).await;
+
+    // A v0.1.0 installation has only the four statement and UPDATE triggers.
+    for name in MOVE_TRIGGERS {
+        db.pool()
+            .execute(AssertSqlSafe(format!(
+                "DROP TRIGGER IF EXISTS {name} ON public.orders"
+            )))
+            .await
+            .expect("drop row-movement trigger");
+    }
+    let report = verify::check(db.pool(), &specs)
+        .await
+        .expect("verify install without row-movement triggers");
+    for name in MOVE_TRIGGERS {
+        let object = format!("public.orders.{name}");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::Missing
+                    && f.severity == Severity::Error
+                    && f.object == object),
+            "expected missing {object}, got: {:?}",
+            report.findings
+        );
+    }
+
+    // Re-applying the generated trigger statements (what a refreshed migration does) clears it.
+    {
+        let _guard = TestDb::cluster_lock().await.expect("cluster lock");
+        let mut tx = db.pool().begin().await.expect("begin refresh");
+        for stmt in triggers::generate(&TriggerOptions::new(DEFAULT_SCHEMA, specs.clone())) {
+            tx.execute(AssertSqlSafe(stmt))
+                .await
+                .expect("refresh triggers");
+        }
+        tx.commit().await.expect("commit refresh");
+    }
+    let refreshed = verify::check(db.pool(), &specs)
+        .await
+        .expect("verify refreshed install");
+    assert!(!refreshed.has_errors(), "{:?}", refreshed.findings);
+    assert_eq!(refreshed.findings.len(), 1, "{:?}", refreshed.findings);
+    assert_eq!(refreshed.findings[0].kind, FindingKind::PartitionedTable);
+}
+
+#[tokio::test]
+async fn row_movement_findings_cover_stale_keys_obsolete_and_late_update_triggers() {
+    let db = TestDb::new().await.expect("create TestDb");
+    db.pool()
+        .execute(
+            "CREATE TABLE public.orders (id int NOT NULL, region text NOT NULL, \
+               PRIMARY KEY (id, region)) PARTITION BY LIST (region); \
+             CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu'); \
+             CREATE FUNCTION public.keep_row() RETURNS trigger LANGUAGE plpgsql \
+               AS $$ BEGIN RETURN NEW; END $$",
+        )
+        .await
+        .expect("create partitioned orders");
+    let spec = TableTriggerSpec::new(
+        "public",
+        "orders",
+        vec!["id".to_owned(), "region".to_owned()],
+        vec![],
+    )
+    .partitioned();
+    let installed = vec![
+        spec.clone()
+            .with_partition_key_columns(vec!["region".to_owned()]),
+    ];
+    install_fixture(&db, &installed).await;
+    let clean = verify::check(db.pool(), &installed)
+        .await
+        .expect("verify clean install");
+    assert!(!clean.has_errors(), "{:?}", clean.findings);
+    assert_eq!(clean.findings.len(), 1, "{:?}", clean.findings);
+
+    // Partition keys that changed since the triggers were generated (a sub-partitioned
+    // partition attached later, or an expression key) make the row-movement trigger outdated.
+    for current in [
+        spec.clone()
+            .with_partition_key_columns(vec!["id".to_owned(), "region".to_owned()]),
+        spec.clone(),
+    ] {
+        let report = verify::check(db.pool(), &[current])
+            .await
+            .expect("verify stale keys");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::Outdated
+                    && f.severity == Severity::Error
+                    && f.object == "public.orders.zz_auditstream_move_begin"),
+            "expected an outdated row-movement trigger, got: {:?}",
+            report.findings
+        );
+    }
+
+    // Triggers left by an earlier development version, and BEFORE UPDATE row triggers that
+    // fire after the row-movement trigger.
+    db.pool()
+        .execute(
+            "CREATE TRIGGER auditstream_insert_begin BEFORE INSERT ON public.orders \
+               FOR EACH ROW EXECUTE FUNCTION public.keep_row(); \
+             CREATE TRIGGER zzz_late BEFORE UPDATE ON public.orders_eu \
+               FOR EACH ROW EXECUTE FUNCTION public.keep_row(); \
+             CREATE TRIGGER early BEFORE UPDATE ON public.orders \
+               FOR EACH ROW EXECUTE FUNCTION public.keep_row()",
+        )
+        .await
+        .expect("create extra triggers");
+    let report = verify::check(db.pool(), &installed)
+        .await
+        .expect("verify extra triggers");
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::Outdated
+                && f.severity == Severity::Error
+                && f.object == "public.orders.auditstream_insert_begin"),
+        "expected an obsolete trigger finding, got: {:?}",
+        report.findings
+    );
+    let warnings: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::PartitionedTable && f.severity == Severity::Warning)
+        .map(|f| f.object.as_str())
+        .collect();
+    assert_eq!(warnings, ["public.orders"], "{:?}", report.findings);
+    // A late trigger can move rows without any history row: an error that names the trigger and
+    // tells how to fix it.
+    let late: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::LateTrigger)
+        .collect();
+    assert_eq!(late.len(), 1, "{:?}", report.findings);
+    assert_eq!(late[0].severity, Severity::Error);
+    assert_eq!(late[0].object, "public.orders_eu.zzz_late");
+    assert!(late[0].detail.contains("rename it"), "{}", late[0].detail);
+}
+
+/// Operators in generated expressions that PostgreSQL binds when it creates them (trigger `WHEN`
+/// clauses, `CHECK` constraints) are schema-qualified: a migration applied with a `search_path`
+/// that lists a writable schema before `pg_catalog`, where someone planted `>`, installs the same
+/// triggers, moves are recorded and `verify` is clean.
+#[tokio::test]
+async fn migration_with_planted_operators_before_pg_catalog_installs_the_same_triggers() {
+    let db = TestDb::new().await.expect("create TestDb");
+    db.pool()
+        .execute(
+            "CREATE TABLE public.orders (id int NOT NULL, region text NOT NULL, status text NOT NULL, \
+               PRIMARY KEY (id, region)) PARTITION BY LIST (region); \
+             CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu'); \
+             CREATE TABLE public.orders_us PARTITION OF public.orders FOR VALUES IN ('us'); \
+             CREATE FUNCTION public.never(integer, integer) RETURNS boolean IMMUTABLE \
+               LANGUAGE sql AS 'SELECT false'; \
+             CREATE OPERATOR public.> (LEFTARG = integer, RIGHTARG = integer, \
+               FUNCTION = public.never)",
+        )
+        .await
+        .expect("create orders and the planted operator");
+    let installed = vec![
+        TableTriggerSpec::new(
+            "public",
+            "orders",
+            vec!["id".to_owned(), "region".to_owned()],
+            vec![],
+        )
+        .partitioned()
+        .with_partition_key_columns(vec!["region".to_owned()]),
+    ];
+    {
+        let _guard = TestDb::cluster_lock()
+            .await
+            .expect("acquire cluster lock for role setup");
+        let statements =
+            migrations::install_statements(&DdlOptions::new(DEFAULT_SCHEMA, vec![]), &installed)
+                .expect("compose install statements");
+        let mut tx = db.pool().begin().await.expect("begin migration");
+        tx.execute("SET LOCAL search_path = public, pg_catalog")
+            .await
+            .expect("set search_path");
+        for stmt in statements {
+            tx.execute(AssertSqlSafe(stmt))
+                .await
+                .expect("apply migration");
+        }
+        tx.commit().await.expect("commit migration");
+    }
+    let operators: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_depend AS d \
+           JOIN pg_catalog.pg_operator AS o ON o.oid = d.refobjid \
+          WHERE d.refclassid = 'pg_catalog.pg_operator'::pg_catalog.regclass \
+            AND o.oprnamespace = 'public'::pg_catalog.regnamespace",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("count dependencies on planted operators");
+    assert_eq!(
+        operators, 0,
+        "an installed object uses the planted operator"
+    );
+
+    db.pool()
+        .execute(
+            "INSERT INTO public.orders VALUES (1, 'eu', 'new'); \
+             UPDATE public.orders SET region = 'us', status = 'moved' WHERE id = 1",
+        )
+        .await
+        .expect("move a row");
+    let changed: Vec<Vec<String>> = sqlx::query_scalar(
+        "SELECT changed FROM auditstream.changes WHERE op = 'UPDATE' ORDER BY id",
+    )
+    .fetch_all(db.pool())
+    .await
+    .expect("read history");
+    assert_eq!(changed, [vec!["region".to_owned(), "status".to_owned()]]);
+    let report = verify::check(db.pool(), &installed).await.expect("verify");
+    assert!(!report.has_errors(), "{:?}", report.findings);
+}
+
+#[tokio::test]
+async fn row_movement_needs_the_owner_temporary_privilege_and_refresh_grants_it() {
+    use auditstream_pg::ddl::quote_ident;
+
+    let db = TestDb::new().await.expect("create TestDb");
+    db.pool()
+        .execute(
+            "CREATE TABLE public.orders (id int NOT NULL, region text NOT NULL, \
+               PRIMARY KEY (id, region)) PARTITION BY LIST (region); \
+             CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu')",
+        )
+        .await
+        .expect("create partitioned orders");
+    let specs = vec![
+        TableTriggerSpec::new(
+            "public",
+            "orders",
+            vec!["id".to_owned(), "region".to_owned()],
+            vec![],
+        )
+        .partitioned(),
+    ];
+    install_fixture(&db, &specs).await;
+    let database: String = sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(db.pool())
+        .await
+        .expect("current database");
+
+    // The per-session row-movement state is created by capture_move() as the owner role, which
+    // needs TEMPORARY on the database (usually through PUBLIC).
+    let owner_role = auditstream_pg::ddl::default_owner_role(&database);
+    db.pool()
+        .execute(AssertSqlSafe(format!(
+            "REVOKE TEMPORARY ON DATABASE {db_q} FROM PUBLIC; \
+             REVOKE TEMPORARY ON DATABASE {db_q} FROM {owner_q}",
+            db_q = quote_ident(&database),
+            owner_q = quote_ident(&owner_role)
+        )))
+        .await
+        .expect("revoke TEMPORARY");
+    let report = verify::check(db.pool(), &specs)
+        .await
+        .expect("verify without TEMPORARY");
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::Missing
+                && f.severity == Severity::Error
+                && f.object == database
+                && f.detail.contains("TEMPORARY")),
+        "expected a missing TEMPORARY privilege finding, got: {:?}",
+        report.findings
+    );
+
+    // A refresh grants it back.
+    {
+        let _guard = TestDb::cluster_lock().await.expect("cluster lock");
+        let mut tx = db.pool().begin().await.expect("begin refresh");
+        for stmt in triggers::generate(&TriggerOptions::new(DEFAULT_SCHEMA, specs.clone())) {
+            tx.execute(AssertSqlSafe(stmt))
+                .await
+                .expect("refresh triggers");
+        }
+        tx.commit().await.expect("commit refresh");
+    }
+    let refreshed = verify::check(db.pool(), &specs)
+        .await
+        .expect("verify refreshed install");
+    assert!(!refreshed.has_errors(), "{:?}", refreshed.findings);
+    let granted: bool =
+        sqlx::query_scalar("SELECT has_database_privilege($1, current_database(), 'TEMPORARY')")
+            .bind(&owner_role)
+            .fetch_one(db.pool())
+            .await
+            .expect("check TEMPORARY");
+    assert!(granted);
+}
+
+#[tokio::test]
 async fn rows_in_changes_default_are_reported_with_count_oldest_and_newest() {
     let db = TestDb::new().await.expect("create TestDb");
     create_invoice_table(&db).await;
@@ -469,7 +801,8 @@ async fn installed_captures_discovers_top_level_tables_args_and_trigger_states()
         vec!["id".to_owned(), "created_year".to_owned()]
     );
     assert_eq!(ord.excluded_columns, Vec::<String>::new());
-    assert_eq!(ord.triggers.len(), 4);
+    // The four capture triggers plus the five partitioned-only row-movement triggers.
+    assert_eq!(ord.triggers.len(), 9);
     assert!(ord.triggers.iter().all(|(_, state)| state == "O"));
 }
 

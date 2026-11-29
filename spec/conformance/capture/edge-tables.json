@@ -220,6 +220,413 @@
       }
     },
     {
+      "name": "partitioned-row-movement",
+      "description": "An UPDATE that moves a row to another partition of a partitioned user table is recorded as one UPDATE whose changed columns include the partition key and whose record_id holds the new key; updates within a partition, INSERT and DELETE are unaffected.",
+      "input": {
+        "schema_sql": "CREATE TABLE shipment (id int NOT NULL, region text NOT NULL, status text NOT NULL, PRIMARY KEY (id, region)) PARTITION BY LIST (region);\nCREATE TABLE shipment_eu PARTITION OF shipment FOR VALUES IN ('eu');\nCREATE TABLE shipment_us PARTITION OF shipment FOR VALUES IN ('us');",
+        "excluded_columns": {
+          "shipment": []
+        },
+        "steps": [
+          {
+            "sql": "INSERT INTO shipment VALUES (1,'eu','new') /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;",
+            "role": "app",
+            "actor_comment": "/*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
+          },
+          {
+            "sql": "UPDATE shipment SET region='us' WHERE id=1 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;",
+            "role": "app",
+            "actor_comment": "/*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
+          },
+          {
+            "sql": "UPDATE shipment SET region='eu', status='late' WHERE id=1 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;",
+            "role": "app",
+            "actor_comment": "/*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
+          },
+          {
+            "sql": "UPDATE shipment SET status='done' WHERE id=1 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;",
+            "role": "app",
+            "actor_comment": "/*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
+          },
+          {
+            "sql": "DELETE FROM shipment WHERE id=1 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;",
+            "role": "app",
+            "actor_comment": "/*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
+          }
+        ]
+      },
+      "expected": {
+        "rows": [
+          {
+            "table_name": "shipment",
+            "op": "INSERT",
+            "record_id": {
+              "id": 1,
+              "region": "eu"
+            },
+            "changed": null,
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": null,
+            "after_keys": [
+              "id",
+              "region",
+              "status"
+            ]
+          },
+          {
+            "table_name": "shipment",
+            "op": "UPDATE",
+            "record_id": {
+              "id": 1,
+              "region": "us"
+            },
+            "changed": [
+              "region"
+            ],
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": [
+              "id",
+              "region",
+              "status"
+            ],
+            "after_keys": [
+              "id",
+              "region",
+              "status"
+            ]
+          },
+          {
+            "table_name": "shipment",
+            "op": "UPDATE",
+            "record_id": {
+              "id": 1,
+              "region": "eu"
+            },
+            "changed": [
+              "region",
+              "status"
+            ],
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": [
+              "id",
+              "region",
+              "status"
+            ],
+            "after_keys": [
+              "id",
+              "region",
+              "status"
+            ]
+          },
+          {
+            "table_name": "shipment",
+            "op": "UPDATE",
+            "record_id": {
+              "id": 1,
+              "region": "eu"
+            },
+            "changed": [
+              "status"
+            ],
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": [
+              "id",
+              "region",
+              "status"
+            ],
+            "after_keys": [
+              "id",
+              "region",
+              "status"
+            ]
+          },
+          {
+            "table_name": "shipment",
+            "op": "DELETE",
+            "record_id": {
+              "id": 1,
+              "region": "eu"
+            },
+            "changed": null,
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": [
+              "id",
+              "region",
+              "status"
+            ],
+            "after_keys": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "partitioned-row-movement-in-functions",
+      "description": "An UPDATE that a function runs while an INSERT or a DELETE on the same partitioned table is in progress, and that moves a row to another partition, is recorded as one UPDATE; the INSERT and the DELETE are recorded as usual.",
+      "input": {
+        "schema_sql": "CREATE TABLE shipment (id int NOT NULL, region text NOT NULL, status text NOT NULL, PRIMARY KEY (id, region)) PARTITION BY LIST (region);\nCREATE TABLE shipment_eu PARTITION OF shipment FOR VALUES IN ('eu');\nCREATE TABLE shipment_us PARTITION OF shipment FOR VALUES IN ('us');\nCREATE FUNCTION flip_shipment(i int) RETURNS boolean LANGUAGE sql AS 'UPDATE shipment SET region = CASE region WHEN ''eu'' THEN ''us'' ELSE ''eu'' END WHERE id = i RETURNING true'",
+        "excluded_columns": {
+          "shipment": []
+        },
+        "steps": [
+          {
+            "sql": "INSERT INTO shipment VALUES (1,'eu','new'),(2,'eu','new') /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;",
+            "role": "app",
+            "actor_comment": "/*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
+          },
+          {
+            "sql": "INSERT INTO shipment SELECT 3, 'eu', 'new' WHERE flip_shipment(1) /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;",
+            "role": "app",
+            "actor_comment": "/*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
+          },
+          {
+            "sql": "DELETE FROM shipment WHERE id = 2 AND flip_shipment(1) /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;",
+            "role": "app",
+            "actor_comment": "/*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
+          }
+        ]
+      },
+      "expected": {
+        "rows": [
+          {
+            "table_name": "shipment",
+            "op": "INSERT",
+            "record_id": {
+              "id": 1,
+              "region": "eu"
+            },
+            "changed": null,
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": null,
+            "after_keys": [
+              "id",
+              "region",
+              "status"
+            ]
+          },
+          {
+            "table_name": "shipment",
+            "op": "INSERT",
+            "record_id": {
+              "id": 2,
+              "region": "eu"
+            },
+            "changed": null,
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": null,
+            "after_keys": [
+              "id",
+              "region",
+              "status"
+            ]
+          },
+          {
+            "table_name": "shipment",
+            "op": "UPDATE",
+            "record_id": {
+              "id": 1,
+              "region": "us"
+            },
+            "changed": [
+              "region"
+            ],
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": [
+              "id",
+              "region",
+              "status"
+            ],
+            "after_keys": [
+              "id",
+              "region",
+              "status"
+            ]
+          },
+          {
+            "table_name": "shipment",
+            "op": "INSERT",
+            "record_id": {
+              "id": 3,
+              "region": "eu"
+            },
+            "changed": null,
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": null,
+            "after_keys": [
+              "id",
+              "region",
+              "status"
+            ]
+          },
+          {
+            "table_name": "shipment",
+            "op": "UPDATE",
+            "record_id": {
+              "id": 1,
+              "region": "eu"
+            },
+            "changed": [
+              "region"
+            ],
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": [
+              "id",
+              "region",
+              "status"
+            ],
+            "after_keys": [
+              "id",
+              "region",
+              "status"
+            ]
+          },
+          {
+            "table_name": "shipment",
+            "op": "DELETE",
+            "record_id": {
+              "id": 2,
+              "region": "eu"
+            },
+            "changed": null,
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": [
+              "id",
+              "region",
+              "status"
+            ],
+            "after_keys": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "partitioned-row-movement-without-primary-key",
+      "description": "On a partitioned table without a primary key, a row that an UPDATE moves to another partition is recorded as one UPDATE even when another part of the same statement inserts an identical row and its trigger fires first; that row is recorded as an INSERT.",
+      "input": {
+        "schema_sql": "CREATE TABLE move_log (id int NOT NULL, region text NOT NULL, msg text NOT NULL) PARTITION BY LIST (region);\nCREATE TABLE move_log_eu PARTITION OF move_log FOR VALUES IN ('eu');\nCREATE TABLE move_log_us PARTITION OF move_log FOR VALUES IN ('us');",
+        "excluded_columns": {
+          "move_log": []
+        },
+        "steps": [
+          {
+            "sql": "INSERT INTO move_log VALUES (5,'eu','clean') /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;",
+            "role": "app",
+            "actor_comment": "/*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
+          },
+          {
+            "sql": "WITH u AS (UPDATE move_log SET region='us', msg='changed' WHERE id=5 RETURNING *) INSERT INTO move_log SELECT * FROM (SELECT * FROM u LIMIT 1) AS s /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;",
+            "role": "app",
+            "actor_comment": "/*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
+          }
+        ]
+      },
+      "expected": {
+        "rows": [
+          {
+            "table_name": "move_log",
+            "op": "INSERT",
+            "record_id": null,
+            "changed": null,
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": null,
+            "after_keys": [
+              "id",
+              "msg",
+              "region"
+            ]
+          },
+          {
+            "table_name": "move_log",
+            "op": "INSERT",
+            "record_id": null,
+            "changed": null,
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": null,
+            "after_keys": [
+              "id",
+              "msg",
+              "region"
+            ]
+          },
+          {
+            "table_name": "move_log",
+            "op": "UPDATE",
+            "record_id": null,
+            "changed": [
+              "msg",
+              "region"
+            ],
+            "actor": {
+              "type": "user",
+              "id": "usr_42"
+            },
+            "actor_source": "comment",
+            "before_keys": [
+              "id",
+              "msg",
+              "region"
+            ],
+            "after_keys": [
+              "id",
+              "msg",
+              "region"
+            ]
+          }
+        ]
+      }
+    },
+    {
       "name": "composite-pk-multi-row-and-cascade",
       "description": "Composite primary key table with multi-row INSERT and cascading DELETE produces composite record_id objects.",
       "input": {

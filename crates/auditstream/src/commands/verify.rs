@@ -352,7 +352,8 @@ fn kind_rank(kind: &str) -> u8 {
         "rls_bypassed_by_app_role" => 12,
         "insufficient_partitions" => 13,
         "rls_policy" => 14,
-        _ => 15,
+        "late_trigger" => 15,
+        _ => 16,
     }
 }
 
@@ -363,13 +364,9 @@ fn failing_findings_count(findings: &[VerifyFinding], fail_on: FailOn) -> usize 
     }
 }
 
-fn convert_finding(finding: &Finding) -> VerifyFinding {
-    let severity = match finding.severity {
-        Severity::Error => "error",
-        Severity::Warning => "warning",
-        Severity::Info => "info",
-    };
-    let (kind, hint) = match finding.kind {
+/// Machine-readable kind and remediation hint of a finding.
+fn kind_and_hint(finding: &Finding) -> (&'static str, String) {
+    match finding.kind {
         FindingKind::Missing => (
             "missing",
             "Run `auditstream init` and apply the generated migration.".to_owned(),
@@ -448,11 +445,25 @@ fn convert_finding(finding: &Finding) -> VerifyFinding {
             "Listed for review. Check that you created this policy: Auditstream keeps every policy on the history table, also through upgrades."
                 .to_owned(),
         ),
+        FindingKind::LateTrigger => (
+            "late_trigger",
+            "Rename the trigger so that its name sorts before `zz_auditstream_move_begin` (PostgreSQL fires triggers in name order), then run `auditstream verify` again."
+                .to_owned(),
+        ),
         _ => (
             "unknown",
             "Inspect the finding details and re-run `auditstream init`.".to_owned(),
         ),
+    }
+}
+
+fn convert_finding(finding: &Finding) -> VerifyFinding {
+    let severity = match finding.severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info => "info",
     };
+    let (kind, hint) = kind_and_hint(finding);
 
     VerifyFinding {
         severity,

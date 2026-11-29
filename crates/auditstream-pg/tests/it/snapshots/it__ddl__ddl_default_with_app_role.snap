@@ -168,7 +168,16 @@ BEGIN
      AND i.schema IS DISTINCT FROM (SELECT n.nspname::text FROM pg_catalog.pg_namespace n
                                      WHERE n.oid = schema_oid)
      AND NOT (s.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass
-              AND s.objid IS NOT DISTINCT FROM schema_oid);
+              AND s.objid IS NOT DISTINCT FROM schema_oid)
+     AND NOT EXISTS (
+       SELECT 1
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace tn ON tn.oid = c.relnamespace
+        WHERE s.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+          AND c.oid = s.objid
+          AND c.relpersistence = 't'
+          AND tn.nspname ~ '^pg_temp_[0-9]+$'
+          AND c.relname IN ('auditstream_move', 'auditstream_move_seq', 'auditstream_move_tx'));
   IF problem IS NOT NULL THEN
     RAISE EXCEPTION 'Auditstream owner role % already owns objects in this database: %', owner_name, problem
       USING ERRCODE = '42501',
@@ -345,7 +354,7 @@ BEGIN
       JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
      WHERE p.pronamespace = schema_oid
-       AND p.proname = 'capture'
+       AND p.proname IN ('capture', 'capture_move')
        AND NOT c.relispartition
      ORDER BY 1, 2
   LOOP
@@ -394,7 +403,7 @@ BEGIN
     UNION ALL
     SELECT 'pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, p.oid
       FROM pg_catalog.pg_proc p
-     WHERE p.pronamespace = schema_oid AND NOT (p.prokind = 'f' AND ((p.proname IN ('capture', 'resolve_actor') AND p.pronargs = 0) OR (p.proname = 'log_event' AND p.proargtypes = (ARRAY['pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.jsonb'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.jsonb'::pg_catalog.regtype::pg_catalog.oid])::pg_catalog.oidvector)))
+     WHERE p.pronamespace = schema_oid AND NOT (p.prokind = 'f' AND ((p.proname IN ('capture', 'capture_move', 'resolve_actor') AND p.pronargs = 0) OR (p.proname = 'log_event' AND p.proargtypes = (ARRAY['pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.jsonb'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.jsonb'::pg_catalog.regtype::pg_catalog.oid])::pg_catalog.oidvector)))
     UNION ALL
     SELECT 'pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid, x.oid
       FROM pg_catalog.pg_operator x WHERE x.oprnamespace = schema_oid
@@ -732,9 +741,9 @@ $$;
 
 CREATE TABLE IF NOT EXISTS "auditstream".changes (
   id bigint GENERATED ALWAYS AS IDENTITY,
-  event_id uuid NOT NULL DEFAULT gen_random_uuid(),
-  occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-  xact_id xid8 NOT NULL DEFAULT pg_current_xact_id(),
+  event_id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
+  occurred_at timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp(),
+  xact_id xid8 NOT NULL DEFAULT pg_catalog.pg_current_xact_id(),
   source text NOT NULL DEFAULT 'db',
   schema_name text,
   table_name text,
@@ -750,11 +759,12 @@ CREATE TABLE IF NOT EXISTS "auditstream".changes (
   db_user text NOT NULL DEFAULT session_user,
   schema_version smallint NOT NULL DEFAULT 1,
   PRIMARY KEY (id, occurred_at),
-  CONSTRAINT changes_source_check CHECK (source IN ('db', 'app')),
+  CONSTRAINT changes_source_check CHECK (source OPERATOR(pg_catalog.=) ANY (ARRAY['db', 'app'])),
   CONSTRAINT changes_actor_source_check CHECK (
-    actor_source IS NULL OR actor_source IN ('set_config', 'comment', 'jwt', 'invalid')
+    actor_source IS NULL
+    OR actor_source OPERATOR(pg_catalog.=) ANY (ARRAY['set_config', 'comment', 'jwt', 'invalid'])
   ),
-  CONSTRAINT changes_schema_version_check CHECK (schema_version >= 1)
+  CONSTRAINT changes_schema_version_check CHECK (schema_version OPERATOR(pg_catalog.>=) 1)
 ) PARTITION BY RANGE (occurred_at);
 
 DO $$
@@ -1662,9 +1672,9 @@ BEGIN
     ),
     canon_check(name, definition, sql) AS (
       VALUES
-        ('changes_source_check', 'CHECK ((source = ANY (ARRAY[''db''::text, ''app''::text])))', 'CHECK (source IN (''db'', ''app''))'),
-        ('changes_actor_source_check', 'CHECK (((actor_source IS NULL) OR (actor_source = ANY (ARRAY[''set_config''::text, ''comment''::text, ''jwt''::text, ''invalid''::text]))))', 'CHECK (actor_source IS NULL OR actor_source IN (''set_config'', ''comment'', ''jwt'', ''invalid''))'),
-        ('changes_schema_version_check', 'CHECK ((schema_version >= 1))', 'CHECK (schema_version >= 1)')
+        ('changes_source_check', 'CHECK ((source = ANY (ARRAY[''db''::text, ''app''::text])))', 'CHECK (source OPERATOR(pg_catalog.=) ANY (ARRAY[''db'', ''app'']))'),
+        ('changes_actor_source_check', 'CHECK (((actor_source IS NULL) OR (actor_source = ANY (ARRAY[''set_config''::text, ''comment''::text, ''jwt''::text, ''invalid''::text]))))', 'CHECK (actor_source IS NULL OR actor_source OPERATOR(pg_catalog.=) ANY (ARRAY[''set_config'', ''comment'', ''jwt'', ''invalid'']))'),
+        ('changes_schema_version_check', 'CHECK ((schema_version >= 1))', 'CHECK (schema_version OPERATOR(pg_catalog.>=) 1)')
     ),
     col AS (
       SELECT t.oid, t.rel, t.is_parent, a.attname::text AS name,
@@ -1923,9 +1933,9 @@ BEGIN
     ),
     canon_check(name, definition, sql) AS (
       VALUES
-        ('changes_source_check', 'CHECK ((source = ANY (ARRAY[''db''::text, ''app''::text])))', 'CHECK (source IN (''db'', ''app''))'),
-        ('changes_actor_source_check', 'CHECK (((actor_source IS NULL) OR (actor_source = ANY (ARRAY[''set_config''::text, ''comment''::text, ''jwt''::text, ''invalid''::text]))))', 'CHECK (actor_source IS NULL OR actor_source IN (''set_config'', ''comment'', ''jwt'', ''invalid''))'),
-        ('changes_schema_version_check', 'CHECK ((schema_version >= 1))', 'CHECK (schema_version >= 1)')
+        ('changes_source_check', 'CHECK ((source = ANY (ARRAY[''db''::text, ''app''::text])))', 'CHECK (source OPERATOR(pg_catalog.=) ANY (ARRAY[''db'', ''app'']))'),
+        ('changes_actor_source_check', 'CHECK (((actor_source IS NULL) OR (actor_source = ANY (ARRAY[''set_config''::text, ''comment''::text, ''jwt''::text, ''invalid''::text]))))', 'CHECK (actor_source IS NULL OR actor_source OPERATOR(pg_catalog.=) ANY (ARRAY[''set_config'', ''comment'', ''jwt'', ''invalid'']))'),
+        ('changes_schema_version_check', 'CHECK ((schema_version >= 1))', 'CHECK (schema_version OPERATOR(pg_catalog.>=) 1)')
     ),
     col AS (
       SELECT t.oid, t.rel, t.is_parent, a.attname::text AS name,
@@ -2270,7 +2280,16 @@ BEGIN
      AND i.schema IS DISTINCT FROM (SELECT n.nspname::text FROM pg_catalog.pg_namespace n
                                      WHERE n.oid = schema_oid)
      AND NOT (s.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass
-              AND s.objid IS NOT DISTINCT FROM schema_oid);
+              AND s.objid IS NOT DISTINCT FROM schema_oid)
+     AND NOT EXISTS (
+       SELECT 1
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace tn ON tn.oid = c.relnamespace
+        WHERE s.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+          AND c.oid = s.objid
+          AND c.relpersistence = 't'
+          AND tn.nspname ~ '^pg_temp_[0-9]+$'
+          AND c.relname IN ('auditstream_move', 'auditstream_move_seq', 'auditstream_move_tx'));
   IF problem IS NOT NULL THEN
     RAISE EXCEPTION 'Auditstream owner role % already owns objects in this database: %', owner_name, problem
       USING ERRCODE = '42501',

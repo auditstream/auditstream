@@ -26,7 +26,8 @@ use crate::exit::{Exit, ExitCodeExt, write_stdout};
 /// Minimum future monthly partitions required to consider partition coverage healthy.
 const MIN_MONTHS_COVERED_AHEAD: u32 = 2;
 
-/// Expected number of `auditstream_*` triggers installed per audited table.
+/// Expected number of `auditstream_*` triggers installed per audited table (partitioned tables
+/// also get the row-movement triggers).
 const EXPECTED_TRIGGERS_PER_TABLE: usize = 4;
 
 /// Output format for `auditstream status`.
@@ -265,7 +266,12 @@ fn classify_trigger_state(cap: &InstalledTableCapture) -> &'static str {
     if cap.triggers.iter().any(|(_, state)| state != "O") {
         return "disabled";
     }
-    if cap.triggers.len() < EXPECTED_TRIGGERS_PER_TABLE {
+    let expected = if cap.is_partitioned {
+        EXPECTED_TRIGGERS_PER_TABLE + auditstream_pg::triggers::PARTITION_MOVE_TRIGGER_COUNT
+    } else {
+        EXPECTED_TRIGGERS_PER_TABLE
+    };
+    if cap.triggers.len() < expected {
         return "partial";
     }
     "enabled"
@@ -390,7 +396,38 @@ fn render_text(report: &StatusReport) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{HistoryStatus, StatusReport, TableStatus, render_text};
+    use super::{HistoryStatus, StatusReport, TableStatus, classify_trigger_state, render_text};
+    use auditstream_pg::verify::InstalledTableCapture;
+
+    #[test]
+    fn partitioned_tables_need_the_row_movement_triggers_to_count_as_enabled() {
+        let names = [
+            "auditstream_delete",
+            "auditstream_insert",
+            "auditstream_move_delete",
+            "auditstream_move_end",
+            "auditstream_move_insert",
+            "auditstream_move_reset",
+            "auditstream_truncate",
+            "auditstream_update",
+            "zz_auditstream_move_begin",
+        ];
+        let capture = |is_partitioned: bool, count: usize| InstalledTableCapture {
+            schema: "public".to_owned(),
+            table: "orders".to_owned(),
+            is_partitioned,
+            primary_key: vec!["id".to_owned()],
+            excluded_columns: vec![],
+            triggers: names
+                .iter()
+                .filter(|n| count == names.len() || !n.contains("move"))
+                .map(|n| ((*n).to_owned(), "O".to_owned()))
+                .collect(),
+        };
+        assert_eq!(classify_trigger_state(&capture(true, 9)), "enabled");
+        assert_eq!(classify_trigger_state(&capture(true, 4)), "partial");
+        assert_eq!(classify_trigger_state(&capture(false, 4)), "enabled");
+    }
 
     #[test]
     fn render_text_sanitizes_control_ansi_and_bidi_sequences() {

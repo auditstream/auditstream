@@ -19,7 +19,21 @@
 //!   while generated triggers keep emitting v0.1.x JSON arrays so function upgrades require
 //!   zero `CREATE OR REPLACE TRIGGER` locks on audited tables.
 //! - Per-table `CREATE OR REPLACE TRIGGER` definitions (`auditstream_insert`,
-//!   `auditstream_update`, `auditstream_delete`, `auditstream_truncate`).
+//!   `auditstream_update`, `auditstream_delete`, `auditstream_truncate`), plus, on partitioned
+//!   tables, the row-movement triggers in `PARTITION_MOVE_TRIGGERS` (ADR-0011), which call
+//!   `{schema}.capture_move()` (so that an earlier release's `capture()` never runs as a `BEFORE`
+//!   row trigger): a row-level `BEFORE UPDATE` trigger whose `WHEN` clause compares the binary
+//!   image of the columns the partition keys use, so only rows whose partition key may change
+//!   reach it, row-level `AFTER DELETE` / `AFTER INSERT`
+//!   triggers that store the two halves of a moved row, an `AFTER UPDATE` statement trigger
+//!   (with both transition tables) that joins them into one `UPDATE` event, and a `BEFORE`
+//!   statement trigger that, in transactions that moved rows, discards what earlier statements
+//!   left behind.
+//! - The row-movement state lives in temporary tables of the session, created by `capture_move()`
+//!   under the owner role the first time a row's partition key changes, plus a per-transaction
+//!   marker table (`ON COMMIT DROP`); statements that change no partition key never read or
+//!   create it. When audited tables are partitioned the migration makes sure the owner role
+//!   may create temporary objects in the database.
 //!
 //! Actor comment framing uses SQL string builtins with trailing-character and single-`/` fast
 //! paths, while base64url and sqlcommenter key alphabet validation uses DFA-cached
@@ -55,6 +69,13 @@ pub struct TableTriggerSpec {
     /// row-level `AFTER UPDATE` triggers cloned onto child partitions still record the
     /// audited parent's `schema_name`, `table_name`, and `table_oid`.
     pub is_partitioned: bool,
+
+    /// Partition key columns of a partitioned table, at every level of its partition tree,
+    /// including the columns that expression keys reference, named as in the parent table and
+    /// sorted (ADR-0011). The row-movement trigger only fires for rows where the binary image of
+    /// one of them changes. `None` when unknown; the trigger then fires for every row whose
+    /// image changes.
+    pub partition_key_columns: Option<Vec<String>>,
 }
 
 impl TableTriggerSpec {
@@ -71,6 +92,7 @@ impl TableTriggerSpec {
             primary_key,
             excluded_columns,
             is_partitioned: false,
+            partition_key_columns: None,
         }
     }
 
@@ -78,6 +100,18 @@ impl TableTriggerSpec {
     #[must_use]
     pub fn partitioned(mut self) -> Self {
         self.is_partitioned = true;
+        self
+    }
+
+    /// Sets the partition key columns of a partitioned table (see
+    /// [`Self::partition_key_columns`]); they are sorted and deduplicated. An empty list means
+    /// unknown.
+    #[must_use]
+    pub fn with_partition_key_columns(mut self, columns: Vec<String>) -> Self {
+        let mut columns = columns;
+        columns.sort();
+        columns.dedup();
+        self.partition_key_columns = (!columns.is_empty()).then_some(columns);
         self
     }
 
@@ -184,8 +218,12 @@ pub(crate) fn generate_body(options: &TriggerOptions) -> Vec<String> {
     stmts.push(enter_owner_role_sql(owner_lit));
     stmts.push(resolve_actor_sql(&schema_q));
     stmts.push(capture_function_sql(&schema_q));
+    stmts.push(capture_move_function_sql(&schema_q, &schema_lit));
     stmts.push(harden_trigger_functions_acls_sql(&schema_lit));
     stmts.push(restore_prev_role_sql());
+    if options.tables.iter().any(|t| t.is_partitioned) {
+        stmts.push(owner_temporary_privilege_sql(owner_lit));
+    }
 
     if !options.tables.is_empty() {
         stmts.push(grant_temp_trigger_exec_if_noinherit_sql(
@@ -254,6 +292,255 @@ fn append_table_triggers(stmts: &mut Vec<String>, schema_q: &str, table: &TableT
          FOR EACH STATEMENT\n  \
          EXECUTE FUNCTION {schema_q}.capture({args})"
     ));
+
+    // Row movement (ADR-0011): PostgreSQL turns an UPDATE that changes a row's partition into a
+    // DELETE plus an INSERT that fire neither `auditstream_update` nor the parent's INSERT and
+    // DELETE statement triggers. The row-level BEFORE UPDATE trigger fires only for rows whose
+    // partition key changes; the row pair, cloned to every partition, stores the two halves of a
+    // moved row; the AFTER UPDATE statement trigger joins them into one UPDATE event; in
+    // transactions that moved rows, the BEFORE statement trigger discards leftovers of earlier
+    // statements.
+    if table.is_partitioned {
+        stmts.push(drop_obsolete_move_triggers_sql(table));
+        for trigger in &PARTITION_MOVE_TRIGGERS {
+            let referencing = if trigger.referencing.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n  ", trigger.referencing)
+            };
+            let when = move_trigger_when_sql(trigger.when, table);
+            stmts.push(format!(
+                "CREATE OR REPLACE TRIGGER {}\n  \
+                 {} {} ON {table_fq}\n  \
+                 {referencing}FOR EACH {}\n  \
+                 WHEN ({when})\n  \
+                 EXECUTE FUNCTION {schema_q}.{MOVE_FUNCTION}({args})",
+                trigger.name, trigger.timing, trigger.event, trigger.level
+            ));
+        }
+    }
+}
+
+/// Drops row-movement triggers that earlier development versions of ADR-0011 installed and this
+/// version no longer uses, if present.
+fn drop_obsolete_move_triggers_sql(table: &TableTriggerSpec) -> String {
+    let table_lit = quote_literal(&format!(
+        "{}.{}",
+        quote_ident(&table.schema),
+        quote_ident(&table.table)
+    ));
+    let names = OBSOLETE_MOVE_TRIGGERS
+        .iter()
+        .map(|n| quote_literal(n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    do_block(&format!(
+        "DECLARE
+  v_name name;
+BEGIN
+  FOR v_name IN
+    SELECT t.tgname
+      FROM pg_catalog.pg_trigger AS t
+     WHERE t.tgrelid = pg_catalog.to_regclass({table_lit})
+       AND NOT t.tgisinternal
+       AND t.tgname IN ({names})
+     ORDER BY t.tgname
+  LOOP
+    EXECUTE pg_catalog.format('DROP TRIGGER %I ON %s', v_name, {table_lit});
+  END LOOP;
+END"
+    ))
+}
+
+/// Lets the owner role create the temporary row-movement state of each session: grants
+/// `TEMPORARY` on the current database when the role does not already have it (it usually has
+/// it through `PUBLIC`), and fails the migration when the migrating role cannot grant it.
+fn owner_temporary_privilege_sql(owner_lit: &str) -> String {
+    do_block(&format!(
+        "BEGIN
+  IF NOT pg_catalog.has_database_privilege({owner_lit}, pg_catalog.current_database(), 'TEMPORARY') THEN
+    BEGIN
+      EXECUTE pg_catalog.format(
+        'GRANT TEMPORARY ON DATABASE %I TO %I',
+        pg_catalog.current_database(),
+        {owner_lit}
+      );
+    EXCEPTION WHEN insufficient_privilege THEN
+      NULL;
+    END;
+    IF NOT pg_catalog.has_database_privilege({owner_lit}, pg_catalog.current_database(), 'TEMPORARY') THEN
+      RAISE EXCEPTION 'auditstream: role % needs the TEMPORARY privilege on database % to record row movement on partitioned tables, and this role cannot grant it',
+        {owner_lit}, pg_catalog.current_database()
+        USING ERRCODE = '42501',
+              HINT = pg_catalog.format(
+                'Run GRANT TEMPORARY ON DATABASE %I TO %I as the database owner or a superuser, then apply this migration again.',
+                pg_catalog.current_database(),
+                {owner_lit}
+              );
+    END IF;
+  END IF;
+END"
+    ))
+}
+
+/// How the `WHEN` clause of a row-movement trigger is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveWhen {
+    /// The binary image of the columns that the partition keys use, at every level, differs
+    /// between `OLD` and `NEW` (`record_image_eq`): PostgreSQL routes a row with the key's own
+    /// collation, operator class or expression, which can tell apart values that the column's
+    /// `=` calls equal, but never two values with the same image. Without known key columns the
+    /// whole row is compared.
+    PartitionKeyChanged,
+    /// The `BEFORE UPDATE` row trigger flagged, at the current trigger depth, a row whose
+    /// partition key changed and whose halves are about to be queued.
+    RowFlagged,
+    /// Like [`Self::RowFlagged`], and clears the flag: the `INSERT` half is the last half of a
+    /// move.
+    RowFlaggedTake,
+    /// The transaction created its row-movement marker table.
+    TransactionMarked,
+}
+
+/// One row-movement trigger installed on partitioned tables (ADR-0011).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MoveTrigger {
+    pub(crate) name: &'static str,
+    pub(crate) timing: &'static str,
+    pub(crate) event: &'static str,
+    pub(crate) level: &'static str,
+    pub(crate) referencing: &'static str,
+    pub(crate) when: MoveWhen,
+}
+
+/// Name of the custom setting that flags, per trigger depth, a row whose partition key changed
+/// between its `BEFORE UPDATE` trigger and the queueing of its two halves. A depth is flagged by
+/// the character `chr(48 + depth % 75)` (`'0'` to `'z'`), which keeps the `WHEN` clauses cheap to
+/// prepare in every encoding; depths 75 apart share a flag, which only matters for chains of more
+/// than 75 nested triggers inside one row's `BEFORE` triggers. It only decides which
+/// row events PostgreSQL queues: a value the session sets itself can only queue more events, which
+/// record nothing, never decide what is recorded or make a statement fail.
+pub(crate) const MOVE_FLAG_SETTING: &str = "auditstream.move";
+
+/// Name of the trigger function that the row-movement triggers call (ADR-0011). It is separate
+/// from `capture()` so that a migration of an earlier release, which replaces `capture()` but does
+/// not know this function, never makes the `BEFORE UPDATE` row trigger run a `capture()` that
+/// returns `NULL` (and so silently cancels the update). The function always returns `NEW` from the
+/// `BEFORE UPDATE` row trigger, and records nothing unless `capture()` carries
+/// [`MOVE_PROTOCOL_TOKEN`].
+pub(crate) const MOVE_FUNCTION: &str = "capture_move";
+
+/// Marker at the start of the body of the `capture()` that cooperates with `capture_move()`: it
+/// claims halves in its `INSERT` and `DELETE` statement triggers. `capture_move()` starts no
+/// transaction's row-movement state while `capture()` lacks it (after an earlier release's
+/// migration replaced `capture()`), so moves are then recorded as they were before ADR-0011: not
+/// at all.
+pub(crate) const MOVE_PROTOCOL_TOKEN: &str = "auditstream:row-movement-protocol:1";
+
+/// Name of the per-transaction marker table (`ON COMMIT DROP`) that `capture()` creates under
+/// the owner role in the session's temporary schema the first time a transaction changes a
+/// partition key.
+pub(crate) const MOVE_MARKER_TABLE: &str = "auditstream_move_tx";
+
+/// Row-movement triggers installed only on partitioned tables (ADR-0011). The `BEFORE UPDATE`
+/// row trigger is named to sort after other `BEFORE UPDATE` row triggers, which PostgreSQL fires
+/// in name order, so it sees partition keys they set. `auditstream_move_end` references both
+/// transition tables of the `UPDATE`, which contain the old and new versions of every row the
+/// statement moved, and checks the stored halves against them. `auditstream_move_reset` fires
+/// only in transactions that moved rows, at the start of every statement on the table, and
+/// discards what an earlier statement of the same trigger depth left behind.
+pub(crate) const PARTITION_MOVE_TRIGGERS: [MoveTrigger; 5] = [
+    MoveTrigger {
+        name: "zz_auditstream_move_begin",
+        timing: "BEFORE",
+        event: "UPDATE",
+        level: "ROW",
+        referencing: "",
+        when: MoveWhen::PartitionKeyChanged,
+    },
+    MoveTrigger {
+        name: "auditstream_move_end",
+        timing: "AFTER",
+        event: "UPDATE",
+        level: "STATEMENT",
+        referencing: "REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows",
+        when: MoveWhen::TransactionMarked,
+    },
+    MoveTrigger {
+        name: "auditstream_move_delete",
+        timing: "AFTER",
+        event: "DELETE",
+        level: "ROW",
+        referencing: "",
+        when: MoveWhen::RowFlagged,
+    },
+    MoveTrigger {
+        name: "auditstream_move_insert",
+        timing: "AFTER",
+        event: "INSERT",
+        level: "ROW",
+        referencing: "",
+        when: MoveWhen::RowFlaggedTake,
+    },
+    MoveTrigger {
+        name: "auditstream_move_reset",
+        timing: "BEFORE",
+        event: "INSERT OR UPDATE OR DELETE",
+        level: "STATEMENT",
+        referencing: "",
+        when: MoveWhen::TransactionMarked,
+    },
+];
+
+/// Number of row-movement triggers installed on each audited partitioned table, in addition to
+/// the four capture triggers every audited table has.
+pub const PARTITION_MOVE_TRIGGER_COUNT: usize = PARTITION_MOVE_TRIGGERS.len();
+
+/// Row-movement triggers of earlier development versions of ADR-0011, dropped by the refresh
+/// migration.
+pub(crate) const OBSOLETE_MOVE_TRIGGERS: [&str; 3] = [
+    "auditstream_move_begin",
+    "auditstream_insert_begin",
+    "auditstream_delete_begin",
+];
+
+/// Builds the `WHEN` condition of a row-movement trigger on `table`.
+pub(crate) fn move_trigger_when_sql(when: MoveWhen, table: &TableTriggerSpec) -> String {
+    let flag = quote_literal(MOVE_FLAG_SETTING);
+    // Operators are schema-qualified: PostgreSQL binds them when it creates the trigger, with the
+    // migrating session's `search_path`. `OPERATOR()` gives every operator the same precedence, so
+    // the parentheses are needed.
+    let depth_char = "pg_catalog.chr(48 OPERATOR(pg_catalog.+) (pg_catalog.pg_trigger_depth() OPERATOR(pg_catalog.%) 75))";
+    let flagged = format!(
+        "pg_catalog.strpos(pg_catalog.current_setting({flag}, true), {depth_char}) OPERATOR(pg_catalog.>) 0"
+    );
+    match when {
+        MoveWhen::PartitionKeyChanged => match &table.partition_key_columns {
+            Some(columns) if !columns.is_empty() => {
+                let image = |row: &str| {
+                    columns
+                        .iter()
+                        .map(|c| format!("{row}.{}", quote_ident(c)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!(
+                    "NOT pg_catalog.record_image_eq(ROW({}), ROW({}))",
+                    image("OLD"),
+                    image("NEW")
+                )
+            }
+            _ => "NOT pg_catalog.record_image_eq(OLD, NEW)".to_owned(),
+        },
+        MoveWhen::RowFlagged => flagged,
+        MoveWhen::RowFlaggedTake => format!(
+            "{flagged} AND pg_catalog.set_config({flag}, pg_catalog.replace(pg_catalog.current_setting({flag}, true), {depth_char}, ''), true) IS NOT NULL"
+        ),
+        MoveWhen::TransactionMarked => format!(
+            "pg_catalog.to_regclass({}) IS NOT NULL",
+            quote_literal(&format!("pg_temp.{MOVE_MARKER_TABLE}"))
+        ),
+    }
 }
 
 pub(crate) fn encode_json_string_array(items: &[String]) -> String {
@@ -297,7 +584,7 @@ BEGIN
     SELECT 1 FROM pg_catalog.pg_proc p
     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
      WHERE n.nspname = {schema_lit}
-       AND p.proname IN ('resolve_actor', 'capture')
+       AND p.proname IN ('resolve_actor', 'capture', 'capture_move')
        AND p.prokind = 'f'
        AND p.pronargs = 0
        AND p.proowner OPERATOR(pg_catalog.<>) {owner_lit}::pg_catalog.regrole::pg_catalog.oid
@@ -328,7 +615,7 @@ BEGIN
     END IF;
   END IF;
 
-  FOREACH fn_name IN ARRAY ARRAY['resolve_actor', 'capture']::name[] LOOP
+  FOREACH fn_name IN ARRAY ARRAY['resolve_actor', 'capture', 'capture_move']::name[] LOOP
     IF EXISTS (
       SELECT 1 FROM pg_catalog.pg_proc p
       JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
@@ -354,8 +641,9 @@ END"
     ))
 }
 
-/// Revokes `PUBLIC` and every non-owner grant on `resolve_actor()` and `capture()` while running
-/// as the owner role (neutralizing `ALTER DEFAULT PRIVILEGES ... ON FUNCTIONS`).
+/// Revokes `PUBLIC` and every non-owner grant on `resolve_actor()`, `capture()` and
+/// `capture_move()` while running as the owner role (neutralizing `ALTER DEFAULT PRIVILEGES ...
+/// ON FUNCTIONS`).
 fn harden_trigger_functions_acls_sql(schema_lit: &str) -> String {
     do_block(&format!(
         "DECLARE
@@ -370,7 +658,7 @@ BEGIN
         COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))
       ) AS a
      WHERE n.nspname = {schema_lit}
-       AND p.proname IN ('resolve_actor', 'capture')
+       AND p.proname IN ('resolve_actor', 'capture', 'capture_move')
        AND p.prokind = 'f'
        AND p.pronargs = 0
        AND a.grantee <> p.proowner
@@ -419,6 +707,7 @@ BEGIN
       granted_usage := true;
     END IF;
     EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %I.capture() TO %I', {schema_lit}, caller);
+    EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %I.capture_move() TO %I', {schema_lit}, caller);
     granted_exec := true;
     SET LOCAL ROLE NONE;
     IF caller <> current_user THEN
@@ -447,6 +736,7 @@ BEGIN
   IF priv_mode IN ('both', 'exec') THEN
     EXECUTE pg_catalog.format('SET LOCAL ROLE %I', {owner_lit});
     EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION %I.capture() FROM %I CASCADE', {schema_lit}, caller);
+    EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION %I.capture_move() FROM %I CASCADE', {schema_lit}, caller);
     IF priv_mode = 'both' THEN
       EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I CASCADE', {schema_lit}, caller);
     END IF;
@@ -820,12 +1110,1103 @@ AS {tag}\n\
     )
 }
 
+/// Checks, before every other use in a transaction, that the row-movement marker of this
+/// transaction exists and was created by the owner role. Only the owner role can own it,
+/// and it is created in the same step that checks the session's state tables, so a statement in a
+/// session where another role created objects under the reserved names fails with `42501`
+/// instead of using them; a marker removed by `DISCARD TEMP` also fails the statement.
+const MOVE_USE_TEMPLATE: &str = r"IF NOT EXISTS (
+  SELECT 1
+    FROM pg_catalog.pg_class AS c
+   WHERE c.oid = pg_catalog.to_regclass('pg_temp.auditstream_move_tx')
+     AND c.relowner = ((current_user)::pg_catalog.text::pg_catalog.regrole)::pg_catalog.oid
+) THEN
+  RAISE EXCEPTION 'auditstream.capture: the row-movement state of this transaction is missing or was not created by the owner role %', current_user
+    USING ERRCODE = '42501';
+END IF;";
+
+/// Row-movement announcement, run by the `BEFORE UPDATE` row trigger only for rows whose
+/// partition key changes (its `WHEN` clause compares the key columns).
+///
+/// The first announcement of a transaction creates the per-transaction marker table
+/// (`ON COMMIT DROP`), after checking the session's state tables and creating them if this is the
+/// session's first one; any object under the reserved names that the owner role did not
+/// create fails the statement with `42501`. It also takes a transaction-level advisory lock
+/// that no statement can release, so state that `DISCARD TEMP` removed in the middle of a
+/// transaction is noticed instead of being recreated empty.
+///
+/// A state table that has grown past 8 MB, or that `ANALYZE` or `VACUUM` gave statistics, is
+/// emptied when the next transaction that moves rows starts using it.
+///
+/// The advisory lock uses the reserved first key `1635083369`; an application that takes an
+/// advisory lock with that first key itself makes the next statement that changes a partition key
+/// fail.
+///
+/// The announcement records a hash of the row's old image and its new primary key, and sets a
+/// per-depth flag in a custom setting so that PostgreSQL queues the `AFTER DELETE` and
+/// `AFTER INSERT` events of the move (the triggers' `WHEN` clauses read the flag; the `INSERT`
+/// half clears it). Only trigger code of the table itself runs between this trigger and the
+/// queueing of the two halves. An announcement is only used by the `AFTER UPDATE` statement
+/// trigger of the statement that made it (see [`MOVE_RESET_TEMPLATE`]).
+const MOVE_ANNOUNCE_TEMPLATE: &str = r#"SELECT c.relowner = ((current_user)::pg_catalog.text::pg_catalog.regrole)::pg_catalog.oid
+  INTO v_mv_ok
+  FROM pg_catalog.pg_class AS c
+ WHERE c.oid = pg_catalog.to_regclass('pg_temp.auditstream_move_tx');
+IF v_mv_ok IS NULL THEN
+  IF NOT EXISTS (
+    SELECT 1
+      FROM pg_catalog.pg_proc AS p
+      JOIN pg_catalog.pg_namespace AS pn ON pn.oid = p.pronamespace
+     WHERE pn.nspname = __SCHEMA_LIT__
+       AND p.proname = 'capture'
+       AND p.pronargs = 0
+       AND pg_catalog.strpos(pg_catalog.substr(p.prosrc, 1, 200), __PROTOCOL_TOKEN__) > 0
+  ) THEN
+    RETURN NEW;
+  END IF;
+  SELECT pg_catalog.count(*)::integer,
+         (pg_catalog.count(*) FILTER (
+           WHERE c.relowner = ((current_user)::pg_catalog.text::pg_catalog.regrole)::pg_catalog.oid
+             AND c.relpersistence = 't'
+             AND c.relkind = CASE WHEN c.relname = 'auditstream_move_seq' THEN 'S' ELSE 'r' END
+         ))::integer,
+         pg_catalog.max(c.reltuples) FILTER (WHERE c.relname = 'auditstream_move')
+    INTO v_mv_n, v_mv_m, v_mv_rt
+    FROM pg_catalog.pg_class AS c
+   WHERE c.relnamespace = pg_catalog.pg_my_temp_schema()
+     AND c.relname IN ('auditstream_move', 'auditstream_move_seq');
+  IF v_mv_m <> 2 THEN
+    IF v_mv_n <> 0 THEN
+      RAISE EXCEPTION 'auditstream.capture: the temporary schema of this session holds auditstream_move objects that the owner role % did not create', current_user
+        USING ERRCODE = '42501';
+    END IF;
+    IF EXISTS (
+      SELECT 1
+        FROM pg_catalog.pg_locks AS l
+       WHERE l.locktype = 'advisory'
+         AND l.pid = pg_catalog.pg_backend_pid()
+         AND l.classid = 1635083369::pg_catalog.oid
+         AND l.objsubid = 2
+    ) THEN
+      RAISE EXCEPTION 'auditstream.capture: the row-movement state of this transaction was removed before the transaction ended'
+        USING ERRCODE = '42501';
+    END IF;
+    CREATE TEMPORARY SEQUENCE pg_temp.auditstream_move_seq;
+    CREATE TEMPORARY TABLE pg_temp.auditstream_move (
+      tx xid8 NOT NULL,
+      rel oid NOT NULL,
+      depth integer NOT NULL,
+      kind "char" NOT NULL,
+      seq bigint NOT NULL DEFAULT pg_catalog.nextval('pg_temp.auditstream_move_seq'::pg_catalog.regclass),
+      op "char",
+      st "char",
+      wd bigint,
+      wi bigint,
+      ts timestamp with time zone,
+      h uuid,
+      pk jsonb,
+      image jsonb
+    );
+    CREATE INDEX ON pg_temp.auditstream_move (tx, rel, depth, kind, seq);
+    CREATE INDEX ON pg_temp.auditstream_move (tx, rel, depth, h, seq) WHERE h IS NOT NULL;
+  ELSIF v_mv_rt >= 0
+     OR pg_catalog.pg_relation_size('pg_temp.auditstream_move'::pg_catalog.regclass) > 8388608 THEN
+    TRUNCATE pg_temp.auditstream_move;
+  END IF;
+  CREATE TEMPORARY TABLE pg_temp.auditstream_move_tx () ON COMMIT DROP;
+  FOR v_mv_acl IN
+    SELECT pg_catalog.format(
+             'REVOKE ALL ON %s FROM %s',
+             c.oid::pg_catalog.regclass,
+             CASE
+               WHEN a.grantee = 0 THEN 'PUBLIC'
+               ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(a.grantee))
+             END
+           )
+      FROM pg_catalog.pg_class AS c
+      CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) AS a
+     WHERE c.relnamespace = pg_catalog.pg_my_temp_schema()
+       AND c.relname IN ('auditstream_move', 'auditstream_move_seq', 'auditstream_move_tx')
+       AND a.grantee <> c.relowner
+  LOOP
+    EXECUTE v_mv_acl;
+  END LOOP;
+  PERFORM pg_catalog.pg_advisory_xact_lock(1635083369, (pg_catalog.random() * 2147483646)::integer);
+ELSIF NOT v_mv_ok THEN
+  RAISE EXCEPTION 'auditstream.capture: the row-movement state of this transaction is missing or was not created by the owner role %', current_user
+    USING ERRCODE = '42501';
+END IF;
+v_mv_tx := pg_catalog.pg_current_xact_id();
+INSERT INTO pg_temp.auditstream_move (tx, rel, depth, kind, h, pk)
+VALUES (
+  v_mv_tx,
+  v_relid,
+  pg_catalog.pg_trigger_depth(),
+  'A',
+  pg_catalog.md5((CASE WHEN has_ex THEN pg_catalog.to_jsonb(OLD) - ex_cols ELSE pg_catalog.to_jsonb(OLD) END)::text)::uuid,
+  CASE
+    WHEN pk_single IS NOT NULL THEN pg_catalog.jsonb_build_object(pk_single, pg_catalog.to_jsonb(NEW)->pk_single)
+    WHEN pg_catalog.cardinality(pk_cols) > 0 THEN (
+      SELECT pg_catalog.jsonb_object_agg(k, pg_catalog.to_jsonb(NEW)->k)
+        FROM pg_catalog.unnest(pk_cols) AS k
+    )
+  END
+);
+v_mv_flag := pg_catalog.chr(48 + (pg_catalog.pg_trigger_depth() - 1) % 75);
+IF pg_catalog.strpos(COALESCE(pg_catalog.current_setting('auditstream.move', true), ''), v_mv_flag) = 0 THEN
+  PERFORM pg_catalog.set_config(
+    'auditstream.move',
+    COALESCE(pg_catalog.current_setting('auditstream.move', true), '') || v_mv_flag,
+    true
+  );
+END IF;"#;
+
+/// Row-level half of a move (`AFTER DELETE` / `AFTER INSERT`), queued by PostgreSQL only while
+/// the flag of a row whose partition key changed is set. The half is stored, in firing order,
+/// under the open level of its parent and trigger depth; the level's `AFTER UPDATE` statement
+/// trigger decides what it records. A half queued in a transaction that never announced a move
+/// (no marker was ever created, which the advisory lock taken with the marker witnesses) comes
+/// from a flag that the session set itself and is ignored: the parent's statement trigger
+/// records the row. A marker that was created and is gone fails the statement.
+const MOVE_HALF_TEMPLATE: &str = r"IF NOT EXISTS (
+  SELECT 1
+    FROM pg_catalog.pg_class AS c
+   WHERE c.oid = pg_catalog.to_regclass('pg_temp.auditstream_move_tx')
+     AND c.relowner = ((current_user)::pg_catalog.text::pg_catalog.regrole)::pg_catalog.oid
+) THEN
+  IF pg_catalog.to_regclass('pg_temp.auditstream_move_tx') IS NULL
+     AND NOT EXISTS (
+       SELECT 1
+         FROM pg_catalog.pg_locks AS l
+        WHERE l.locktype = 'advisory'
+          AND l.pid = pg_catalog.pg_backend_pid()
+          AND l.classid = 1635083369::pg_catalog.oid
+          AND l.objsubid = 2
+     ) THEN
+    RETURN NULL;
+  END IF;
+  RAISE EXCEPTION 'auditstream.capture: the row-movement state of this transaction is missing or was not created by the owner role %', current_user
+    USING ERRCODE = '42501';
+END IF;
+v_mv_tx := pg_catalog.pg_current_xact_id();
+v_mv_depth := pg_catalog.pg_trigger_depth();
+SELECT m.seq, m.op
+  INTO v_mv_lvl, v_mv_lst
+  FROM pg_temp.auditstream_move AS m
+ WHERE m.tx = v_mv_tx
+   AND m.rel = v_relid
+   AND m.depth = v_mv_depth
+   AND m.kind = 'L'
+ ORDER BY m.seq DESC
+ LIMIT 1;
+IF v_mv_lvl IS NULL OR v_mv_lst <> 'o' THEN
+  INSERT INTO pg_temp.auditstream_move (tx, rel, depth, kind, op)
+  VALUES (v_mv_tx, v_relid, v_mv_depth, 'L', 'o');
+END IF;
+INSERT INTO pg_temp.auditstream_move (tx, rel, depth, kind, op, st, image)
+VALUES (
+  v_mv_tx,
+  v_relid,
+  v_mv_depth,
+  'H',
+  CASE WHEN TG_OP = 'DELETE' THEN 'D' ELSE 'I' END,
+  'p',
+  CASE
+    WHEN TG_OP = 'DELETE' THEN CASE WHEN has_ex THEN pg_catalog.to_jsonb(OLD) - ex_cols ELSE pg_catalog.to_jsonb(OLD) END
+    ELSE CASE WHEN has_ex THEN pg_catalog.to_jsonb(NEW) - ex_cols ELSE pg_catalog.to_jsonb(NEW) END
+  END
+);
+RETURN NULL;";
+
+/// `AFTER UPDATE` statement trigger of a partitioned table, queued only in transactions that
+/// created the marker. It clears the flags of its depth, and when the open level of its parent
+/// and depth holds unprocessed halves it falls through to resolve the actor and record them.
+const MOVE_END_TEMPLATE: &str = r"__USE__
+v_mv_tx := pg_catalog.pg_current_xact_id();
+v_mv_depth := pg_catalog.pg_trigger_depth();
+PERFORM pg_catalog.set_config(
+  'auditstream.move',
+  pg_catalog.replace(
+    pg_catalog.replace(
+      COALESCE(pg_catalog.current_setting('auditstream.move', true), ''),
+      pg_catalog.chr(48 + (v_mv_depth - 1) % 75),
+      ''
+    ),
+    pg_catalog.chr(48 + v_mv_depth % 75),
+    ''
+  ),
+  true
+);
+SELECT m.seq, m.op, m.ctid
+  INTO v_mv_lvl, v_mv_lst, v_mv_tid
+  FROM pg_temp.auditstream_move AS m
+ WHERE m.tx = v_mv_tx
+   AND m.rel = v_relid
+   AND m.depth = v_mv_depth
+   AND m.kind = 'L'
+ ORDER BY m.seq DESC
+ LIMIT 1;
+IF v_mv_lvl IS NULL OR v_mv_lst <> 'o' THEN
+  RETURN NULL;
+END IF;
+IF NOT EXISTS (
+  SELECT 1
+    FROM pg_temp.auditstream_move AS m
+   WHERE m.tx = v_mv_tx
+     AND m.rel = v_relid
+     AND m.depth = v_mv_depth
+     AND m.kind = 'H'
+     AND m.seq > v_mv_lvl
+     AND m.st = 'p'
+) THEN
+  DELETE FROM pg_temp.auditstream_move AS m
+   WHERE m.tx = v_mv_tx
+     AND m.rel = v_relid
+     AND m.depth = v_mv_depth
+     AND m.kind = 'H'
+     AND m.seq > v_mv_lvl;
+  UPDATE pg_temp.auditstream_move AS m
+     SET op = 'c', ts = pg_catalog.statement_timestamp()
+   WHERE m.ctid = v_mv_tid;
+  RETURN NULL;
+END IF;
+SELECT m.seq
+  INTO v_mv_bnd
+  FROM pg_temp.auditstream_move AS m
+ WHERE m.tx = v_mv_tx
+   AND m.rel = v_relid
+   AND m.depth = v_mv_depth
+   AND m.kind = 'B'
+ ORDER BY m.seq DESC
+ LIMIT 1;
+v_mv_bnd := COALESCE(v_mv_bnd, 0);
+v_mv_emit := 'end';";
+
+/// `BEFORE` statement trigger (`INSERT`, `UPDATE` or `DELETE`) of a partitioned table, queued
+/// only in transactions that created the marker. No other statement of the same trigger depth
+/// can still be using the state of this parent and depth when a statement starts, so it removes
+/// the notes a `MERGE` left for an `INSERT` statement trigger that never fired, and closes a
+/// level whose `AFTER UPDATE` statement trigger never fired (an `UPDATE` that named a
+/// sub-partitioned partition), discarding its halves. Every lookup is bounded by the newest
+/// level, so a long transaction never walks the notes and halves of its earlier statements.
+///
+/// PostgreSQL fires the `BEFORE UPDATE` statement triggers of a table once per statement, before
+/// any row of the statement (an `UPDATE`, or a `MERGE` with an `UPDATE` action) is announced.
+/// There it closes the announcements of earlier statements by recording a boundary: the
+/// `AFTER UPDATE` statement trigger only pairs rows with announcements made after the newest
+/// boundary, so an announcement never outlives the statement that made it.
+const MOVE_RESET_TEMPLATE: &str = r"__USE__
+v_mv_tx := pg_catalog.pg_current_xact_id();
+v_mv_depth := pg_catalog.pg_trigger_depth();
+SELECT m.seq, m.op, m.ctid
+  INTO v_mv_lvl, v_mv_lst, v_mv_tid
+  FROM pg_temp.auditstream_move AS m
+ WHERE m.tx = v_mv_tx
+   AND m.rel = v_relid
+   AND m.depth = v_mv_depth
+   AND m.kind = 'L'
+ ORDER BY m.seq DESC
+ LIMIT 1;
+IF v_mv_lvl IS NOT NULL THEN
+  DELETE FROM pg_temp.auditstream_move AS m
+   WHERE m.tx = v_mv_tx
+     AND m.rel = v_relid
+     AND m.depth = v_mv_depth
+     AND m.kind = 'S'
+     AND m.seq > v_mv_lvl;
+END IF;
+IF v_mv_lst = 'o' THEN
+  DELETE FROM pg_temp.auditstream_move AS m
+   WHERE m.tx = v_mv_tx
+     AND m.rel = v_relid
+     AND m.depth = v_mv_depth
+     AND m.kind = 'H'
+     AND m.seq > v_mv_lvl;
+  UPDATE pg_temp.auditstream_move AS m
+     SET op = 'c'
+   WHERE m.ctid = v_mv_tid;
+END IF;
+IF TG_OP = 'UPDATE' THEN
+  SELECT m.seq
+    INTO v_mv_bnd
+    FROM pg_temp.auditstream_move AS m
+   WHERE m.tx = v_mv_tx
+     AND m.rel = v_relid
+     AND m.depth = v_mv_depth
+     AND m.kind = 'B'
+   ORDER BY m.seq DESC
+   LIMIT 1;
+  IF EXISTS (
+    SELECT 1
+      FROM pg_temp.auditstream_move AS m
+     WHERE m.tx = v_mv_tx
+       AND m.rel = v_relid
+       AND m.depth = v_mv_depth
+       AND m.kind = 'A'
+       AND m.seq > COALESCE(v_mv_bnd, 0)
+  ) THEN
+    INSERT INTO pg_temp.auditstream_move (tx, rel, depth, kind)
+    VALUES (v_mv_tx, v_relid, v_mv_depth, 'B');
+  END IF;
+END IF;";
+
+/// `auditstream_insert` / `auditstream_delete` in a transaction that created the marker. While
+/// the level of the parent and depth is open, halves of this statement's kind that its transition
+/// table reports (compared as a multiset of images) are marked as recorded by this statement:
+/// `MERGE` adds the rows it moves to its own `INSERT` and `DELETE` transition tables, and
+/// data-modifying CTEs can mix plain rows with halves. When the level was just closed by the
+/// `AFTER UPDATE` trigger of the same statement (a `MERGE` fires its `INSERT` statement trigger
+/// after its `UPDATE` statement trigger), the `INSERT` trigger leaves out the new rows that the
+/// `AFTER UPDATE` trigger already recorded.
+const MOVE_CLAIM_TEMPLATE: &str = r"__USE__
+v_mv_tx := pg_catalog.pg_current_xact_id();
+v_mv_depth := pg_catalog.pg_trigger_depth();
+SELECT m.seq,
+       m.op,
+       m.ctid,
+       CASE WHEN TG_OP = 'INSERT' THEN m.wi ELSE m.wd END,
+       m.ts = pg_catalog.statement_timestamp()
+  INTO v_mv_lvl, v_mv_lst, v_mv_tid, v_mv_wm, v_mv_ok
+  FROM pg_temp.auditstream_move AS m
+ WHERE m.tx = v_mv_tx
+   AND m.rel = v_relid
+   AND m.depth = v_mv_depth
+   AND m.kind = 'L'
+ ORDER BY m.seq DESC
+ LIMIT 1;
+IF v_mv_lst = 'o' THEN
+  IF TG_OP = 'INSERT' THEN
+    UPDATE pg_temp.auditstream_move AS m
+       SET st = 'c'
+     WHERE m.tx = v_mv_tx
+       AND m.rel = v_relid
+       AND m.depth = v_mv_depth
+       AND m.kind = 'H'
+       AND m.seq > GREATEST(v_mv_lvl, COALESCE(v_mv_wm, 0))
+       AND m.ctid = ANY (ARRAY(
+       SELECT k.tid
+         FROM (
+           SELECT u.tid,
+                  pg_catalog.count(*) FILTER (WHERE u.tid IS NULL) OVER (PARTITION BY u.img, u.rn) AS hit
+             FROM (
+               SELECT NULL::tid AS tid, s.img, pg_catalog.row_number() OVER (PARTITION BY s.img) AS rn
+                 FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS img FROM new_rows AS r) AS s
+               UNION ALL
+               SELECT x.ctid, x.image, pg_catalog.row_number() OVER (PARTITION BY x.image ORDER BY x.seq)
+                 FROM pg_temp.auditstream_move AS x
+                WHERE x.tx = v_mv_tx
+                  AND x.rel = v_relid
+                  AND x.depth = v_mv_depth
+                  AND x.kind = 'H'
+                  AND x.seq > GREATEST(v_mv_lvl, COALESCE(v_mv_wm, 0))
+                  AND x.op = 'I'
+                  AND x.st = 'p'
+             ) AS u
+         ) AS k
+        WHERE k.tid IS NOT NULL
+          AND k.hit > 0
+     ));
+  ELSE
+    UPDATE pg_temp.auditstream_move AS m
+       SET st = 'c'
+     WHERE m.tx = v_mv_tx
+       AND m.rel = v_relid
+       AND m.depth = v_mv_depth
+       AND m.kind = 'H'
+       AND m.seq > GREATEST(v_mv_lvl, COALESCE(v_mv_wm, 0))
+       AND m.ctid = ANY (ARRAY(
+       SELECT k.tid
+         FROM (
+           SELECT u.tid,
+                  pg_catalog.count(*) FILTER (WHERE u.tid IS NULL) OVER (PARTITION BY u.img, u.rn) AS hit
+             FROM (
+               SELECT NULL::tid AS tid, s.img, pg_catalog.row_number() OVER (PARTITION BY s.img) AS rn
+                 FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS img FROM old_rows AS r) AS s
+               UNION ALL
+               SELECT x.ctid, x.image, pg_catalog.row_number() OVER (PARTITION BY x.image ORDER BY x.seq)
+                 FROM pg_temp.auditstream_move AS x
+                WHERE x.tx = v_mv_tx
+                  AND x.rel = v_relid
+                  AND x.depth = v_mv_depth
+                  AND x.kind = 'H'
+                  AND x.seq > GREATEST(v_mv_lvl, COALESCE(v_mv_wm, 0))
+                  AND x.op = 'D'
+                  AND x.st = 'p'
+             ) AS u
+         ) AS k
+        WHERE k.tid IS NOT NULL
+          AND k.hit > 0
+     ));
+  END IF;
+  SELECT x.seq
+    INTO v_mv_wm
+    FROM pg_temp.auditstream_move AS x
+   WHERE x.tx = v_mv_tx
+     AND x.rel = v_relid
+     AND x.depth = v_mv_depth
+     AND x.kind = 'H'
+     AND x.seq > v_mv_lvl
+   ORDER BY x.seq DESC
+   LIMIT 1;
+  UPDATE pg_temp.auditstream_move AS m
+     SET wi = CASE WHEN TG_OP = 'INSERT' THEN COALESCE(v_mv_wm, v_mv_lvl) ELSE m.wi END,
+         wd = CASE WHEN TG_OP = 'DELETE' THEN COALESCE(v_mv_wm, v_mv_lvl) ELSE m.wd END
+   WHERE m.ctid = v_mv_tid;
+ELSIF v_mv_lst = 'c' AND TG_OP = 'INSERT' AND v_mv_ok THEN
+  v_mv_sub := EXISTS (
+    SELECT 1
+      FROM pg_temp.auditstream_move AS m
+     WHERE m.tx = v_mv_tx
+       AND m.rel = v_relid
+       AND m.depth = v_mv_depth
+       AND m.kind = 'S'
+       AND m.seq > v_mv_lvl
+  );
+END IF;";
+
+/// Records the halves of a level once its `AFTER UPDATE` statement trigger resolved the actor.
+///
+/// Halves are taken in firing order. PostgreSQL queues the two halves of a moved row back to
+/// back, so a `DELETE` half directly followed by an `INSERT` half is a candidate pair. Each half
+/// is checked against the statement's transition tables, compared as a multiset of images: an
+/// `UPDATE` puts the old and the new version of every row it moved into its `OLD TABLE` and
+/// `NEW TABLE`, and nothing another statement did. A half that the transition tables report stays
+/// this `UPDATE`'s even when another statement's trigger claimed a row with the same image (rows
+/// of a table without a primary key can be identical): both statements then record it, rather
+/// than neither.
+///
+/// - A `DELETE` half in the `OLD TABLE` was moved by this `UPDATE`: joined with a directly
+///   following `INSERT` half in the `NEW TABLE` it is one `UPDATE` event; without one, the
+///   destination discarded the new row and it is a `DELETE` event.
+/// - A `DELETE` half not in the `OLD TABLE` but announced by the `BEFORE UPDATE` trigger during
+///   this statement (after the newest boundary that the `BEFORE UPDATE` statement trigger records)
+///   was moved by a `MERGE`, which reports moved rows in its `DELETE` and `INSERT` transition
+///   tables instead.
+///   It is joined with a directly following `INSERT` half when that half is not in the `NEW TABLE`
+///   either and its primary key is the one announced for the row; otherwise it is a `DELETE`
+///   event, unless the statement's own `DELETE` trigger already recorded it. An `INSERT` half
+///   that directly follows such a `DELETE` half and was not joined is an `INSERT` event. Rows
+///   moved this way are noted, so the statement's own `INSERT` trigger, which fires next, leaves
+///   them out.
+/// - Any other half belongs to a statement whose own trigger records it.
+const MOVE_EMIT_TEMPLATE: &str = r#"  IF v_mv_emit = 'end' THEN
+    WITH u AS (
+      SELECT 'H'::"char" AS src, m.seq, m.op, m.st, m.image AS img,
+             pg_catalog.row_number() OVER (PARTITION BY m.op, m.image ORDER BY m.seq) AS rn
+        FROM pg_temp.auditstream_move AS m
+       WHERE m.tx = v_mv_tx
+         AND m.rel = v_relid
+         AND m.depth = v_mv_depth
+         AND m.kind = 'H'
+         AND m.seq > v_mv_lvl
+      UNION ALL
+      SELECT 'T'::"char", NULL::bigint, 'D'::"char", 'p'::"char", s.img,
+             pg_catalog.row_number() OVER (PARTITION BY s.img)
+        FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS img FROM old_rows AS r) AS s
+      UNION ALL
+      SELECT 'T'::"char", NULL::bigint, 'I'::"char", 'p'::"char", s.img,
+             pg_catalog.row_number() OVER (PARTITION BY s.img)
+        FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS img FROM new_rows AS r) AS s
+    ), c AS (
+      SELECT k.seq, k.op, CASE WHEN k.q THEN 'p'::"char" ELSE k.st END AS st, k.img AS image, k.q
+        FROM (
+          SELECT u.src, u.seq, u.op, u.st, u.img,
+                 pg_catalog.count(*) FILTER (WHERE u.src = 'T') OVER (PARTITION BY u.op, u.img, u.rn) > 0 AS q
+            FROM u
+        ) AS k
+       WHERE k.src = 'H'
+    ), w AS (
+      SELECT c.seq, c.op, c.st, c.image, c.q,
+             pg_catalog.lag(c.op) OVER o AS p_op,
+             pg_catalog.lag(c.st) OVER o AS p_st,
+             pg_catalog.lag(c.q) OVER o AS p_q,
+             pg_catalog.lag(c.image) OVER o AS p_image,
+             pg_catalog.lead(c.op) OVER o AS n_op,
+             pg_catalog.lead(c.st) OVER o AS n_st,
+             pg_catalog.lead(c.q) OVER o AS n_q,
+             pg_catalog.lead(c.image) OVER o AS n_image
+        FROM c
+      WINDOW o AS (ORDER BY c.seq)
+    ), y AS (
+      SELECT w.*,
+             COALESCE(
+               w.op = 'D' AND w.st = 'p' AND w.n_op = 'I' AND w.n_st = 'p'
+               AND CASE
+                 WHEN w.q THEN w.n_q
+                 WHEN w.n_q THEN false
+                 ELSE (pk_single IS NOT NULL OR pg_catalog.cardinality(pk_cols) > 0)
+                      AND EXISTS (
+                        SELECT 1
+                          FROM pg_temp.auditstream_move AS a
+                         WHERE a.tx = v_mv_tx
+                           AND a.rel = v_relid
+                           AND a.depth = v_mv_depth
+                           AND a.kind = 'A'
+                           AND a.h = pg_catalog.md5(w.image::text)::uuid
+                           AND a.seq > v_mv_bnd
+                           AND a.pk = CASE
+                    WHEN pk_single IS NOT NULL THEN pg_catalog.jsonb_build_object(pk_single, w.n_image->pk_single)
+                    ELSE (
+                      SELECT pg_catalog.jsonb_object_agg(k, w.n_image->k)
+                        FROM pg_catalog.unnest(pk_cols) AS k
+                    )
+                  END
+                      )
+               END,
+               false
+             ) AS pairs,
+             CASE
+               WHEN w.op = 'D' AND w.st = 'p' AND NOT w.q THEN EXISTS (
+                 SELECT 1
+                   FROM pg_temp.auditstream_move AS a
+                  WHERE a.tx = v_mv_tx
+                    AND a.rel = v_relid
+                    AND a.depth = v_mv_depth
+                    AND a.kind = 'A'
+                    AND a.h = pg_catalog.md5(w.image::text)::uuid
+                    AND a.seq > v_mv_bnd
+               )
+               WHEN w.op = 'I' AND w.st = 'p' AND NOT w.q AND w.p_op = 'D' AND (w.p_st = 'c' OR NOT w.p_q) THEN EXISTS (
+                 SELECT 1
+                   FROM pg_temp.auditstream_move AS a
+                  WHERE a.tx = v_mv_tx
+                    AND a.rel = v_relid
+                    AND a.depth = v_mv_depth
+                    AND a.kind = 'A'
+                    AND a.h = pg_catalog.md5(w.p_image::text)::uuid
+                    AND a.seq > v_mv_bnd
+               )
+               ELSE false
+             END AS ann
+        FROM w
+    ), z AS (
+      SELECT y.*, COALESCE(pg_catalog.lag(y.pairs) OVER (ORDER BY y.seq), false) AS paired
+        FROM y
+    ), ev AS (
+      SELECT z.seq, 'UPDATE'::text AS op, z.image AS before, z.n_image AS after, NOT z.q AS noted
+        FROM z
+       WHERE z.pairs
+      UNION ALL
+      SELECT z.seq, 'DELETE'::text, z.image, NULL::jsonb, false
+        FROM z
+       WHERE z.op = 'D' AND z.st = 'p' AND NOT z.pairs AND (z.q OR z.ann)
+      UNION ALL
+      SELECT z.seq, 'INSERT'::text, NULL::jsonb, z.image, NOT z.q
+        FROM z
+       WHERE z.op = 'I' AND z.st = 'p' AND NOT z.paired AND (z.q OR z.ann)
+    ), ins AS (
+      INSERT INTO __S__.changes (
+        source, schema_name, table_name, table_oid, op,
+        record_id, before, after, changed,
+        actor, context, actor_source, db_user, schema_version
+      )
+      SELECT
+        'db',
+        v_schema,
+        v_table,
+        v_relid,
+        ev.op,
+        CASE
+          WHEN pk_single IS NOT NULL THEN pg_catalog.jsonb_build_object(pk_single, COALESCE(ev.after, ev.before)->pk_single)
+          WHEN pg_catalog.cardinality(pk_cols) > 0 THEN (
+            SELECT pg_catalog.jsonb_object_agg(k, COALESCE(ev.after, ev.before)->k)
+              FROM pg_catalog.unnest(pk_cols) AS k
+          )
+        END,
+        ev.before,
+        ev.after,
+        CASE
+          WHEN ev.op = 'UPDATE' THEN ARRAY(
+            SELECT e.k
+              FROM pg_catalog.jsonb_each(ev.after) AS e(k, v)
+             WHERE ev.before->e.k IS DISTINCT FROM e.v
+          )
+        END,
+        v_actor,
+        v_context,
+        v_actor_source,
+        session_user,
+        1
+      FROM ev
+      WHERE ev.op <> 'UPDATE' OR ev.after <> ev.before
+      ORDER BY ev.seq
+      RETURNING 1
+    ), s AS (
+      INSERT INTO pg_temp.auditstream_move (tx, rel, depth, kind, op, image)
+      SELECT v_mv_tx, v_relid, v_mv_depth, 'S', 'I', ev.after
+        FROM ev
+       WHERE ev.noted
+      RETURNING 1
+    )
+    SELECT (SELECT pg_catalog.count(*) FROM ins)::integer + (SELECT pg_catalog.count(*) FROM s)::integer
+      INTO v_mv_n;
+    DELETE FROM pg_temp.auditstream_move AS m
+     WHERE m.tx = v_mv_tx
+       AND m.rel = v_relid
+       AND m.depth = v_mv_depth
+       AND m.kind = 'H'
+       AND m.seq > v_mv_lvl;
+    UPDATE pg_temp.auditstream_move AS m
+       SET op = 'c', ts = pg_catalog.statement_timestamp()
+     WHERE m.ctid = v_mv_tid;
+    RETURN NULL;
+  END IF;"#;
+
+/// `INSERT` recording of a `MERGE` whose `AFTER UPDATE` trigger just recorded rows the statement
+/// moved: those new rows (compared as a multiset of images) are left out, and the notes are
+/// removed.
+const MOVE_INSERT_NOTED_TEMPLATE: &str = r"    IF v_mv_sub THEN
+      WITH k AS (
+        SELECT u.tid, u.img,
+               pg_catalog.count(*) FILTER (WHERE u.tid IS NOT NULL) OVER (PARTITION BY u.img, u.rn) AS noted
+          FROM (
+            SELECT NULL::tid AS tid, s.img, pg_catalog.row_number() OVER (PARTITION BY s.img) AS rn
+              FROM (SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS img FROM new_rows AS r) AS s
+            UNION ALL
+            SELECT x.ctid, x.image, pg_catalog.row_number() OVER (PARTITION BY x.image ORDER BY x.seq)
+              FROM pg_temp.auditstream_move AS x
+             WHERE x.tx = v_mv_tx
+               AND x.rel = v_relid
+               AND x.depth = v_mv_depth
+               AND x.kind = 'S'
+               AND x.seq > v_mv_lvl
+          ) AS u
+      ), d AS (
+        DELETE FROM pg_temp.auditstream_move AS m
+         WHERE m.tx = v_mv_tx
+           AND m.rel = v_relid
+           AND m.depth = v_mv_depth
+           AND m.kind = 'S'
+           AND m.seq > v_mv_lvl
+        RETURNING 1
+      )
+      INSERT INTO __S__.changes (
+        source, schema_name, table_name, table_oid, op,
+        record_id, before, after, changed,
+        actor, context, actor_source, db_user, schema_version
+      )
+      SELECT
+        'db',
+        v_schema,
+        v_table,
+        v_relid,
+        'INSERT',
+        CASE
+          WHEN pk_single IS NOT NULL THEN pg_catalog.jsonb_build_object(pk_single, k.img->pk_single)
+          WHEN pg_catalog.cardinality(pk_cols) > 0 THEN (
+            SELECT pg_catalog.jsonb_object_agg(c, k.img->c)
+              FROM pg_catalog.unnest(pk_cols) AS c
+          )
+        END,
+        NULL,
+        k.img,
+        NULL,
+        v_actor,
+        v_context,
+        v_actor_source,
+        session_user,
+        1
+      FROM k
+      WHERE k.tid IS NULL
+        AND k.noted = 0;
+      RETURN NULL;
+    END IF;";
+
+/// Row-movement entry block of `capture()`, run after the parent validation and the argument
+/// parsing. `capture()` is never installed as a `BEFORE` trigger; the guard keeps the row
+/// unchanged if it ever is. In transactions that created the marker, the `INSERT` and `DELETE`
+/// statement triggers of partitioned tables claim the halves their transition tables report.
+const CAPTURE_MOVE_ENTRY_TEMPLATE: &str = r"  IF TG_WHEN = 'BEFORE' THEN
+    IF TG_LEVEL = 'ROW' THEN
+      IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+      END IF;
+      RETURN NEW;
+    END IF;
+    RETURN NULL;
+  END IF;
+
+  IF TG_NARGS >= 4
+     AND TG_LEVEL = 'STATEMENT'
+     AND TG_OP IN ('INSERT', 'DELETE')
+     AND pg_catalog.to_regclass('pg_temp.auditstream_move_tx') IS NOT NULL THEN
+__CLAIM__
+  END IF;";
+
+/// Entry block of `capture_move()`, run after the parent validation and the argument parsing:
+/// the `BEFORE UPDATE` row trigger (always returns `NEW` unchanged), the `BEFORE` statement
+/// trigger, the two row halves, and the `AFTER UPDATE` statement trigger, which falls through to
+/// resolve the actor and record the halves.
+const MOVE_FUNCTION_ENTRY_TEMPLATE: &str = r"  IF TG_WHEN = 'BEFORE' THEN
+    IF TG_LEVEL = 'ROW' THEN
+      IF TG_OP = 'UPDATE' THEN
+__ANNOUNCE__
+      END IF;
+      IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+      END IF;
+      RETURN NEW;
+    END IF;
+__RESET__
+    RETURN NULL;
+  END IF;
+
+  IF TG_LEVEL = 'ROW' THEN
+    IF TG_OP = 'UPDATE' THEN
+      RETURN NULL;
+    END IF;
+__HALF__
+  END IF;
+
+  IF TG_OP <> 'UPDATE' THEN
+    RETURN NULL;
+  END IF;
+__END__";
+
+const CAPTURE_BODY_TEMPLATE: &str = r#"DECLARE
+  v_actor jsonb;
+  v_context jsonb;
+  v_actor_source text;
+__ACTOR_DECLS__
+  v_arg text;
+  pk_json jsonb;
+  pk_len integer;
+  pk_single text;
+  pk_cols text[];
+  ex_json jsonb;
+  ex_len integer;
+  ex_cols text[];
+  has_ex boolean;
+  v_schema text;
+  v_table text;
+  v_relid oid;
+  v_before jsonb;
+  v_after jsonb;
+  v_record_id jsonb;
+  v_mv_depth integer;
+  v_mv_lvl bigint;
+  v_mv_lst "char";
+  v_mv_wm bigint;
+  v_mv_bnd bigint;
+  v_mv_tid tid;
+  v_mv_emit text;
+  v_mv_sub boolean := false;
+  v_mv_ok boolean;
+  v_mv_n integer;
+  v_mv_m integer;
+  v_mv_rt real;
+  v_mv_acl text;
+  v_mv_flag text;
+  v_mv_tx xid8;
+BEGIN
+  pk_cols := '{}';
+  ex_cols := '{}';
+  has_ex := false;
+
+  IF TG_NARGS >= 4 THEN
+    v_schema := TG_ARGV[2];
+    v_table := TG_ARGV[3];
+    v_relid := pg_catalog.pg_partition_root(TG_RELID);
+    IF v_relid IS NULL
+       OR v_relid::pg_catalog.regclass::pg_catalog.text
+          <> pg_catalog.quote_ident(v_schema) || '.' || pg_catalog.quote_ident(v_table) THEN
+      SELECT c.oid
+        INTO v_relid
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = v_schema
+         AND c.relname = v_table;
+      IF v_relid IS NULL OR (
+        v_relid <> TG_RELID
+        AND NOT EXISTS (
+          SELECT 1
+            FROM pg_catalog.pg_partition_ancestors(TG_RELID) AS a(relid)
+           WHERE a.relid = v_relid
+        )
+      ) THEN
+        RAISE EXCEPTION 'auditstream.capture: trigger relation % is not a partition of %.%',
+          TG_RELID::pg_catalog.regclass, v_schema, v_table
+          USING ERRCODE = '42501';
+      END IF;
+    END IF;
+  ELSE
+    v_schema := TG_TABLE_SCHEMA;
+    v_table := TG_TABLE_NAME;
+    v_relid := TG_RELID;
+  END IF;
+
+  IF TG_OP <> 'TRUNCATE' THEN
+    IF TG_NARGS >= 2 THEN
+      v_arg := TG_ARGV[1];
+      IF v_arg <> '[]' AND v_arg <> '{}' AND v_arg <> '' THEN
+        IF pg_catalog.left(v_arg, 1) = '[' THEN
+          ex_json := v_arg::jsonb;
+          ex_len := pg_catalog.jsonb_array_length(ex_json);
+          IF ex_len = 1 THEN
+            ex_cols := ARRAY[ex_json->>0];
+            has_ex := true;
+          ELSIF ex_len > 1 THEN
+            ex_cols := ARRAY(SELECT pg_catalog.jsonb_array_elements_text(ex_json));
+            has_ex := true;
+          END IF;
+        ELSIF pg_catalog.left(v_arg, 1) = '{' THEN
+          ex_cols := v_arg::text[];
+          has_ex := (pg_catalog.cardinality(ex_cols) > 0);
+        ELSE
+          ex_cols := ARRAY[v_arg];
+          has_ex := true;
+        END IF;
+      END IF;
+    END IF;
+
+    IF TG_NARGS >= 1 THEN
+      v_arg := TG_ARGV[0];
+      IF v_arg <> '[]' AND v_arg <> '{}' AND v_arg <> '' THEN
+        IF pg_catalog.left(v_arg, 1) = '[' THEN
+          pk_json := v_arg::jsonb;
+          pk_len := pg_catalog.jsonb_array_length(pk_json);
+          IF pk_len = 1 THEN
+            pk_single := pk_json->>0;
+          ELSIF pk_len > 1 THEN
+            pk_cols := ARRAY(SELECT pg_catalog.jsonb_array_elements_text(pk_json));
+          END IF;
+        ELSIF pg_catalog.left(v_arg, 1) = '{' THEN
+          pk_cols := v_arg::text[];
+          pk_len := pg_catalog.cardinality(pk_cols);
+          IF pk_len = 1 THEN
+            pk_single := pk_cols[1];
+            pk_cols := '{}';
+          END IF;
+        ELSE
+          pk_single := v_arg;
+        END IF;
+      END IF;
+    END IF;
+  END IF;
+
+__MOVE_ENTRY__
+
+  IF TG_OP = 'UPDATE' AND TG_LEVEL = 'ROW' THEN
+    IF has_ex THEN
+      v_before := pg_catalog.to_jsonb(OLD) - ex_cols;
+      v_after := pg_catalog.to_jsonb(NEW) - ex_cols;
+    ELSE
+      v_before := pg_catalog.to_jsonb(OLD);
+      v_after := pg_catalog.to_jsonb(NEW);
+    END IF;
+    IF v_after = v_before THEN
+      RETURN NULL;
+    END IF;
+  END IF;
+
+  <<resolve_actor>>
+  BEGIN
+__ACTOR__
+  END resolve_actor;
+
+  IF TG_OP = 'TRUNCATE' THEN
+    INSERT INTO __S__.changes (
+      source, schema_name, table_name, table_oid, op,
+      actor, context, actor_source, db_user, schema_version
+    )
+    VALUES (
+      'db', v_schema, v_table, v_relid, 'TRUNCATE',
+      v_actor, v_context, v_actor_source,
+      session_user, 1
+    );
+    RETURN NULL;
+  END IF;
+
+__MOVE_EMIT__
+
+  IF TG_OP = 'UPDATE' AND TG_LEVEL = 'ROW' THEN
+    IF pk_single IS NOT NULL THEN
+      v_record_id := pg_catalog.jsonb_build_object(pk_single, v_after->pk_single);
+    ELSIF pg_catalog.cardinality(pk_cols) > 0 THEN
+      SELECT pg_catalog.jsonb_object_agg(k, v_after->k)
+        INTO v_record_id
+        FROM pg_catalog.unnest(pk_cols) AS k;
+    END IF;
+    INSERT INTO __S__.changes (
+      source, schema_name, table_name, table_oid, op,
+      record_id, before, after, changed,
+      actor, context, actor_source, db_user, schema_version
+    )
+    VALUES (
+      'db',
+      v_schema,
+      v_table,
+      v_relid,
+      'UPDATE',
+      v_record_id,
+      v_before,
+      v_after,
+      ARRAY(
+        SELECT e.k
+          FROM pg_catalog.jsonb_each(v_after) AS e(k, v)
+         WHERE v_before->e.k IS DISTINCT FROM e.v
+      ),
+      v_actor,
+      v_context,
+      v_actor_source,
+      session_user,
+      1
+    );
+    RETURN NULL;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+__MOVE_INSERT_NOTED__
+    IF pk_single IS NOT NULL AND NOT has_ex THEN
+      INSERT INTO __S__.changes (
+        source, schema_name, table_name, table_oid, op,
+        record_id, before, after, changed,
+        actor, context, actor_source, db_user, schema_version
+      )
+      SELECT
+        'db',
+        v_schema,
+        v_table,
+        v_relid,
+        'INSERT',
+        pg_catalog.jsonb_build_object(pk_single, s.row_after->pk_single),
+        NULL,
+        s.row_after,
+        NULL,
+        v_actor,
+        v_context,
+        v_actor_source,
+        session_user,
+        1
+      FROM (
+        SELECT pg_catalog.to_jsonb(r) AS row_after
+          FROM new_rows AS r
+        OFFSET 0
+      ) AS s;
+    ELSE
+      INSERT INTO __S__.changes (
+        source, schema_name, table_name, table_oid, op,
+        record_id, before, after, changed,
+        actor, context, actor_source, db_user, schema_version
+      )
+      SELECT
+        'db',
+        v_schema,
+        v_table,
+        v_relid,
+        'INSERT',
+        CASE
+          WHEN pk_single IS NOT NULL THEN pg_catalog.jsonb_build_object(pk_single, s.row_after->pk_single)
+          WHEN pg_catalog.cardinality(pk_cols) > 0 THEN (
+            SELECT pg_catalog.jsonb_object_agg(k, s.row_after->k)
+              FROM pg_catalog.unnest(pk_cols) AS k
+          )
+        END,
+        NULL,
+        s.row_after,
+        NULL,
+        v_actor,
+        v_context,
+        v_actor_source,
+        session_user,
+        1
+      FROM (
+        SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS row_after
+          FROM new_rows AS r
+        OFFSET 0
+      ) AS s;
+    END IF;
+    RETURN NULL;
+  END IF;
+
+  IF TG_OP = 'DELETE' THEN
+    IF pk_single IS NOT NULL AND NOT has_ex THEN
+      INSERT INTO __S__.changes (
+        source, schema_name, table_name, table_oid, op,
+        record_id, before, after, changed,
+        actor, context, actor_source, db_user, schema_version
+      )
+      SELECT
+        'db',
+        v_schema,
+        v_table,
+        v_relid,
+        'DELETE',
+        pg_catalog.jsonb_build_object(pk_single, s.row_before->pk_single),
+        s.row_before,
+        NULL,
+        NULL,
+        v_actor,
+        v_context,
+        v_actor_source,
+        session_user,
+        1
+      FROM (
+        SELECT pg_catalog.to_jsonb(r) AS row_before
+          FROM old_rows AS r
+        OFFSET 0
+      ) AS s;
+    ELSE
+      INSERT INTO __S__.changes (
+        source, schema_name, table_name, table_oid, op,
+        record_id, before, after, changed,
+        actor, context, actor_source, db_user, schema_version
+      )
+      SELECT
+        'db',
+        v_schema,
+        v_table,
+        v_relid,
+        'DELETE',
+        CASE
+          WHEN pk_single IS NOT NULL THEN pg_catalog.jsonb_build_object(pk_single, s.row_before->pk_single)
+          WHEN pg_catalog.cardinality(pk_cols) > 0 THEN (
+            SELECT pg_catalog.jsonb_object_agg(k, s.row_before->k)
+              FROM pg_catalog.unnest(pk_cols) AS k
+          )
+        END,
+        s.row_before,
+        NULL,
+        NULL,
+        v_actor,
+        v_context,
+        v_actor_source,
+        session_user,
+        1
+      FROM (
+        SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS row_before
+          FROM old_rows AS r
+        OFFSET 0
+      ) AS s;
+    END IF;
+    RETURN NULL;
+  END IF;
+
+  RETURN NULL;
+END"#;
+
+/// Indents every non-empty line of `block` by `spaces` spaces.
+fn indent_block(block: &str, spaces: usize) -> String {
+    let pad = " ".repeat(spaces);
+    block
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("{pad}{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Generates `{schema}.capture()` with inlined actor resolution from
-/// [`render_actor_resolution_body`], single-SPI `UPDATE` `changed[]` computation, and unified
+/// [`render_actor_resolution_body`], single-SPI `UPDATE` `changed[]` computation, unified
 /// `TG_ARGV[0]`/`TG_ARGV[1]` decoding (JSON arrays, PostgreSQL `text[]`, and plain single column
 /// names) while `append_table_triggers()` keeps emitting v0.1.x JSON arrays for lock-free
-/// function-only upgrades.
-#[allow(clippy::too_many_lines)]
+/// function-only upgrades, and the claiming of row-movement halves (ADR-0011). Its body starts
+/// with [`MOVE_PROTOCOL_TOKEN`].
 fn capture_function_sql(schema_q: &str) -> String {
     let inlined_actor = render_actor_resolution_body(&ActorResolutionTargets {
         actor_var: "v_actor",
@@ -834,294 +2215,60 @@ fn capture_function_sql(schema_q: &str) -> String {
         exit_stmt: "EXIT resolve_actor;",
         indent: "  ",
     });
-    let body = format!(
-        "DECLARE\n  \
-  v_actor jsonb;\n  \
-  v_context jsonb;\n  \
-  v_actor_source text;\n\
-{ACTOR_RESOLUTION_DECLS}\n  \
-  v_arg text;\n  \
-  pk_json jsonb;\n  \
-  pk_len integer;\n  \
-  pk_single text;\n  \
-  pk_cols text[] := '{{}}';\n  \
-  ex_json jsonb;\n  \
-  ex_len integer;\n  \
-  ex_cols text[] := '{{}}';\n  \
-  has_ex boolean := false;\n  \
-  v_schema text;\n  \
-  v_table text;\n  \
-  v_relid oid;\n  \
-  v_before jsonb;\n  \
-  v_after jsonb;\n  \
-  v_record_id jsonb;\n\
-BEGIN\n  \
-  IF TG_NARGS >= 4 THEN\n    \
-    v_schema := TG_ARGV[2];\n    \
-    v_table := TG_ARGV[3];\n    \
-    SELECT c.oid\n      \
-      INTO v_relid\n      \
-      FROM pg_catalog.pg_class c\n      \
-      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n     \
-     WHERE n.nspname = v_schema\n       \
-       AND c.relname = v_table;\n    \
-    IF v_relid IS NULL OR (\n      \
-      v_relid <> TG_RELID\n      \
-      AND NOT EXISTS (\n        \
-        SELECT 1\n          \
-          FROM pg_catalog.pg_partition_ancestors(TG_RELID) AS a(relid)\n         \
-         WHERE a.relid = v_relid\n      \
-      )\n    \
-    ) THEN\n      \
-      RAISE EXCEPTION 'auditstream.capture: trigger relation % is not a partition of %.%',\n        \
-        TG_RELID::pg_catalog.regclass, v_schema, v_table\n        \
-        USING ERRCODE = '42501';\n    \
-    END IF;\n  \
-  ELSE\n    \
-    v_schema := TG_TABLE_SCHEMA;\n    \
-    v_table := TG_TABLE_NAME;\n    \
-    v_relid := TG_RELID;\n  \
-  END IF;\n\n  \
-  IF TG_OP <> 'TRUNCATE' THEN\n    \
-    IF TG_NARGS >= 2 THEN\n      \
-      v_arg := TG_ARGV[1];\n      \
-      IF v_arg <> '[]' AND v_arg <> '{{}}' AND v_arg <> '' THEN\n        \
-        IF pg_catalog.left(v_arg, 1) = '[' THEN\n          \
-          ex_json := v_arg::jsonb;\n          \
-          ex_len := pg_catalog.jsonb_array_length(ex_json);\n          \
-          IF ex_len = 1 THEN\n            \
-            ex_cols := ARRAY[ex_json->>0];\n            \
-            has_ex := true;\n          \
-          ELSIF ex_len > 1 THEN\n            \
-            ex_cols := ARRAY(SELECT pg_catalog.jsonb_array_elements_text(ex_json));\n            \
-            has_ex := true;\n          \
-          END IF;\n        \
-        ELSIF pg_catalog.left(v_arg, 1) = '{{' THEN\n          \
-          ex_cols := v_arg::text[];\n          \
-          has_ex := (pg_catalog.cardinality(ex_cols) > 0);\n        \
-        ELSE\n          \
-          ex_cols := ARRAY[v_arg];\n          \
-          has_ex := true;\n        \
-        END IF;\n      \
-      END IF;\n    \
-    END IF;\n\n    \
-    IF TG_OP = 'UPDATE' THEN\n      \
-      IF has_ex THEN\n        \
-        v_before := pg_catalog.to_jsonb(OLD) - ex_cols;\n        \
-        v_after := pg_catalog.to_jsonb(NEW) - ex_cols;\n      \
-      ELSE\n        \
-        v_before := pg_catalog.to_jsonb(OLD);\n        \
-        v_after := pg_catalog.to_jsonb(NEW);\n      \
-      END IF;\n      \
-      IF v_after = v_before THEN\n        \
-        RETURN NULL;\n      \
-      END IF;\n    \
-    END IF;\n  \
-  END IF;\n\n  \
-  <<resolve_actor>>\n  \
-  BEGIN\n\
-{inlined_actor}\n  \
-  END resolve_actor;\n\n  \
-  IF TG_OP = 'TRUNCATE' THEN\n    \
-    INSERT INTO {schema_q}.changes (\n      \
-      source, schema_name, table_name, table_oid, op,\n      \
-      actor, context, actor_source, db_user, schema_version\n    \
-    )\n    \
-    VALUES (\n      \
-      'db', v_schema, v_table, v_relid, 'TRUNCATE',\n      \
-      v_actor, v_context, v_actor_source,\n      \
-      session_user, 1\n    \
-    );\n    \
-    RETURN NULL;\n  \
-  END IF;\n\n  \
-  IF TG_NARGS >= 1 THEN\n    \
-    v_arg := TG_ARGV[0];\n    \
-    IF v_arg <> '[]' AND v_arg <> '{{}}' AND v_arg <> '' THEN\n      \
-      IF pg_catalog.left(v_arg, 1) = '[' THEN\n        \
-        pk_json := v_arg::jsonb;\n        \
-        pk_len := pg_catalog.jsonb_array_length(pk_json);\n        \
-        IF pk_len = 1 THEN\n          \
-          pk_single := pk_json->>0;\n        \
-        ELSIF pk_len > 1 THEN\n          \
-          pk_cols := ARRAY(SELECT pg_catalog.jsonb_array_elements_text(pk_json));\n        \
-        END IF;\n      \
-      ELSIF pg_catalog.left(v_arg, 1) = '{{' THEN\n        \
-        pk_cols := v_arg::text[];\n        \
-        pk_len := pg_catalog.cardinality(pk_cols);\n        \
-        IF pk_len = 1 THEN\n          \
-          pk_single := pk_cols[1];\n          \
-          pk_cols := '{{}}';\n        \
-        END IF;\n      \
-      ELSE\n        \
-        pk_single := v_arg;\n      \
-      END IF;\n    \
-    END IF;\n  \
-  END IF;\n\n  \
-  IF TG_OP = 'UPDATE' THEN\n    \
-    IF pk_single IS NOT NULL THEN\n      \
-      v_record_id := pg_catalog.jsonb_build_object(pk_single, v_after->pk_single);\n    \
-    ELSIF pg_catalog.cardinality(pk_cols) > 0 THEN\n      \
-      SELECT pg_catalog.jsonb_object_agg(k, v_after->k)\n        \
-        INTO v_record_id\n        \
-        FROM pg_catalog.unnest(pk_cols) AS k;\n    \
-    END IF;\n    \
-    INSERT INTO {schema_q}.changes (\n      \
-      source, schema_name, table_name, table_oid, op,\n      \
-      record_id, before, after, changed,\n      \
-      actor, context, actor_source, db_user, schema_version\n    \
-    )\n    \
-    VALUES (\n      \
-      'db',\n      \
-      v_schema,\n      \
-      v_table,\n      \
-      v_relid,\n      \
-      'UPDATE',\n      \
-      v_record_id,\n      \
-      v_before,\n      \
-      v_after,\n      \
-      ARRAY(\n        \
-        SELECT e.k\n          \
-          FROM pg_catalog.jsonb_each(v_after) AS e(k, v)\n         \
-         WHERE v_before->e.k IS DISTINCT FROM e.v\n      \
-      ),\n      \
-      v_actor,\n      \
-      v_context,\n      \
-      v_actor_source,\n      \
-      session_user,\n      \
-      1\n    \
-    );\n    \
-    RETURN NULL;\n  \
-  END IF;\n\n  \
-  IF TG_OP = 'INSERT' THEN\n    \
-    IF pk_single IS NOT NULL AND NOT has_ex THEN\n      \
-      INSERT INTO {schema_q}.changes (\n        \
-        source, schema_name, table_name, table_oid, op,\n        \
-        record_id, before, after, changed,\n        \
-        actor, context, actor_source, db_user, schema_version\n      \
-      )\n      \
-      SELECT\n        \
-        'db',\n        \
-        v_schema,\n        \
-        v_table,\n        \
-        v_relid,\n        \
-        'INSERT',\n        \
-        pg_catalog.jsonb_build_object(pk_single, s.row_after->pk_single),\n        \
-        NULL,\n        \
-        s.row_after,\n        \
-        NULL,\n        \
-        v_actor,\n        \
-        v_context,\n        \
-        v_actor_source,\n        \
-        session_user,\n        \
-        1\n      \
-      FROM (\n        \
-        SELECT pg_catalog.to_jsonb(r) AS row_after\n          \
-          FROM new_rows AS r\n        \
-        OFFSET 0\n      \
-      ) AS s;\n    \
-    ELSE\n      \
-      INSERT INTO {schema_q}.changes (\n        \
-        source, schema_name, table_name, table_oid, op,\n        \
-        record_id, before, after, changed,\n        \
-        actor, context, actor_source, db_user, schema_version\n      \
-      )\n      \
-      SELECT\n        \
-        'db',\n        \
-        v_schema,\n        \
-        v_table,\n        \
-        v_relid,\n        \
-        'INSERT',\n        \
-        CASE\n          \
-          WHEN pk_single IS NOT NULL THEN pg_catalog.jsonb_build_object(pk_single, s.row_after->pk_single)\n          \
-          WHEN pg_catalog.cardinality(pk_cols) > 0 THEN (\n            \
-            SELECT pg_catalog.jsonb_object_agg(k, s.row_after->k)\n              \
-              FROM pg_catalog.unnest(pk_cols) AS k\n          \
-          )\n        \
-        END,\n        \
-        NULL,\n        \
-        s.row_after,\n        \
-        NULL,\n        \
-        v_actor,\n        \
-        v_context,\n        \
-        v_actor_source,\n        \
-        session_user,\n        \
-        1\n      \
-      FROM (\n        \
-        SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS row_after\n          \
-          FROM new_rows AS r\n        \
-        OFFSET 0\n      \
-      ) AS s;\n    \
-    END IF;\n    \
-    RETURN NULL;\n  \
-  END IF;\n\n  \
-  IF TG_OP = 'DELETE' THEN\n    \
-    IF pk_single IS NOT NULL AND NOT has_ex THEN\n      \
-      INSERT INTO {schema_q}.changes (\n        \
-        source, schema_name, table_name, table_oid, op,\n        \
-        record_id, before, after, changed,\n        \
-        actor, context, actor_source, db_user, schema_version\n      \
-      )\n      \
-      SELECT\n        \
-        'db',\n        \
-        v_schema,\n        \
-        v_table,\n        \
-        v_relid,\n        \
-        'DELETE',\n        \
-        pg_catalog.jsonb_build_object(pk_single, s.row_before->pk_single),\n        \
-        s.row_before,\n        \
-        NULL,\n        \
-        NULL,\n        \
-        v_actor,\n        \
-        v_context,\n        \
-        v_actor_source,\n        \
-        session_user,\n        \
-        1\n      \
-      FROM (\n        \
-        SELECT pg_catalog.to_jsonb(r) AS row_before\n          \
-          FROM old_rows AS r\n        \
-        OFFSET 0\n      \
-      ) AS s;\n    \
-    ELSE\n      \
-      INSERT INTO {schema_q}.changes (\n        \
-        source, schema_name, table_name, table_oid, op,\n        \
-        record_id, before, after, changed,\n        \
-        actor, context, actor_source, db_user, schema_version\n      \
-      )\n      \
-      SELECT\n        \
-        'db',\n        \
-        v_schema,\n        \
-        v_table,\n        \
-        v_relid,\n        \
-        'DELETE',\n        \
-        CASE\n          \
-          WHEN pk_single IS NOT NULL THEN pg_catalog.jsonb_build_object(pk_single, s.row_before->pk_single)\n          \
-          WHEN pg_catalog.cardinality(pk_cols) > 0 THEN (\n            \
-            SELECT pg_catalog.jsonb_object_agg(k, s.row_before->k)\n              \
-              FROM pg_catalog.unnest(pk_cols) AS k\n          \
-          )\n        \
-        END,\n        \
-        s.row_before,\n        \
-        NULL,\n        \
-        NULL,\n        \
-        v_actor,\n        \
-        v_context,\n        \
-        v_actor_source,\n        \
-        session_user,\n        \
-        1\n      \
-      FROM (\n        \
-        SELECT CASE WHEN has_ex THEN pg_catalog.to_jsonb(r) - ex_cols ELSE pg_catalog.to_jsonb(r) END AS row_before\n          \
-          FROM old_rows AS r\n        \
-        OFFSET 0\n      \
-      ) AS s;\n    \
-    END IF;\n    \
-    RETURN NULL;\n  \
-  END IF;\n\n  \
-  RETURN NULL;\n\
-END"
+    let with_use = |template: &str| template.replace("__USE__", MOVE_USE_TEMPLATE);
+    let move_entry = CAPTURE_MOVE_ENTRY_TEMPLATE.replace(
+        "__CLAIM__",
+        &indent_block(&with_use(MOVE_CLAIM_TEMPLATE), 4),
     );
-    let tag = dollar_tag_avoiding(&[schema_q, &body]);
+    let body = format!("-- {MOVE_PROTOCOL_TOKEN}\n{CAPTURE_BODY_TEMPLATE}")
+        .replace("__ACTOR_DECLS__", ACTOR_RESOLUTION_DECLS)
+        .replace("__MOVE_ENTRY__", &move_entry)
+        .replace("__ACTOR__", &inlined_actor)
+        .replace("__MOVE_EMIT__", "")
+        .replace("__MOVE_INSERT_NOTED__", MOVE_INSERT_NOTED_TEMPLATE)
+        .replace("__S__", schema_q);
+    trigger_function_sql(schema_q, "capture", &body)
+}
+
+/// Generates `{schema}.capture_move()`, the function of the five row-movement triggers
+/// (ADR-0011): the parent validation and argument parsing of `capture()`, then the announcement,
+/// reset, halves and recording of moves, with the same inlined actor resolution.
+fn capture_move_function_sql(schema_q: &str, schema_lit: &str) -> String {
+    let inlined_actor = render_actor_resolution_body(&ActorResolutionTargets {
+        actor_var: "v_actor",
+        context_var: "v_context",
+        source_var: "v_actor_source",
+        exit_stmt: "EXIT resolve_actor;",
+        indent: "  ",
+    });
+    let with_use = |template: &str| template.replace("__USE__", MOVE_USE_TEMPLATE);
+    let entry = MOVE_FUNCTION_ENTRY_TEMPLATE
+        .replace("__ANNOUNCE__", &indent_block(MOVE_ANNOUNCE_TEMPLATE, 8))
+        .replace(
+            "__RESET__",
+            &indent_block(&with_use(MOVE_RESET_TEMPLATE), 4),
+        )
+        .replace("__HALF__", &indent_block(&with_use(MOVE_HALF_TEMPLATE), 4))
+        .replace("__END__", &indent_block(&with_use(MOVE_END_TEMPLATE), 2));
+    let (prelude, _) = CAPTURE_BODY_TEMPLATE
+        .split_once("__MOVE_ENTRY__")
+        .expect("capture body has a row-movement entry point");
+    let body = format!(
+        "{prelude}{entry}\n\n  <<resolve_actor>>\n  BEGIN\n__ACTOR__\n  END resolve_actor;\n\n{MOVE_EMIT_TEMPLATE}\n\n  RETURN NULL;\nEND"
+    )
+    .replace("__ACTOR_DECLS__", ACTOR_RESOLUTION_DECLS)
+    .replace("__ACTOR__", &inlined_actor)
+    .replace("__SCHEMA_LIT__", schema_lit)
+    .replace("__PROTOCOL_TOKEN__", &quote_literal(MOVE_PROTOCOL_TOKEN))
+    .replace("__S__", schema_q);
+    trigger_function_sql(schema_q, MOVE_FUNCTION, &body)
+}
+
+/// Wraps a trigger function body into its `CREATE OR REPLACE FUNCTION` statement.
+fn trigger_function_sql(schema_q: &str, name: &str, body: &str) -> String {
+    let tag = dollar_tag_avoiding(&[schema_q, body]);
     format!(
-        "CREATE OR REPLACE FUNCTION {schema_q}.capture()\n\
+        "CREATE OR REPLACE FUNCTION {schema_q}.{name}()\n\
 RETURNS trigger\n\
 LANGUAGE plpgsql\n\
 SECURITY DEFINER\n\

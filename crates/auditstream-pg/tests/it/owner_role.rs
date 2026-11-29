@@ -2127,3 +2127,151 @@ async fn upgrade_stops_on_large_objects_of_the_previous_owner_role_and_verify_re
         report.findings
     );
 }
+
+/// Moves a row of `public.p` in `conn`, which leaves the row-movement state of that session (a
+/// temporary table and sequence owned by the owner role) behind.
+async fn move_p_row(conn: &mut PgConnection, id: i32) -> Result<(), sqlx::Error> {
+    conn.execute(AssertSqlSafe(format!(
+        "UPDATE public.p SET k = CASE k WHEN 'a' THEN 'b' ELSE 'a' END WHERE id = {id}"
+    )))
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn row_movement_state_of_open_sessions_never_stops_setup_or_verify() {
+    let mut db = TestDb::new().await.expect("database");
+    let owner_a = format!("own_a_{}", Uuid::new_v4().simple());
+    let owner_b = format!("own_b_{}", Uuid::new_v4().simple());
+    db.track_role(&owner_a);
+    db.track_role(&owner_b);
+    db.execute_batch(
+        "CREATE TABLE public.p (id int NOT NULL, k text NOT NULL, PRIMARY KEY (id, k)) \
+           PARTITION BY LIST (k); \
+         CREATE TABLE public.p_a PARTITION OF public.p FOR VALUES IN ('a'); \
+         CREATE TABLE public.p_b PARTITION OF public.p FOR VALUES IN ('b'); \
+         INSERT INTO public.p SELECT g, 'a' FROM pg_catalog.generate_series(1, 10) g",
+    )
+    .await
+    .expect("partitioned table");
+    let tables = vec![
+        TableTriggerSpec::new(
+            "public",
+            "p",
+            vec!["id".to_owned(), "k".to_owned()],
+            Vec::new(),
+        )
+        .partitioned()
+        .with_partition_key_columns(vec!["k".to_owned()]),
+    ];
+    let setup = |owner: &str| {
+        migrations::install_statements(&DdlOptions::default().with_owner_role(owner), &tables)
+            .expect("install statements")
+    };
+    let verify_as =
+        |owner: &str| VerifyOptions::new(DEFAULT_SCHEMA, tables.clone()).with_owner_role(owner);
+    let assert_clean = |report: &verify::VerifyReport| {
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.kind == FindingKind::PartitionedTable),
+            "{:?}",
+            report.findings
+        );
+    };
+    db.execute_statements(&setup(&owner_a))
+        .await
+        .expect("install with owner A");
+
+    // Two sessions move rows and keep their row-movement state, owned by owner A.
+    let mut s1 = PgConnection::connect(db.url()).await.expect("session 1");
+    let mut s2 = PgConnection::connect(db.url()).await.expect("session 2");
+    move_p_row(&mut s1, 1).await.expect("move in session 1");
+    move_p_row(&mut s2, 2).await.expect("move in session 2");
+    let state_of = |role: &str| {
+        format!(
+            "SELECT count(*) FROM pg_catalog.pg_class c \
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+              WHERE n.nspname ~ '^pg_temp_[0-9]+$' AND c.relname LIKE 'auditstream\\_move%' \
+                AND c.relkind IN ('r', 'S') AND c.relowner = {}::pg_catalog.regrole",
+            quote_literal(role)
+        )
+    };
+    assert_eq!(
+        db.query_scalar_i64(&state_of(&owner_a))
+            .await
+            .expect("state"),
+        4
+    );
+
+    // A refresh while that state exists, and verify, see nothing wrong.
+    db.execute_statements(&setup(&owner_a))
+        .await
+        .expect("refresh with owner A");
+    assert_clean(
+        &verify::check_with_options(db.pool(), &verify_as(&owner_a))
+            .await
+            .expect("verify"),
+    );
+
+    // Handing the history over to owner B leaves the sessions' state with owner A; the sessions
+    // cannot move rows under owner B until they reconnect or run DISCARD TEMP, and nothing is
+    // recorded or changed by the failed statement.
+    db.execute_statements(&setup(&owner_b))
+        .await
+        .expect("hand over to owner B");
+    assert_clean(
+        &verify::check_with_options(db.pool(), &verify_as(&owner_b))
+            .await
+            .expect("verify"),
+    );
+    let err = move_p_row(&mut s1, 1)
+        .await
+        .expect_err("state owned by the previous owner role is not used");
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+
+    // Handing it back to owner A adopts a role that owns only that state in this database: the
+    // adoption checks accept it, the sessions move rows again, and verify is clean.
+    db.execute_statements(&setup(&owner_a))
+        .await
+        .expect("adopt owner A again while sessions hold its row-movement state");
+    move_p_row(&mut s1, 1).await.expect("move in session 1");
+    move_p_row(&mut s2, 2).await.expect("move in session 2");
+    assert_clean(
+        &verify::check_with_options(db.pool(), &verify_as(&owner_a))
+            .await
+            .expect("verify"),
+    );
+
+    // Any other object owned by the role still stops the adoption, temporary or not.
+    db.execute_statements(&setup(&owner_b))
+        .await
+        .expect("hand over to owner B again");
+    s2.execute(AssertSqlSafe(format!(
+        "CREATE TEMP TABLE other_state (id int); ALTER TABLE pg_temp.other_state OWNER TO {}",
+        quote_ident(&owner_a)
+    )))
+    .await
+    .expect("a temporary table owned by owner A");
+    let err = db
+        .execute_statements(&setup(&owner_a))
+        .await
+        .expect_err("the owner role must own nothing but its row-movement state");
+    let pg_err = pg_error(&err);
+    assert_eq!(pg_err.code(), "42501");
+    assert!(
+        pg_err.message().contains("other_state"),
+        "{}",
+        pg_err.message()
+    );
+    assert!(
+        !pg_err.message().contains("auditstream_move"),
+        "{}",
+        pg_err.message()
+    );
+
+    s1.close().await.expect("close session 1");
+    s2.close().await.expect("close session 2");
+}

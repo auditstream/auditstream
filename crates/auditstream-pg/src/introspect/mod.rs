@@ -130,6 +130,11 @@ pub struct TableInfo {
     pub primary_key: Vec<String>,
     /// Child partitions (and sub-partitions) for partitioned tables, empty for ordinary tables.
     pub partitions: Vec<PartitionInfo>,
+    /// For partitioned tables, the columns of the partition keys at every level of the partition
+    /// tree, including the columns that expression keys reference, named as in this table and
+    /// sorted; `None` for ordinary tables, when the catalog names no column for an expression key,
+    /// and when a key expression references the whole row.
+    pub partition_key_columns: Option<Vec<String>>,
 }
 
 /// Lists all non-system user schema names in deterministic alphabetical order, excluding
@@ -218,14 +223,22 @@ pub async fn tables_with_options(
     let column_rows = fetch_column_rows(&mut tx, &table_oids).await?;
     let pk_rows = fetch_pk_rows(&mut tx, &table_oids).await?;
     let partition_rows = fetch_partition_rows(&mut tx, &partitioned_oids).await?;
+    let key_rows = fetch_partition_key_rows(&mut tx, &partitioned_oids).await?;
     tx.commit().await?;
 
-    Ok(assemble_tables(
-        table_rows,
-        column_rows,
-        pk_rows,
-        partition_rows,
-    ))
+    let mut tables = assemble_tables(table_rows, column_rows, pk_rows, partition_rows);
+    let keys_by_oid: HashMap<i64, PartitionKeyRow> =
+        key_rows.into_iter().map(|r| (r.root_oid, r)).collect();
+    for table in &mut tables {
+        if table.kind != TableKind::Partitioned {
+            continue;
+        }
+        table.partition_key_columns = keys_by_oid
+            .get(&i64::from(table.oid))
+            .filter(|row| !row.unresolved && !row.columns.is_empty())
+            .map(|row| row.columns.clone());
+    }
+    Ok(tables)
 }
 
 async fn validate_schemas(
@@ -335,6 +348,92 @@ async fn fetch_pk_rows(
     .await
 }
 
+/// Partition key columns of each partitioned table in `partitioned_oids`, over its whole
+/// partition tree, mapped by name to the root's columns: the columns of column keys, and the
+/// columns that expression keys reference (PostgreSQL records each of them in `pg_depend` as an
+/// internal dependency of the column on its own table). `unresolved` is set when a level has an
+/// expression key and the catalog names no column for that level, or when a key expression of a
+/// level references the whole row (a whole-row `Var`, `varattno` 0, for which `pg_depend` records
+/// nothing): the trigger then compares the whole row.
+async fn fetch_partition_key_rows(
+    conn: &mut PgConnection,
+    partitioned_oids: &[i64],
+) -> Result<Vec<PartitionKeyRow>, sqlx::Error> {
+    if partitioned_oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "WITH RECURSIVE tree(root_oid, rel_oid) AS ( \
+           SELECT x::pg_catalog.oid, x::pg_catalog.oid \
+             FROM pg_catalog.unnest($1::bigint[]) AS x \
+           UNION ALL \
+           SELECT tree.root_oid, i.inhrelid \
+             FROM tree \
+             JOIN pg_catalog.pg_inherits i ON i.inhparent = tree.rel_oid \
+         ), levels AS ( \
+           SELECT tree.root_oid, tree.rel_oid, \
+                  0::pg_catalog.int2 = ANY (pt.partattrs::pg_catalog.int2[]) AS has_expression, \
+                  COALESCE( \
+                    pt.partexprs::pg_catalog.text ~ '[{]VAR [^{}]*:varattno 0 ', \
+                    false \
+                  ) AS has_whole_row \
+             FROM tree \
+             JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid = tree.rel_oid \
+         ), keys AS ( \
+           SELECT levels.root_oid, levels.rel_oid, k.attnum \
+             FROM levels \
+             JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid = levels.rel_oid \
+             CROSS JOIN LATERAL pg_catalog.unnest(pt.partattrs::pg_catalog.int2[]) AS k(attnum) \
+            WHERE k.attnum > 0 \
+           UNION \
+           SELECT levels.root_oid, levels.rel_oid, d.objsubid::pg_catalog.int2 \
+             FROM levels \
+             JOIN pg_catalog.pg_depend d \
+               ON d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+              AND d.objid = levels.rel_oid \
+              AND d.objsubid > 0 \
+              AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+              AND d.refobjid = levels.rel_oid \
+              AND d.refobjsubid = 0 \
+              AND d.deptype = 'i' \
+            WHERE levels.has_expression \
+         ), named AS ( \
+           SELECT keys.root_oid, keys.rel_oid, a.attname \
+             FROM keys \
+             JOIN pg_catalog.pg_attribute a \
+               ON a.attrelid = keys.rel_oid AND a.attnum = keys.attnum AND NOT a.attisdropped \
+         ) \
+         SELECT \
+           levels.root_oid::bigint AS root_oid, \
+           pg_catalog.bool_or( \
+             levels.has_whole_row \
+             OR (levels.has_expression \
+             AND NOT EXISTS ( \
+               SELECT 1 \
+                 FROM pg_catalog.pg_depend d \
+                WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+                  AND d.objid = levels.rel_oid \
+                  AND d.objsubid > 0 \
+                  AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+                  AND d.refobjid = levels.rel_oid \
+                  AND d.refobjsubid = 0 \
+                  AND d.deptype = 'i' \
+             )) \
+           ) AS unresolved, \
+           COALESCE( \
+             (SELECT pg_catalog.array_agg(DISTINCT named.attname::text ORDER BY named.attname::text) \
+                FROM named \
+               WHERE named.root_oid = levels.root_oid), \
+             '{}'::text[] \
+           ) AS columns \
+         FROM levels \
+         GROUP BY levels.root_oid",
+    )
+    .bind(partitioned_oids)
+    .fetch_all(&mut *conn)
+    .await
+}
+
 async fn fetch_partition_rows(
     conn: &mut PgConnection,
     partitioned_oids: &[i64],
@@ -423,6 +522,7 @@ fn assemble_tables(
             columns,
             primary_key,
             partitions,
+            partition_key_columns: None,
         });
     }
 
@@ -508,6 +608,13 @@ struct ColumnRow {
 struct PkRow {
     table_oid: i64,
     column_name: String,
+}
+
+#[derive(Debug, FromRow)]
+struct PartitionKeyRow {
+    root_oid: i64,
+    unresolved: bool,
+    columns: Vec<String>,
 }
 
 #[derive(Debug, FromRow)]

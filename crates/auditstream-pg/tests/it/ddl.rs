@@ -720,6 +720,63 @@ async fn alter_default_privileges_cannot_grant_writes_on_changes_or_child_partit
             "expected SQLSTATE 42501 on parent spoof, got: {spoof_insert_err}"
         );
 
+        // The row-movement statement triggers are validated the same way before they open a
+        // window or frame for the named parent.
+        db_admin
+            .execute(
+                "DROP TRIGGER spoof_insert ON public.unrelated_evil; \
+                 INSERT INTO public.unrelated_evil (id, status) VALUES (1, 'a'), (2, 'b');",
+            )
+            .await
+            .expect("drop spoofed insert trigger and seed rows");
+        for (timing, statement) in [
+            (
+                "BEFORE UPDATE",
+                "UPDATE public.unrelated_evil SET status = 'x'",
+            ),
+            (
+                "AFTER UPDATE",
+                "UPDATE public.unrelated_evil SET status = 'y'",
+            ),
+            (
+                "BEFORE INSERT",
+                "INSERT INTO public.unrelated_evil VALUES (3, 'c')",
+            ),
+            (
+                "BEFORE DELETE",
+                "DELETE FROM public.unrelated_evil WHERE id = 1",
+            ),
+        ] {
+            db_admin
+                .execute(AssertSqlSafe(format!(
+                    "CREATE TRIGGER spoof_move {timing} ON public.unrelated_evil \
+                     FOR EACH STATEMENT \
+                     EXECUTE FUNCTION auditstream.capture('[\"id\"]', '[]', 'public', 'invoice')"
+                )))
+                .await
+                .expect("create spoofed row-movement statement trigger");
+            let err = db_admin
+                .execute(statement)
+                .await
+                .expect_err("capture() must reject a statement trigger on an unrelated table");
+            assert_eq!(
+                err.as_database_error()
+                    .and_then(sqlx::error::DatabaseError::code)
+                    .as_deref(),
+                Some("42501"),
+                "expected SQLSTATE 42501 for {timing} spoof, got: {err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("is not a partition of public.invoice"),
+                "{timing}: {err}"
+            );
+            db_admin
+                .execute("DROP TRIGGER spoof_move ON public.unrelated_evil")
+                .await
+                .expect("drop spoofed row-movement trigger");
+        }
+
         // Also inject leaked grants on a historical partition, SELECT WITH GRANT OPTION on changes,
         // column-level UPDATE on changes, sequence grants, and function grants to verify re-running
         // DDL heals all of them (including mixed-case/hyphenated app_roles).

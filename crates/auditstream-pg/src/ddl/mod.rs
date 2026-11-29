@@ -305,7 +305,11 @@ FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database())"
 /// are not exempt either.
 ///
 /// The derived owner role name is predictable, so another role on the server can create it first
-/// and keep a membership in it. Uses the variables `owner_name text`, `owner_oid oid`,
+/// and keep a membership in it. The row-movement state that sessions keep in their temporary
+/// schemas (ADR-0011: temporary relations named `auditstream_move`, `auditstream_move_seq` and
+/// `auditstream_move_tx`, created by `capture_move()` as the owner role) does not count as
+/// owning objects: it exists whenever sessions moved rows under that role, also while a migration
+/// adopts it again. Uses the variables `owner_name text`, `owner_oid oid`,
 /// `schema_oid oid`, `trusted text[]`, `problem text`, `first_holder text` and `grant_hint text`.
 #[allow(clippy::too_many_lines)]
 fn adopted_owner_role_checks_sql(trusted: &str) -> String {
@@ -390,7 +394,16 @@ fn adopted_owner_role_checks_sql(trusted: &str) -> String {
      AND i.schema IS DISTINCT FROM (SELECT n.nspname::text FROM pg_catalog.pg_namespace n
                                      WHERE n.oid = schema_oid)
      AND NOT (s.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass
-              AND s.objid IS NOT DISTINCT FROM schema_oid);
+              AND s.objid IS NOT DISTINCT FROM schema_oid)
+     AND NOT EXISTS (
+       SELECT 1
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace tn ON tn.oid = c.relnamespace
+        WHERE s.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+          AND c.oid = s.objid
+          AND c.relpersistence = 't'
+          AND tn.nspname ~ '^pg_temp_[0-9]+$'
+          AND c.relname IN ('auditstream_move', 'auditstream_move_seq', 'auditstream_move_tx'));
   IF problem IS NOT NULL THEN
     RAISE EXCEPTION 'Auditstream owner role % already owns objects in this database: %', owner_name, problem
       USING ERRCODE = '42501',
@@ -998,8 +1011,8 @@ pub(crate) fn generate_parts(options: &DdlOptions) -> GeneratedDdl {
 /// `pg_identify_object`) and `owner_name` (`NULL` for triggers and rules).
 ///
 /// Auditstream creates `changes` and its partitions (`changes_default` and `changes_YYYY_MM`) with
-/// their indexes, row types and identity sequence, and `capture()`, `resolve_actor()`, and
-/// `log_event(text, jsonb, jsonb)`. Every other relation, type, routine, operator, operator class
+/// their indexes, row types and identity sequence, and `capture()`, `capture_move()`,
+/// `resolve_actor()`, and `log_event(text, jsonb, jsonb)`. Every other relation, type, routine, operator, operator class
 /// or family, collation, conversion, text search object, statistics object or extension in the
 /// schema is listed. `with_history_triggers_and_rules` also lists triggers and rules on the
 /// history tables; `skip_helper_names` leaves out routines named like the three functions, whose
@@ -1012,9 +1025,9 @@ pub(crate) fn unexpected_objects_sql(
     use std::fmt::Write as _;
 
     let helpers = if skip_helper_names {
-        "p.proname IN ('capture', 'resolve_actor', 'log_event')".to_owned()
+        "p.proname IN ('capture', 'capture_move', 'resolve_actor', 'log_event')".to_owned()
     } else {
-        "(p.prokind = 'f' AND ((p.proname IN ('capture', 'resolve_actor') AND p.pronargs = 0) \
+        "(p.prokind = 'f' AND ((p.proname IN ('capture', 'capture_move', 'resolve_actor') AND p.pronargs = 0) \
          OR (p.proname = 'log_event' AND p.proargtypes = (ARRAY[\
          'pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid, \
          'pg_catalog.jsonb'::pg_catalog.regtype::pg_catalog.oid, \
@@ -1109,8 +1122,8 @@ pub(crate) fn unexpected_objects_sql(
 }
 
 /// Moves the audit schema and the objects Auditstream creates in it (`changes` and its partitions
-/// with their indexes and identity sequence, `capture()`, `resolve_actor()`, and
-/// `log_event(text, jsonb, jsonb)`) from a previous owner role (such as the v0.1 role
+/// with their indexes and identity sequence, `capture()`, `capture_move()`, `resolve_actor()`,
+/// and `log_event(text, jsonb, jsonb)`) from a previous owner role (such as the v0.1 role
 /// `auditstream_owner`, which may still serve other databases) to this database's owner role.
 ///
 /// Before it changes anything, it stops with `55000` when the schema holds any other object (see
@@ -1201,7 +1214,7 @@ BEGIN
       JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
      WHERE p.pronamespace = schema_oid
-       AND p.proname = 'capture'
+       AND p.proname IN ('capture', 'capture_move')
        AND NOT c.relispartition
      ORDER BY 1, 2
   LOOP
@@ -1570,17 +1583,17 @@ pub(crate) const HISTORY_CHECKS: &[(&str, &str, &str)] = &[
     (
         "changes_source_check",
         "CHECK ((source = ANY (ARRAY['db'::text, 'app'::text])))",
-        "CHECK (source IN ('db', 'app'))",
+        "CHECK (source OPERATOR(pg_catalog.=) ANY (ARRAY['db', 'app']))",
     ),
     (
         "changes_actor_source_check",
         "CHECK (((actor_source IS NULL) OR (actor_source = ANY (ARRAY['set_config'::text, 'comment'::text, 'jwt'::text, 'invalid'::text]))))",
-        "CHECK (actor_source IS NULL OR actor_source IN ('set_config', 'comment', 'jwt', 'invalid'))",
+        "CHECK (actor_source IS NULL OR actor_source OPERATOR(pg_catalog.=) ANY (ARRAY['set_config', 'comment', 'jwt', 'invalid']))",
     ),
     (
         "changes_schema_version_check",
         "CHECK ((schema_version >= 1))",
-        "CHECK (schema_version >= 1)",
+        "CHECK (schema_version OPERATOR(pg_catalog.>=) 1)",
     ),
 ];
 
@@ -1925,9 +1938,9 @@ fn changes_table_sql(schema_q: &str) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS {schema_q}.changes (\n  \
   id bigint GENERATED ALWAYS AS IDENTITY,\n  \
-  event_id uuid NOT NULL DEFAULT gen_random_uuid(),\n  \
-  occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),\n  \
-  xact_id xid8 NOT NULL DEFAULT pg_current_xact_id(),\n  \
+  event_id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),\n  \
+  occurred_at timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp(),\n  \
+  xact_id xid8 NOT NULL DEFAULT pg_catalog.pg_current_xact_id(),\n  \
   source text NOT NULL DEFAULT 'db',\n  \
   schema_name text,\n  \
   table_name text,\n  \
@@ -1943,11 +1956,12 @@ fn changes_table_sql(schema_q: &str) -> String {
   db_user text NOT NULL DEFAULT session_user,\n  \
   schema_version smallint NOT NULL DEFAULT 1,\n  \
   PRIMARY KEY (id, occurred_at),\n  \
-  CONSTRAINT changes_source_check CHECK (source IN ('db', 'app')),\n  \
+  CONSTRAINT changes_source_check CHECK (source OPERATOR(pg_catalog.=) ANY (ARRAY['db', 'app'])),\n  \
   CONSTRAINT changes_actor_source_check CHECK (\n    \
-    actor_source IS NULL OR actor_source IN ('set_config', 'comment', 'jwt', 'invalid')\n  \
+    actor_source IS NULL\n    \
+    OR actor_source OPERATOR(pg_catalog.=) ANY (ARRAY['set_config', 'comment', 'jwt', 'invalid'])\n  \
   ),\n  \
-  CONSTRAINT changes_schema_version_check CHECK (schema_version >= 1)\n\
+  CONSTRAINT changes_schema_version_check CHECK (schema_version OPERATOR(pg_catalog.>=) 1)\n\
 ) PARTITION BY RANGE (occurred_at)"
     )
 }

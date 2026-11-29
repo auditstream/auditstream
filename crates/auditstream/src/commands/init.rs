@@ -151,6 +151,7 @@ fn validate_selection_and_build_specs(
             info.primary_key.clone(),
             excluded_cols,
             info.kind == TableKind::Partitioned,
+            info.partition_key_columns.as_ref(),
         ));
     }
 

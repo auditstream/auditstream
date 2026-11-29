@@ -507,7 +507,8 @@ async fn partitioned_table_warning_exits_0_by_default_and_1_with_fail_on_warning
             vec!["id".to_owned(), "created_year".to_owned()],
             vec![],
         )
-        .partitioned()],
+        .partitioned()
+        .with_partition_key_columns(vec!["created_year".to_owned()])],
     )
     .await;
 

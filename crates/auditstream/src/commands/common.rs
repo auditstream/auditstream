@@ -243,17 +243,22 @@ pub(crate) fn group_excludes_by_table(
     grouped
 }
 
-/// Builds a [`TableTriggerSpec`], marking it partitioned when `is_partitioned` is `true`.
+/// Builds a [`TableTriggerSpec`], marking it partitioned (with the partition key columns from
+/// the live catalog, when known) when `info` describes a partitioned table.
 pub(crate) fn table_trigger_spec(
     schema: String,
     table: String,
     primary_key: Vec<String>,
     excluded_columns: Vec<String>,
     is_partitioned: bool,
+    partition_key_columns: Option<&Vec<String>>,
 ) -> TableTriggerSpec {
     let mut spec = TableTriggerSpec::new(schema, table, primary_key, excluded_columns);
     if is_partitioned {
         spec = spec.partitioned();
+        if let Some(columns) = partition_key_columns {
+            spec = spec.with_partition_key_columns(columns.clone());
+        }
     }
     spec
 }
@@ -273,12 +278,13 @@ pub(crate) fn build_installed_verify_specs(
         .iter()
         .map(|cap| {
             let key = (cap.schema.clone(), cap.table.clone());
-            let (pk, is_part) = introspected_map.get(&key).map_or_else(
-                || (cap.primary_key.clone(), cap.is_partitioned),
+            let (pk, is_part, keys) = introspected_map.get(&key).map_or_else(
+                || (cap.primary_key.clone(), cap.is_partitioned, None),
                 |info| {
                     (
                         info.primary_key.clone(),
                         info.kind == TableKind::Partitioned,
+                        info.partition_key_columns.as_ref(),
                     )
                 },
             );
@@ -286,7 +292,14 @@ pub(crate) fn build_installed_verify_specs(
                 || cap.excluded_columns.clone(),
                 |cols| cols.iter().cloned().collect(),
             );
-            table_trigger_spec(cap.schema.clone(), cap.table.clone(), pk, excluded, is_part)
+            table_trigger_spec(
+                cap.schema.clone(),
+                cap.table.clone(),
+                pk,
+                excluded,
+                is_part,
+                keys,
+            )
         })
         .collect()
 }
@@ -329,16 +342,17 @@ pub(crate) fn build_configured_verify_specs(
                 .get(key)
                 .map(|set| set.iter().cloned().collect())
                 .unwrap_or_default();
-            let (pk, is_part) = introspected_map.get(key).map_or_else(
-                || (Vec::new(), false),
+            let (pk, is_part, keys) = introspected_map.get(key).map_or_else(
+                || (Vec::new(), false, None),
                 |info| {
                     (
                         info.primary_key.clone(),
                         info.kind == TableKind::Partitioned,
+                        info.partition_key_columns.as_ref(),
                     )
                 },
             );
-            table_trigger_spec(key.0.clone(), key.1.clone(), pk, excl, is_part)
+            table_trigger_spec(key.0.clone(), key.1.clone(), pk, excl, is_part, keys)
         })
         .collect()
 }

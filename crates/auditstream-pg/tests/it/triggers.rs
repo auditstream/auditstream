@@ -285,7 +285,48 @@ async fn introspect_table_specs(
         let excluded = excluded_columns.get(&table).cloned().unwrap_or_default();
         let mut spec = TableTriggerSpec::new(schema, table, pk_cols, excluded);
         if relkind == b'p'.cast_signed() {
+            // Partition key columns at every level of the tree, including the columns that
+            // expression keys reference, as `auditstream init` passes them (none when a key
+            // expression references the whole row).
+            let keys: Option<Vec<String>> = sqlx::query_scalar(
+                "WITH RECURSIVE tree(rel) AS ( \
+                   SELECT pg_catalog.to_regclass(pg_catalog.quote_ident($1) || '.' || pg_catalog.quote_ident($2))::oid \
+                   UNION ALL \
+                   SELECT i.inhrelid FROM tree JOIN pg_catalog.pg_inherits i ON i.inhparent = tree.rel \
+                 ), keys AS ( \
+                   SELECT tree.rel, k.attnum \
+                     FROM tree \
+                     JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid = tree.rel \
+                     CROSS JOIN LATERAL pg_catalog.unnest(pt.partattrs::pg_catalog.int2[]) AS k(attnum) \
+                    WHERE k.attnum > 0 \
+                   UNION \
+                   SELECT tree.rel, d.objsubid::pg_catalog.int2 \
+                     FROM tree \
+                     JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid = tree.rel \
+                     JOIN pg_catalog.pg_depend d \
+                       ON d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+                      AND d.objid = tree.rel AND d.objsubid > 0 \
+                      AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+                      AND d.refobjid = tree.rel AND d.refobjsubid = 0 AND d.deptype = 'i' \
+                 ) \
+                 SELECT CASE WHEN EXISTS ( \
+                          SELECT 1 FROM tree \
+                            JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid = tree.rel \
+                           WHERE pt.partexprs::pg_catalog.text ~ '[{]VAR [^{}]*:varattno 0 ') \
+                        THEN NULL \
+                        ELSE pg_catalog.array_agg(DISTINCT a.attname::text) END \
+                   FROM keys \
+                   JOIN pg_catalog.pg_attribute a ON a.attrelid = keys.rel AND a.attnum = keys.attnum",
+            )
+            .bind(&spec.schema)
+            .bind(&spec.table)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("introspect partition keys");
             spec = spec.partitioned();
+            if let Some(keys) = keys {
+                spec = spec.with_partition_key_columns(keys);
+            }
         }
         specs.push(spec);
     }
@@ -448,17 +489,26 @@ async fn every_capture_conformance_case_passes_and_rerunning_triggers_is_idempot
                     .fetch_all(&mut migrator)
                     .await
                     .expect("query triggers");
+                    let mut expected = vec![
+                        "auditstream_delete",
+                        "auditstream_insert",
+                        "auditstream_truncate",
+                        "auditstream_update",
+                    ];
+                    if spec.is_partitioned {
+                        expected.extend([
+                            "auditstream_move_delete",
+                            "auditstream_move_end",
+                            "auditstream_move_insert",
+                            "auditstream_move_reset",
+                            "zz_auditstream_move_begin",
+                        ]);
+                        expected.sort_unstable();
+                    }
                     assert_eq!(
-                        tg_names,
-                        vec![
-                            "auditstream_delete",
-                            "auditstream_insert",
-                            "auditstream_truncate",
-                            "auditstream_update",
-                        ],
-                        "case `{}` table `{}` must have exactly 4 triggers after idempotent re-run",
-                        case.name,
-                        spec.table
+                        tg_names, expected,
+                        "case `{}` table `{}` must have exactly one trigger per name after idempotent re-run",
+                        case.name, spec.table
                     );
                 }
 
@@ -1901,4 +1951,85 @@ async fn capture_supports_unified_tg_argv_formats_and_zero_lock_v01x_function_up
     assert_eq!(rows[11].3, Some(vec!["note".to_owned()]));
 
     conn.close().await.expect("close conn");
+}
+
+#[tokio::test]
+async fn partitioned_table_triggers_fail_when_the_owner_cannot_get_the_temporary_privilege() {
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let db = TestDb::non_superuser()
+        .await
+        .expect("create non-superuser db");
+    let database = db.database_name().to_owned();
+    let owner_role = ddl::default_owner_role(&database);
+    let mut admin = PgConnection::connect(&replace_url_database(db.admin_url(), &database))
+        .await
+        .expect("admin connect");
+
+    let mut migrator = PgConnection::connect(db.url())
+        .await
+        .expect("migrator connect");
+    run_statements(
+        &mut migrator,
+        &ddl::generate(&DdlOptions::new(DEFAULT_SCHEMA, vec![])),
+    )
+    .await
+    .expect("apply history DDL");
+    migrator
+        .execute(
+            "CREATE TABLE public.orders (id int NOT NULL, region text NOT NULL, \
+               PRIMARY KEY (id, region)) PARTITION BY LIST (region); \
+             CREATE TABLE public.orders_eu PARTITION OF public.orders FOR VALUES IN ('eu')",
+        )
+        .await
+        .expect("create partitioned orders");
+
+    // The migrating role neither owns the database nor holds TEMPORARY with grant option, and
+    // neither PUBLIC nor the owner role has TEMPORARY.
+    let db_q = quote_ident(&database);
+    admin
+        .execute(AssertSqlSafe(format!(
+            "ALTER DATABASE {db_q} OWNER TO CURRENT_USER; \
+             REVOKE TEMPORARY ON DATABASE {db_q} FROM PUBLIC; \
+             REVOKE TEMPORARY ON DATABASE {db_q} FROM {owner}",
+            owner = quote_ident(&owner_role)
+        )))
+        .await
+        .expect("take TEMPORARY away");
+    let specs = vec![
+        TableTriggerSpec::new(
+            "public",
+            "orders",
+            vec!["id".to_owned(), "region".to_owned()],
+            vec![],
+        )
+        .partitioned()
+        .with_partition_key_columns(vec!["region".to_owned()]),
+    ];
+    let err = run_statements(
+        &mut migrator,
+        &triggers::generate(&TriggerOptions::new(DEFAULT_SCHEMA, specs)),
+    )
+    .await
+    .expect_err("installing row-movement capture without TEMPORARY must fail");
+    let db_err = err.as_database_error().expect("database error");
+    assert_eq!(db_err.code().as_deref(), Some("42501"), "{err}");
+    assert!(db_err.message().contains("TEMPORARY"), "{err}");
+    let installed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid = 'public.orders'::regclass",
+    )
+    .fetch_one(&mut migrator)
+    .await
+    .expect("count triggers");
+    assert_eq!(
+        installed, 0,
+        "the failed migration leaves no trigger behind"
+    );
+    migrator.close().await.expect("close migrator");
+    admin
+        .execute(AssertSqlSafe(format!(
+            "GRANT TEMPORARY ON DATABASE {db_q} TO PUBLIC"
+        )))
+        .await
+        .expect("restore TEMPORARY");
+    admin.close().await.expect("close admin");
 }
