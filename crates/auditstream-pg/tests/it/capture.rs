@@ -1603,6 +1603,41 @@ async fn list_partitioned_update_moving_rows_records_one_update_event_per_moved_
     .await;
 }
 
+const R_COLUMN_SCHEMA: [&str; 4] = [
+    "CREATE TABLE public.rows_r (id int, r text, status text, PRIMARY KEY (id, r)) PARTITION BY LIST (r)",
+    "CREATE TABLE public.rows_r_a PARTITION OF public.rows_r FOR VALUES IN ('a')",
+    "CREATE TABLE public.rows_r_b PARTITION OF public.rows_r FOR VALUES IN ('b')",
+    "CREATE TABLE public.rows_r_c PARTITION OF public.rows_r FOR VALUES IN ('c')",
+];
+
+/// The capture functions read transition-table rows through an alias. A bare alias names a
+/// column of the same name first, so a column named like the alias must never replace the
+/// captured row: not in `INSERT` and `DELETE` events, and not in the row images that pair the
+/// halves of a `MERGE` that moves a row (which would also record the moved row as an `INSERT`).
+#[tokio::test]
+async fn a_column_named_like_the_row_alias_never_replaces_the_captured_row() {
+    let spec = public_spec("rows_r", &["id", "r"], &[]).partitioned();
+    let mut fx = CaptureFixture::with_schema(&R_COLUMN_SCHEMA, vec![spec], &[]).await;
+
+    let start = fx.max_change_id().await;
+    fx.run_dml(&[
+        "U: INSERT INTO rows_r VALUES (1, 'a', 'new'), (2, 'a', 'new')",
+        "U: MERGE INTO rows_r AS t USING (VALUES (2, 'c'), (3, 'c')) AS s(id, r) ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET r = s.r \
+         WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.r, 'merged')",
+        "U: DELETE FROM rows_r WHERE id = 1",
+    ])
+    .await;
+    fx.assert_changes_since(start, &[
+        r#"rows_r|INSERT|{"id":1,"r":"a"}|-|{"id":1,"r":"a","status":"new"}|-|usr_42"#,
+        r#"rows_r|INSERT|{"id":2,"r":"a"}|-|{"id":2,"r":"a","status":"new"}|-|usr_42"#,
+        r#"rows_r|UPDATE|{"id":2,"r":"c"}|{"id":2,"r":"a","status":"new"}|{"id":2,"r":"c","status":"new"}|r|usr_42"#,
+        r#"rows_r|INSERT|{"id":3,"r":"c"}|-|{"id":3,"r":"c","status":"merged"}|-|usr_42"#,
+        r#"rows_r|DELETE|{"id":1,"r":"a"}|{"id":1,"r":"a","status":"new"}|-|-|usr_42"#,
+    ])
+    .await;
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn range_and_multi_level_partition_moves_are_captured_once_when_nested_or_rolled_back() {
