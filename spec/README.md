@@ -61,7 +61,7 @@ Every breaking contract change and every new cross-repository capability MUST st
 
 Contract changes MUST follow a fixed cross-repository order:
 
-1. Merge the RFC (when required) and the specification pull request in `auditstream/auditstream` with review from both maintainers.
+1. Merge the RFC (when required) and the specification pull request in `auditstream/auditstream` with review from two maintainers (a maintainer who authors the pull request counts as one of them).
 2. Release the specification with a version bump, a [spec/CHANGELOG.md](CHANGELOG.md) entry, and tagged conformance fixtures (`spec-v<version>`).
 3. Open one implementation sub-issue per repository (`auditstream`, `auditstream-js`, and any other adapter repository) against the released spec version.
 

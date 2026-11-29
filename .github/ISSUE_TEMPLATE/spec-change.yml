@@ -8,7 +8,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Spec changes are led by maintainers and require both maintainers' review. Breaking changes require an RFC in `rfcs/` with 3 business days of final comments.
+        Spec changes are led by maintainers and require two maintainers. Breaking changes require an RFC in `rfcs/` with 3 business days of final comments.
   - type: dropdown
     id: change_kind
     attributes:
