@@ -1458,14 +1458,9 @@ impl ChangeRow {
                 ));
             }
         };
-        let op = match self.op.as_str() {
-            "INSERT" => Op::Insert,
-            "UPDATE" => Op::Update,
-            "DELETE" => Op::Delete,
-            "TRUNCATE" => Op::Truncate,
-            other => Op::app(other)
-                .map_err(|err| SourceError::decode(format!("invalid op `{other}`"), err))?,
-        };
+        // Stored actions are decoded as stored: `log_event()` of Auditstream 0.1.x accepted
+        // actions that the current write rule rejects (`spec/history-table.md`).
+        let op = Op::from_stored(&self.op);
         let actor_source = match self.actor_source.as_deref() {
             None => None,
             Some("set_config") => Some(ActorSource::SetConfig),

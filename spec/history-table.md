@@ -90,6 +90,7 @@ Requirements:
   - `target`, when non-NULL, MUST be a JSON object (`jsonb_typeof(target) = 'object'`).
   - `data`, when non-NULL, MUST be a JSON object (`jsonb_typeof(data) = 'object'`).
   - Any invalid parameter MUST raise an exception (`22023` / `invalid_parameter_value`).
+  - **Stored actions:** these rules apply when an event is written. `log_event()` of specification 0.1.x only required 1 to 64 characters, not only spaces, and no reserved name after trimming spaces, so histories recorded with it can hold `op` values that the current rules reject (for example `' user.login'`, `E'user\x1b[31m.login'`, `E'\t'`, or `E'insert\t'`). Readers (history lookup and export) MUST decode every stored `op` value as stored: `'INSERT'`, `'UPDATE'`, `'DELETE'`, and `'TRUNCATE'` are database operations and every other value is an application action. They MUST NOT fail, skip, or rewrite a row because of its `op` value (see [spec/export.md](export.md#operation-op)). Setup MUST NOT rewrite or remove such rows.
 - **Columns written:** `source = 'app'`, `op = action`, `record_id = target`, `after = data`, `schema_name = NULL`, `table_name = NULL`, `table_oid = NULL`, `before = NULL`, `changed = NULL`, `actor` / `context` / `actor_source` from `auditstream.resolve_actor()`, `db_user = session_user`, `schema_version = 1`.
 - **Return value:** MUST return the generated `event_id` (`uuid`).
 - **Grants:** application roles MUST receive `EXECUTE` on `auditstream.log_event(text, jsonb, jsonb)` while keeping no write grants on `auditstream.changes`.

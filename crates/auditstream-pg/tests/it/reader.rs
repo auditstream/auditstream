@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use auditstream_core::{ActorSource, Cursor, Event, EventSource, Op, Source, SourceError};
 use auditstream_pg::ddl::{self, DEFAULT_SCHEMA, DdlOptions, quote_ident};
+use auditstream_pg::migrations;
 use auditstream_pg::reader::{
     BoundaryAnchor, ExportFilter, HistoryQuery, PgEventSource, RecordIdFilter, ResumeVerification,
     database_identity, fetch_export_lag, lookup, verify_resume_state,
@@ -2110,4 +2111,144 @@ async fn export_rls_guard_fails_closed_for_zero_filtered_and_restrictive_policie
     noinherit_pool.close().await;
     fixture.app_pool.close().await;
     fixture.reader_pool.close().await;
+}
+
+/// `plain_sql` migration at tag `auditstream-v0.1.0`, whose `log_event()` only checks the length
+/// of `action`, that it is not only spaces, and that it is no reserved name once spaces are
+/// trimmed.
+const V0_1_0_PLAIN_SQL: &str = include_str!("fixtures/v0.1.0/plain_sql.sql");
+
+/// Actions that `log_event()` of v0.1.0 stores and the current write rule rejects (#225),
+/// including the whitespace-only action and the padded reserved names that v0.1.0's own reader
+/// already rejected.
+const LEGACY_ACTIONS: [&str; 11] = [
+    " user.login",
+    "user.login ",
+    "user\u{1b}[31m.login",
+    "user\u{0085}.login",
+    "\u{00A0}user.login",
+    "user.login\u{3000}",
+    "\t",
+    "\n\t\r",
+    "insert\t",
+    "\tINSERT",
+    "INSERT\u{1b}",
+];
+
+/// Asserts that `history` lookups and an export from the start return `expected`, in write order.
+async fn assert_history_and_export_ops(pool: &PgPool, expected: &[Op]) {
+    let history = lookup(
+        pool,
+        DEFAULT_SCHEMA,
+        &HistoryQuery {
+            limit: 100,
+            ..HistoryQuery::default()
+        },
+    )
+    .await
+    .expect("history lookup must not stop on a stored op");
+    let looked_up: Vec<Op> = history.iter().rev().map(|e| e.op.clone()).collect();
+    assert_eq!(looked_up, expected);
+
+    let mut source = PgEventSource::with_default_schema(pool.clone(), Cursor::new(0, 0));
+    let exported = drain_until(&mut source, 4, expected.len(), Duration::from_secs(20)).await;
+    let exported: Vec<Op> = exported.into_iter().map(|e| e.op).collect();
+    assert_eq!(exported, expected);
+}
+
+#[tokio::test]
+async fn actions_stored_by_v0_1_0_log_event_are_read_and_exported_as_stored_across_the_upgrade() {
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let mut db = TestDb::new().await.expect("create TestDb");
+    let legacy = format!("legacy_owner_{}", db.database_name());
+    let app_role = format!("legacy_app_{}", db.database_name());
+    db.execute(&format!("CREATE ROLE {} NOLOGIN", quote_ident(&app_role)))
+        .await
+        .expect("create app role");
+    db.track_role(&app_role);
+    db.track_role(&legacy);
+    db.execute_batch(
+        "CREATE TABLE public.invoice (id int PRIMARY KEY, status text, password_hash text); \
+         CREATE TABLE public.line_item (id int PRIMARY KEY, invoice_id int, qty int)",
+    )
+    .await
+    .expect("tables");
+    db.execute_batch(
+        &V0_1_0_PLAIN_SQL
+            .replace("auditstream_owner", &legacy)
+            .replace("app_user", &app_role),
+    )
+    .await
+    .expect("v0.1.0 install");
+
+    // An export acknowledges the first event before any legacy action is written.
+    db.execute("SELECT auditstream.log_event('user.login')")
+        .await
+        .expect("valid action");
+    let mut first = PgEventSource::with_default_schema(db.pool().clone(), Cursor::new(0, 0));
+    let acked = drain_until(&mut first, 10, 1, Duration::from_secs(20)).await;
+    assert_eq!(acked.len(), 1);
+    let old_cursor = first.acked_cursor();
+
+    for action in LEGACY_ACTIONS {
+        sqlx::query("SELECT auditstream.log_event($1)")
+            .bind(action)
+            .execute(db.pool())
+            .await
+            .unwrap_or_else(|err| panic!("v0.1.0 log_event({action:?}): {err}"));
+    }
+    db.execute("INSERT INTO public.invoice (id, status) VALUES (1, 'open')")
+        .await
+        .expect("database event after the legacy actions");
+
+    let mut expected = vec![Op::App("user.login".to_owned())];
+    expected.extend(LEGACY_ACTIONS.iter().map(|a| Op::App((*a).to_owned())));
+    expected.push(Op::Insert);
+    // A v0.1.0 schema read by this release.
+    assert_history_and_export_ops(db.pool(), &expected).await;
+
+    let upgrade = migrations::render_install_sql(
+        &DdlOptions::new(DEFAULT_SCHEMA, vec![app_role.clone()]),
+        &[
+            TableTriggerSpec::new(
+                "public",
+                "invoice",
+                vec!["id".to_owned()],
+                vec!["password_hash".to_owned()],
+            ),
+            TableTriggerSpec::new("public", "line_item", vec!["id".to_owned()], Vec::new()),
+        ],
+    )
+    .expect("render upgrade");
+    db.execute_batch(&upgrade).await.expect("upgrade");
+    for action in LEGACY_ACTIONS {
+        let err = sqlx::query("SELECT auditstream.log_event($1)")
+            .bind(action)
+            .execute(db.pool())
+            .await
+            .expect_err("the upgraded log_event() rejects the action");
+        assert_eq!(
+            err.as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref(),
+            Some("22023"),
+            "{action:?}: {err}"
+        );
+    }
+    db.execute("INSERT INTO public.invoice (id, status) VALUES (2, 'open')")
+        .await
+        .expect("database event after the upgrade");
+    expected.push(Op::Insert);
+    assert_history_and_export_ops(db.pool(), &expected).await;
+
+    // The cursor acknowledged before the upgrade resumes past every stored action.
+    let mut resumed = PgEventSource::with_default_schema(db.pool().clone(), old_cursor);
+    let rest = drain_until(&mut resumed, 3, expected.len() - 1, Duration::from_secs(20)).await;
+    let rest: Vec<Op> = rest.into_iter().map(|e| e.op).collect();
+    assert_eq!(rest, expected[1..]);
+    assert!(resumed.acked_cursor() > old_cursor);
+    assert!(
+        resumed.next_batch(10).await.expect("next_batch").is_none(),
+        "nothing is left after the last stored row"
+    );
 }

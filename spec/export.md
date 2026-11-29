@@ -34,6 +34,10 @@ Each exported record contains the following 15 fields in fixed `snake_case` orde
 | 14 | `db_user` | `string` | No | `db_user` |
 | 15 | `schema_version` | `integer` (`>= 1`) | No | `schema_version` |
 
+### Operation (`op`)
+
+`op` MUST be exported exactly as stored in `auditstream.changes.op`. For `'app'` events this is the action that `auditstream.log_event()` accepted when the event was recorded: rows recorded under specification 0.1.x can hold actions that the current validation rejects (leading or trailing whitespace, control characters, whitespace only, or a reserved DML name with padding, such as `" user.login"` or `"insert\t"`), and exporters MUST NOT reject, skip, or rewrite them. The JSON Schema therefore only bounds `op` to 1 to 64 characters without `U+0000`.
+
 ### Timestamp format (`occurred_at`)
 
 `occurred_at` MUST be formatted as an RFC 3339 timestamp in UTC (`Z` suffix) with microsecond precision (6 fractional digits), for example `2026-11-24T10:15:30.123456Z`.
