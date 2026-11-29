@@ -1,8 +1,8 @@
 # Auditstream Conformance Fixtures
 
-**Spec version:** 0.1.0 (tag: `spec-v0.1.0`)
+**Spec version:** 0.2.0 (tag: `spec-v0.2.0`)
 
-This directory contains the language-neutral conformance fixtures for Auditstream Specification `0.1.0`. Every conforming engine (`auditstream`) and adapter (`auditstream-js` and future language repositories) MUST pass all applicable cases for the tag it pins.
+This directory contains the language-neutral conformance fixtures for Auditstream Specification `0.2.0`. Every conforming engine (`auditstream`) and adapter (`auditstream-js` and future language repositories) MUST pass all applicable cases for the tag it pins.
 
 ## Layout
 
@@ -95,9 +95,9 @@ An implementation MAY skip a case ONLY when the case exercises a layer outside i
 
 ## Release artifact and pinning
 
-Each specification release is tagged `spec-v<version>` in `auditstream/auditstream` (for this release, `spec-v0.1.0`) with a GitHub Release attaching:
+Each specification release is tagged `spec-v<version>` in `auditstream/auditstream` (for this release, `spec-v0.2.0`) with a GitHub Release attaching:
 
-- `auditstream-spec-0.1.0.tar.gz` — created via `git archive --format=tar.gz --prefix=spec/ spec-v0.1.0:spec`
-- `auditstream-spec-0.1.0.tar.gz.sha256` — SHA-256 checksum of the tarball
+- `auditstream-spec-0.2.0.tar.gz` — created via `git archive --format=tar.gz --prefix=spec/ spec-v0.2.0:spec`
+- `auditstream-spec-0.2.0.tar.gz.sha256` — SHA-256 checksum of the tarball
 
 Adapter repositories pin the spec version, tag, and tarball SHA-256 in their `conformance.json` manifest and verify fixture integrity offline in CI.

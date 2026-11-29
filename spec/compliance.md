@@ -6,7 +6,7 @@ Each implementation column header declares the specification version it targets 
 
 ## Matrix
 
-| Feature | engine SQL (`0.1.1`) | engine Rust (`0.1.1`) | `@auditstream/node` (`0.1.1`) | `@auditstream/prisma` (`0.1.1`) | `@auditstream/drizzle` (`0.1.1`) |
+| Feature | engine SQL (`0.2.0`) | engine Rust (`0.2.0`) | `@auditstream/node` (`0.1.1`) | `@auditstream/prisma` (`0.1.1`) | `@auditstream/drizzle` (`0.1.1`) |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | actor schema | `+` | `+` | `+` | `+` | `+` |
 | comment encode | `N/A` | `+` | `+` | `+` | `+` |
@@ -22,8 +22,8 @@ Each implementation column header declares the specification version it targets 
 
 ## Notes
 
-- **engine SQL (`0.1.1`)**: Generated DDL, `auditstream.log_event()`, `auditstream.resolve_actor()`, and `auditstream.capture()` verified against `spec/conformance/transport/decode.json`, `precedence.json`, `capture/kit-t1-t9.json`, and `capture/edge-tables.json` on PostgreSQL 15–19 (`crates/auditstream-pg/tests/it/triggers.rs`).
-- **engine Rust (`0.1.1`)**: Codec, event model, and JSONL/CSV sinks verified against `spec/conformance/transport/` and `spec/schemas/event.schema.json` (`crates/auditstream-core`, `crates/auditstream-export`, and `crates/auditstream`).
+- **engine SQL (`0.2.0`)**: Generated DDL, `auditstream.log_event()`, `auditstream.resolve_actor()`, and `auditstream.capture()` verified against `spec/conformance/transport/decode.json`, `precedence.json`, `capture/kit-t1-t9.json`, and `capture/edge-tables.json` on PostgreSQL 15–19 (`crates/auditstream-pg/tests/it/triggers.rs`).
+- **engine Rust (`0.2.0`)**: Codec, event model, and JSONL/CSV sinks verified against `spec/conformance/transport/` and `spec/schemas/event.schema.json` (`crates/auditstream-core`, `crates/auditstream-export`, and `crates/auditstream`).
 - **Per-database owner role**: generated SQL (derived or configured owner role, refusal of an owner role that serves another database or that other roles can act as, and the hand-over from a previous owner role) and `auditstream verify` (trusted migration roles) verified on PostgreSQL 15–19 (`crates/auditstream-pg/tests/it/owner_role.rs` and `crates/auditstream/tests/it/multi_database.rs`). Adapters never create or use the owner role.
 - **`@auditstream/node` (`0.1.1`)**: Actor validation, codec (`encodeScope`/`decodeScope`/`setConfigValue`), `audit.log()`, and `parseExportRecord()` verified against the pinned `spec-v0.1.1` fixtures (`packages/node/test/conformance.test.ts`). Transport precedence is resolved inside PostgreSQL triggers rather than in the adapter.
 - **`@auditstream/prisma` (`0.1.1`)**: Prisma 7 SQL comments plugin (`auditstream()`) and transaction-local `set_config` fallback (`auditTransaction()`) delegate actor validation and encoding to `@auditstream/node` and are verified end-to-end against PostgreSQL 15–19.
