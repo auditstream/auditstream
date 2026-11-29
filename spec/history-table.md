@@ -43,7 +43,7 @@ Every captured database change and every application event MUST be written as a 
 | `actor` | `jsonb` | `NULL` | `NULL` | Resolved actor object (without `context`), or `NULL` when absent or malformed. |
 | `context` | `jsonb` | `NULL` | `NULL` | Resolved `context` object extracted from the actor payload, or `NULL` when absent or malformed. |
 | `actor_source` | `text` | `NULL` | `NULL` | `'set_config'`, `'comment'`, `'jwt'`, `'invalid'`, or `NULL` per [spec/transport.md](transport.md#resolution-precedence-and-actor_source). |
-| `db_user` | `text` | `NOT NULL` | `session_user` | Database session role that initiated the write. MUST use `session_user` (never `current_user`, which inside `SECURITY DEFINER` is `auditstream_owner`). |
+| `db_user` | `text` | `NOT NULL` | `session_user` | Database session role that initiated the write. MUST use `session_user` (never `current_user`, which inside `SECURITY DEFINER` is the owner role). |
 | `schema_version` | `smallint` | `NOT NULL` | `1` | Layout version of the history table (`1` in spec `0.1.0`). |
 
 The primary key MUST be `(id, occurred_at)` so PostgreSQL range partitioning on `occurred_at` is satisfied.
@@ -97,13 +97,21 @@ Requirements:
 
 ## Security model
 
-- **Owner role:** a `NOLOGIN` role named `auditstream_owner` MUST own the `auditstream` schema, `auditstream.changes` (and all attached child partitions), the implicit `changes_id_seq` identity sequence, and all functions in the schema.
-- **Partition creation under owner role (`ALTER DEFAULT PRIVILEGES` immunity):** `auditstream.changes`, `changes_default`, and every `changes_YYYY_MM` partition MUST be created under `auditstream_owner` (via `SET LOCAL ROLE auditstream_owner`). Child partitions and `changes_id_seq` MUST NOT grant any privileges to `PUBLIC` or non-owner roles, `auditstream.changes` MUST NOT grant write privileges (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, or `MAINTAIN`), column-level write grants, or `WITH GRANT OPTION` to `PUBLIC` or non-owner roles, and `auditstream.capture()` / `auditstream.resolve_actor()` MUST NOT grant `EXECUTE` to `PUBLIC` or non-owner roles, even when the migration role has `ALTER DEFAULT PRIVILEGES ... GRANT ALL ON TABLES/SEQUENCES/FUNCTIONS TO <app_role>`.
-- **`SECURITY DEFINER`, `search_path`, and parent validation:** `auditstream.capture()`, `auditstream.log_event()`, and any helper invoked by them MUST be `SECURITY DEFINER`, owned by `auditstream_owner`, declared with `SET search_path = pg_catalog, pg_temp`, and MUST reference all objects by schema-qualified names. When `auditstream.capture()` receives explicit parent table arguments (`TG_NARGS >= 4`), it MUST verify that `TG_RELID` equals or is a partition descendant (`pg_catalog.pg_partition_ancestors(TG_RELID)`) of that parent table and raise `42501` otherwise.
+- **Owner role:** a `NOLOGIN` owner role MUST own the `auditstream` schema, `auditstream.changes` (and all attached child partitions), the implicit `changes_id_seq` identity sequence, and all functions in the schema. Role names are shared by every database on a PostgreSQL server, so each database MUST have its own owner role: the owner role MUST NOT own objects in any other database on the same server.
+- **Owner role name:** implementations MAY let operators configure the owner role name. When none is configured, setup MUST derive the name, when it runs, from the name of the database it runs in (`current_database()`), so one migration file gives every database its own owner role. The derived name is `auditstream_owner_`, followed by the first 32 characters of the database name with ASCII letters lowercased and every character other than `a`–`z`, `0`–`9` and `_` replaced by `_`, followed by `_` and the first 12 lowercase hexadecimal digits of the SHA-256 digest of the database name encoded as UTF-8. The result is at most 63 bytes and stays the same across a dump and restore into a database with the same name. After a database rename or a restore under another name, applying the migration again MUST move the objects to the owner role of the new name (see **Upgrade from another owner role**). For example, the database `postgres` derives `auditstream_owner_postgres_a942b37ccfaf` and the database `gx_a` derives `auditstream_owner_gx_a_17dd11be5f14`.
+- **Existing owner role:** setup MUST stop with an error, before it creates or changes any Auditstream object, when the owner role already owns objects in another database. The derived name is predictable, so another role on the server can create the owner role first. When the owner role already exists and does not own the audit schema yet, setup MUST also stop with an error, before it changes any Auditstream object, when the role has `LOGIN`, `SUPERUSER`, `CREATEROLE`, `CREATEDB`, `REPLICATION`, or `BYPASSRLS`, is a member of another role, owns objects in the database outside the audit schema, or has a non-superuser member other than the migration role and the trusted migration roles (the roles the operator declared, or the owner of the database when none are declared; see **Trusted migration roles**). On PostgreSQL 15, where `verify` reports every member of the owner role, trusted migration roles MUST NOT be exempt from this check. On PostgreSQL 16+, when the owner role already exists and the migration role is neither a superuser nor holds `ADMIN OPTION` on it (directly or through a role it inherits), setup MUST stop with an error that names the role and the `GRANT ... WITH ADMIN TRUE, INHERIT FALSE, SET FALSE` statement a superuser can run.
+- **Concurrent setups:** after setup has created its objects and before it commits, it MUST take a lock on the owner role that concurrent setups in other databases also take (for example the lock `COMMENT ON ROLE` takes), and then repeat the checks of **Existing owner role**, so two concurrent setups in different databases cannot both give their history to one owner role. The repeated checks MUST also cover an owner role that another session created after setup's first checks.
+- **Upgrade from another owner role:** when the audit schema is owned by a role other than the owner role and the migration role (for example `auditstream_owner`, the single owner role v0.1 used for every database on a server), setup MUST transfer ownership of the schema and of the objects this document defines (`changes` and its partitions with their indexes and identity sequence, `capture()`, `resolve_actor()`, and `log_event(text, jsonb, jsonb)`) to the owner role within the setup transaction. Before it changes anything, setup MUST stop with an error that names every other object in the schema, every trigger or rule on the history tables, and every large object the previous role owns in the database (large objects belong to no schema; setup MUST NOT move or drop them), and MUST NOT transfer them. Setup MUST revoke the privileges on the schema and its objects held by roles that a member of the previous role, other than the migration role, superusers and the trusted migration roles, can act as, and MUST remove the default privileges the previous role has in the schema. The transfer MUST keep every row, MUST NOT drop, rename, or change the attributes of the previous role (other databases may still use it), MUST revoke any membership it acquires before the transaction ends, and MUST lock the audited tables before the history table so concurrent audited writes cannot deadlock with it.
+- **Generated definition:** every time setup runs (a first install, a refresh, or an upgrade), it MUST make the history tables (`changes` and its partitions) and the privileges match this document before it commits, as follows. It MUST reset column defaults, `NOT NULL`, the `GENERATED ALWAYS` identity on `id` and the options of its sequence (`bigint`, increment 1, minimum 1, maximum 9223372036854775807, start 1, cache 1, no cycle), storage, storage parameters, `UNLOGGED`, `REPLICA IDENTITY`, and `FORCE ROW LEVEL SECURITY` to the generated definition, and restore the `CHECK` constraints the Reference DDL creates. It MUST make the privileges on the audit schema, `changes` (table and columns) and `log_event(text, jsonb, jsonb)` exactly the generated ones: those of the owner role; `USAGE`, `SELECT` on `changes`, and `EXECUTE` on `log_event()` for the application roles the operator configured; `USAGE` and `SELECT` on `changes` for the read-only roles the operator configured; and `USAGE` and `SELECT` on `changes` already granted to the read-only roles `auditstream_exporter` and `auditstream_verify`. It MUST revoke every other privilege, grant option and column privilege on them, and MUST remove the default privileges of the owner role. It MUST stop with an error that names the object, before it commits, on a difference it cannot reset safely: a column or constraint the Reference DDL does not create, a missing or retyped column, a generated column, an identity on another column or none on `id`, a changed primary key, a trigger or rule on the history tables, a Row-Level Security policy on a partition, membership in a publication, or an index that uses a function, operator, operator class, collation or type outside `pg_catalog`. It MUST NOT drop Row-Level Security policies on `changes` or disable Row-Level Security on it, because operators create them (see the multi-tenant guide). It MUST NOT lock a partition when it changes nothing in it.
+- **Verifying the definition:** an implementation of `auditstream verify` MUST compare every attribute that **Generated definition** lists with the generated definition and report every difference, and MUST list every Row-Level Security policy on `changes`, at least as information, so an operator can review it (for example after an upgrade from a role that several databases shared).
+- **Trusted migration roles:** an implementation of `auditstream verify` MUST report every non-superuser role that holds `SET` or `INHERIT` on the owner role (on PostgreSQL 15, any membership), and every non-superuser role that holds `ADMIN` on it unless the operator declared that role a trusted migration role. When the operator declares none, implementations MAY trust the owner of the database by default. On PostgreSQL 16+, implementations MUST also report, at least as a warning, every other non-superuser role that can reach the owner role through a chain of `ADMIN`, `SET`, or `INHERIT` memberships in its members, such as a role holding `ADMIN OPTION` on a trusted migration role, and SHOULD report such a chain as an error when it includes `SET` or `INHERIT`. Implementations MUST also report every object in the audit schema that this document does not define, default privileges in the audit schema or for the owner role, and large objects that the owner role owns. Any role that can act as the owner role can rewrite the history it owns.
+- **PostgreSQL 15 boundary *(Informative)*:** on PostgreSQL 15, a role with `CREATEROLE` can grant itself membership in any non-superuser role, including another database's owner role and migration role. Every `CREATEROLE` role on a PostgreSQL 15 server is therefore trusted with the history of every database on that server; per-database owner roles do not change this. PostgreSQL 16 and newer limit `CREATEROLE` roles to roles they hold `ADMIN OPTION` on.
+- **Partition creation under owner role (`ALTER DEFAULT PRIVILEGES` immunity):** `auditstream.changes`, `changes_default`, and every `changes_YYYY_MM` partition MUST be created under the owner role (via `SET LOCAL ROLE`). Child partitions and `changes_id_seq` MUST NOT grant any privileges to `PUBLIC` or non-owner roles, `auditstream.changes` MUST NOT grant write privileges (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, or `MAINTAIN`), column-level write grants, or `WITH GRANT OPTION` to `PUBLIC` or non-owner roles, and `auditstream.capture()` / `auditstream.resolve_actor()` MUST NOT grant `EXECUTE` to `PUBLIC` or non-owner roles, even when the migration role has `ALTER DEFAULT PRIVILEGES ... GRANT ALL ON TABLES/SEQUENCES/FUNCTIONS TO <app_role>`.
+- **`SECURITY DEFINER`, `search_path`, and parent validation:** `auditstream.capture()`, `auditstream.log_event()`, and any helper invoked by them MUST be `SECURITY DEFINER`, owned by the owner role, declared with `SET search_path = pg_catalog, pg_temp`, and MUST reference all objects by schema-qualified names. When `auditstream.capture()` receives explicit parent table arguments (`TG_NARGS >= 4`), it MUST verify that `TG_RELID` equals or is a partition descendant (`pg_catalog.pg_partition_ancestors(TG_RELID)`) of that parent table and raise `42501` otherwise.
 - **Pinned `search_path` for setup and tooling:** every generated install or migration statement sequence MUST start, inside its transaction, by saving the caller's `search_path` and setting it transaction-locally to `pg_catalog, pg_temp` (`set_config('search_path', 'pg_catalog, pg_temp', true)`), MUST verify, in its second statement, that the pin is in effect and otherwise, before any change, pin `search_path` for the session (`set_config(..., false)`), warn, and try to end the session (`pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid())`), catching a failure to end it so that the session-level pin stays, using only schema-qualified functions and no operator, so that a runner that executes each statement in its own transaction and ignores errors either stops or runs the rest only with the pinned `search_path` (not atomically), and MUST end by restoring the saved value transaction-locally, so that no statement in it binds an operator, function, or relation outside `pg_catalog`, whatever other roles create in schemas on the caller's `search_path` (on PostgreSQL 15 and later a database owner can create in `public` and set the database's `search_path`), and statements that the migration runner executes later in the same transaction see the runner's `search_path`. Tools that inspect, verify, or read an installation MUST run every query in a transaction that sets `search_path = pg_catalog, pg_temp` transaction-locally (`SET LOCAL`) before its first query, MUST NOT change the session's `search_path` (a transaction-mode connection pooler would pass a session setting to other clients and run later statements without it), and MUST resolve user tables by schema-qualified name, never through the `search_path` (an unqualified table name given to the reference CLI means `public.<name>`).
-- **Application role grants:** application roles MUST receive `USAGE` on `auditstream`, `SELECT` on `auditstream.changes`, and `EXECUTE` on `auditstream.log_event(text, jsonb, jsonb)`. Application roles MUST NOT receive `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, or `WITH GRANT OPTION` on `auditstream.changes` or any grant on child partitions or `changes_id_seq`; their writes to audited tables are still captured through the `SECURITY DEFINER` trigger.
-- **Managed PostgreSQL self-grant rule (PostgreSQL 16+):** on managed PostgreSQL (such as Neon and Supabase), migrations run as a `CREATEROLE` non-superuser role. Starting in PostgreSQL 16 (`createrole_self_grant = ''`), creating a role grants only `ADMIN`, not `USAGE` or `SET`. Setup MUST run inside a single transaction, clear `createrole_self_grant` locally while creating `auditstream_owner`, check `pg_has_role(current_user, 'auditstream_owner', 'SET')` on PostgreSQL 16+ (`'MEMBER'` on PostgreSQL 15), explicitly specify `WITH INHERIT FALSE, SET TRUE` (and `GRANTED BY`) when creating a temporary self-grant row on PostgreSQL 16+ (so PostgreSQL never defaults `INHERIT` to `TRUE` or clobbers group-granted memberships), record the temporary grant mode in a transaction-local GUC (`set_config(..., true)`), and revoke only that temporary grant before commit so failed or interrupted migrations never persist elevated role membership.
-- **Role reuse rule:** setup MUST reuse existing roles (`auditstream_owner` and application roles) and MUST NEVER drop and recreate them. Connection poolers retain sessions authenticated as the original role OID, causing subsequent queries to fail with `permission denied` if the role is dropped.
+- **Application role grants:** the application roles the operator configures MUST receive `USAGE` on `auditstream`, `SELECT` on `auditstream.changes`, and `EXECUTE` on `auditstream.log_event(text, jsonb, jsonb)` from setup. Read-only roles the operator configures MUST receive `USAGE` on `auditstream` and `SELECT` on `auditstream.changes` from setup, and MUST NOT keep `EXECUTE` on `log_event()`. Application roles MUST NOT receive `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, or `WITH GRANT OPTION` on `auditstream.changes` or any grant on child partitions or `changes_id_seq`; their writes to audited tables are still captured through the `SECURITY DEFINER` trigger.
+- **Managed PostgreSQL self-grant rule (PostgreSQL 16+):** on managed PostgreSQL (such as Neon and Supabase), migrations run as a `CREATEROLE` non-superuser role. Starting in PostgreSQL 16 (`createrole_self_grant = ''`), creating a role grants only `ADMIN`, not `USAGE` or `SET`. Setup MUST run inside a single transaction, clear `createrole_self_grant` locally while creating the owner role, check `pg_has_role(current_user, <owner role>, 'SET')` on PostgreSQL 16+ (`'MEMBER'` on PostgreSQL 15), explicitly specify `WITH INHERIT FALSE, SET TRUE` (and `GRANTED BY`) when creating a temporary self-grant row on PostgreSQL 16+ (so PostgreSQL never defaults `INHERIT` to `TRUE` or clobbers group-granted memberships), record the temporary grant mode in a transaction-local GUC (`set_config(..., true)`), and revoke only that temporary grant before commit so failed or interrupted migrations never persist elevated role membership.
+- **Role reuse rule:** setup MUST reuse existing roles (the owner role and application roles) and MUST NEVER drop and recreate them. Connection poolers retain sessions authenticated as the original role OID, causing subsequent queries to fail with `permission denied` if the role is dropped.
 
 ## Export cursor contract
 
@@ -125,27 +133,87 @@ ORDER BY xact_id ASC, id ASC
 
 ## Reference DDL
 
-The reference DDL below establishes the roles, schema, partitioned history table, monthly partitions (3-month horizon), `DEFAULT` partition, `BRIN` index, `resolve_actor()`, `log_event()`, and grants. It is verified on PostgreSQL 15 through 19 as both a `CREATEROLE` non-superuser and a superuser.
+The reference DDL below establishes the roles (with the owner role name derived from the current database), schema, partitioned history table, monthly partitions (3-month horizon), `DEFAULT` partition, `BRIN` index, `resolve_actor()`, `log_event()`, and grants for a fresh installation; it omits the ownership transfer that upgrades from another owner role require and the reset of an existing installation (see **Generated definition**). It is verified on PostgreSQL 15 through 19 as both a `CREATEROLE` non-superuser and a superuser.
 
 ```sql
 BEGIN;
 
 DO $$
 DECLARE
+  db_name text := pg_catalog.current_database()::text;
+  owner_name text;
+  other_db text;
   grant_mode text := 'none';
   grantor_role text := '';
   grantor_oid oid;
   has_grantor_row boolean := false;
   prev_self_grant text;
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'auditstream_owner') THEN
+  -- Default owner role name derived from this database (or a configured name).
+  owner_name := 'auditstream_owner_'
+    || pg_catalog.left(pg_catalog.regexp_replace(
+         pg_catalog.translate(db_name COLLATE pg_catalog."C",
+           'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'),
+         '[^abcdefghijklmnopqrstuvwxyz0123456789_]', '_', 'g'), 32)
+    || '_'
+    || pg_catalog.left(pg_catalog.encode(
+         pg_catalog.sha256(pg_catalog.convert_to(db_name, 'UTF8')), 'hex'), 12);
+  PERFORM pg_catalog.set_config('auditstream._owner_role', owner_name, true);
+
+  SELECT COALESCE(d.datname::text, 'a shared object')
+    INTO other_db
+    FROM pg_catalog.pg_shdepend s
+    JOIN pg_catalog.pg_roles r ON r.oid = s.refobjid
+    LEFT JOIN pg_catalog.pg_database d ON d.oid = s.dbid
+   WHERE s.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass
+     AND s.deptype = 'o'
+     AND r.rolname = owner_name
+     AND s.dbid <> (SELECT oid FROM pg_catalog.pg_database WHERE datname = db_name)
+   LIMIT 1;
+  IF other_db IS NOT NULL THEN
+    RAISE EXCEPTION 'owner role % already owns objects in database %', owner_name, other_db
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- Adopt an existing owner role only when nobody else can act as it. Trusted migration roles:
+  -- the owner of the database (or the roles the operator declared).
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = owner_name)
+     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
+                       JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+                      WHERE n.nspname = 'auditstream' AND r.rolname = owner_name) THEN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+                WHERE r.rolname = owner_name
+                  AND (r.rolcanlogin OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
+                       OR r.rolreplication OR r.rolbypassrls))
+       OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m
+                    JOIN pg_catalog.pg_roles r ON r.oid = m.roleid
+                    JOIN pg_catalog.pg_roles u ON u.oid = m.member
+                   WHERE r.rolname = owner_name
+                     AND NOT u.rolsuper
+                     AND u.rolname <> current_user
+                     AND u.oid <> (SELECT datdba FROM pg_catalog.pg_database WHERE datname = db_name))
+       OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m
+                    JOIN pg_catalog.pg_roles r ON r.oid = m.member
+                   WHERE r.rolname = owner_name)
+       OR EXISTS (SELECT 1 FROM pg_catalog.pg_shdepend s
+                    JOIN pg_catalog.pg_roles r ON r.oid = s.refobjid
+                   WHERE s.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass
+                     AND s.deptype = 'o'
+                     AND r.rolname = owner_name
+                     AND s.dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = db_name)) THEN
+      RAISE EXCEPTION 'owner role % already exists and other roles can act as it', owner_name
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = owner_name) THEN
     IF pg_catalog.current_setting('server_version_num')::int >= 160000 THEN
       prev_self_grant := pg_catalog.current_setting('createrole_self_grant');
       PERFORM pg_catalog.set_config('createrole_self_grant', '', true);
-      EXECUTE 'CREATE ROLE auditstream_owner NOLOGIN';
+      EXECUTE pg_catalog.format('CREATE ROLE %I NOLOGIN', owner_name);
       PERFORM pg_catalog.set_config('createrole_self_grant', prev_self_grant, true);
     ELSE
-      EXECUTE 'CREATE ROLE auditstream_owner NOLOGIN';
+      EXECUTE pg_catalog.format('CREATE ROLE %I NOLOGIN', owner_name);
     END IF;
   END IF;
 
@@ -154,20 +222,26 @@ BEGIN
   END IF;
 
   IF pg_catalog.current_setting('server_version_num')::int >= 160000 THEN
-    IF NOT pg_catalog.pg_has_role(current_user, 'auditstream_owner', 'SET') THEN
+    IF NOT pg_catalog.pg_has_role(current_user, owner_name, 'SET') THEN
       SELECT m.member
         INTO grantor_oid
         FROM pg_catalog.pg_auth_members m
         JOIN pg_catalog.pg_roles r ON r.oid = m.roleid
         JOIN pg_catalog.pg_roles u ON u.rolname = current_user
-       WHERE r.rolname = 'auditstream_owner'
+       WHERE r.rolname = owner_name
          AND m.admin_option
          AND (m.member = u.oid OR pg_catalog.pg_has_role(u.oid, m.member, 'USAGE'))
        ORDER BY (m.member = u.oid) DESC, m.member
        LIMIT 1;
       IF grantor_oid IS NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = current_user AND rolsuper) THEN
+          RAISE EXCEPTION 'owner role % exists, but % holds no ADMIN OPTION on it', owner_name, current_user
+            USING ERRCODE = '42501',
+                  HINT = pg_catalog.format('Run GRANT %I TO %I WITH ADMIN TRUE, INHERIT FALSE, SET FALSE as a superuser or ADMIN holder.', owner_name, current_user);
+        END IF;
         EXECUTE pg_catalog.format(
-          'GRANT auditstream_owner TO %I WITH INHERIT FALSE, SET TRUE',
+          'GRANT %I TO %I WITH INHERIT FALSE, SET TRUE',
+          owner_name,
           current_user
         );
         grant_mode := 'self_row';
@@ -178,20 +252,22 @@ BEGIN
             FROM pg_catalog.pg_auth_members m
             JOIN pg_catalog.pg_roles r ON r.oid = m.roleid
             JOIN pg_catalog.pg_roles u ON u.oid = m.member
-           WHERE r.rolname = 'auditstream_owner'
+           WHERE r.rolname = owner_name
              AND u.rolname = current_user
              AND m.grantor = grantor_oid
         ) INTO has_grantor_row;
         IF NOT has_grantor_row THEN
           EXECUTE pg_catalog.format(
-            'GRANT auditstream_owner TO %I WITH INHERIT FALSE, SET TRUE GRANTED BY %I',
+            'GRANT %I TO %I WITH INHERIT FALSE, SET TRUE GRANTED BY %I',
+            owner_name,
             current_user,
             grantor_role
           );
           grant_mode := 'self_row';
         ELSE
           EXECUTE pg_catalog.format(
-            'GRANT auditstream_owner TO %I WITH SET TRUE GRANTED BY %I',
+            'GRANT %I TO %I WITH SET TRUE GRANTED BY %I',
+            owner_name,
             current_user,
             grantor_role
           );
@@ -199,20 +275,18 @@ BEGIN
         END IF;
       END IF;
     END IF;
-  ELSIF NOT pg_catalog.pg_has_role(current_user, 'auditstream_owner', 'MEMBER') THEN
-    EXECUTE pg_catalog.format('GRANT auditstream_owner TO %I', current_user);
+  ELSIF NOT pg_catalog.pg_has_role(current_user, owner_name, 'MEMBER') THEN
+    EXECUTE pg_catalog.format('GRANT %I TO %I', owner_name, current_user);
     grant_mode := 'self_row';
   END IF;
 
   PERFORM pg_catalog.set_config('auditstream._granted_self', grant_mode, true);
   PERFORM pg_catalog.set_config('auditstream._granted_self_grantor', grantor_role, true);
   PERFORM pg_catalog.set_config('auditstream._prev_role', current_user, true);
+  EXECUTE pg_catalog.format('CREATE SCHEMA IF NOT EXISTS auditstream AUTHORIZATION %I', owner_name);
+  EXECUTE pg_catalog.format('SET LOCAL ROLE %I', owner_name);
 END
 $$;
-
-CREATE SCHEMA IF NOT EXISTS auditstream AUTHORIZATION auditstream_owner;
-
-SET LOCAL ROLE auditstream_owner;
 
 CREATE TABLE IF NOT EXISTS auditstream.changes (
   id bigint GENERATED ALWAYS AS IDENTITY,
@@ -654,6 +728,7 @@ DECLARE
   prev_role text := pg_catalog.current_setting('auditstream._prev_role', true);
   grant_mode text := pg_catalog.current_setting('auditstream._granted_self', true);
   grantor_role text := pg_catalog.current_setting('auditstream._granted_self_grantor', true);
+  owner_name text := pg_catalog.current_setting('auditstream._owner_role');
   granted_by text := '';
 BEGIN
   SET LOCAL ROLE NONE;
@@ -661,13 +736,30 @@ BEGIN
     EXECUTE pg_catalog.format('SET LOCAL ROLE %I', prev_role);
   END IF;
   PERFORM pg_catalog.set_config('auditstream._prev_role', '', true);
+
+  -- Serialize with concurrent setups in other databases that use the same owner role (COMMENT ON
+  -- ROLE locks the role until commit), then check again for objects in another database.
+  EXECUTE pg_catalog.format('COMMENT ON ROLE %I IS %L', owner_name,
+    pg_catalog.shobj_description(
+      (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = owner_name), 'pg_authid'));
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_shdepend s
+               JOIN pg_catalog.pg_roles r ON r.oid = s.refobjid
+              WHERE s.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass
+                AND s.deptype = 'o'
+                AND r.rolname = owner_name
+                AND s.dbid <> (SELECT oid FROM pg_catalog.pg_database
+                                WHERE datname = pg_catalog.current_database())) THEN
+    RAISE EXCEPTION 'owner role % already owns objects in another database', owner_name
+      USING ERRCODE = '42501';
+  END IF;
+
   IF grantor_role IS NOT NULL AND grantor_role <> '' THEN
     granted_by := pg_catalog.format(' GRANTED BY %I', grantor_role);
   END IF;
   IF grant_mode = 'self_row' THEN
-    EXECUTE pg_catalog.format('REVOKE auditstream_owner FROM %I', current_user) || granted_by;
+    EXECUTE pg_catalog.format('REVOKE %I FROM %I', owner_name, current_user) || granted_by;
   ELSIF grant_mode = 'set' THEN
-    EXECUTE pg_catalog.format('REVOKE SET OPTION FOR auditstream_owner FROM %I', current_user) || granted_by;
+    EXECUTE pg_catalog.format('REVOKE SET OPTION FOR %I FROM %I', owner_name, current_user) || granted_by;
   END IF;
   IF grant_mode IS NOT NULL AND grant_mode <> '' THEN
     PERFORM pg_catalog.set_config('auditstream._granted_self', '', true);

@@ -25,13 +25,24 @@ Values resolve in strict order (first non-empty source wins; empty environment v
 | `schema` | string (`[A-Za-z_][A-Za-z0-9_]*`, max 63 bytes, not `pg_*` or `information_schema`) | `auditstream` | `--schema` | `AUDITSTREAM_SCHEMA` |
 | `capture.tables` | list of `schema.table` | `[]` | `init --table` | none |
 | `capture.exclude` | list of `schema.table.column` (non-primary-key columns only) | `[]` | `init --exclude` | none |
-| `capture.app_roles` | list of PostgreSQL role names | `[]` | `verify --app-role` | none |
+| `capture.app_roles` | list of PostgreSQL role names | `[]` | `verify --app-role` (`verify` and `status` only) | none |
+| `capture.reader_roles` | list of PostgreSQL role names | `[]` | none | none |
+| `capture.owner_role` | role name (`[a-z_][a-z0-9_]*`, max 63 bytes, not `pg_*`, `public`, or `none`) | derived from the database name (`auditstream_owner_<name>_<hash>`) | none | none |
+| `capture.migrator_roles` | list of PostgreSQL role names | the database owner | none | none |
 | `migrations.format` | `prisma`, `drizzle` or `sql` | none | `init --migrations` | none |
 | `migrations.dir` | path | per format | `init --out` | none |
 | `export.cursor_file` | path | none | `export --cursor-file` | none |
 | `export.batch_size` | integer | `1000` | `export --batch-size` | none |
 | `export.sink` | table with `type` (`jsonl` or `csv`) and optional `path` | JSON Lines on stdout | `export --format` overrides `type` and `--output` overrides `path` | none |
 | `export.redaction.rules` | list of redaction rule tables (`table` or `action`, `columns`, `mode`) | `[]` | `history --redact` (require) / `history --unredacted` (disable in `history`) | none |
+
+## Owner role and trusted migration roles
+
+- **`capture.app_roles`:** the application roles that read the history and call `log_event()`. `init` writes migrations that grant each of them `USAGE` on the audit schema, `SELECT` on `changes` and `EXECUTE` on `log_event()`.
+- **`capture.reader_roles`:** roles that only read the history, such as a role untrusted clients connect as under Row-Level Security. `init` writes migrations that grant each of them `USAGE` on the audit schema and `SELECT` on `changes`, and nothing on `log_event()`. A role in both lists gets the application privileges.
+- **Roles that are not listed:** every migration revokes the privileges on the audit schema, `changes` and `log_event()` of every other role, except the owner role and `USAGE` and `SELECT` that you grant to `auditstream_exporter` and `auditstream_verify`, so list every role that reads the history before you rerun `init`. `verify` reports privileges of other roles, and checks the roles in both lists for Row-Level Security bypasses.
+- **`capture.owner_role`:** `init` writes migrations that make this role own the history schema, and `verify` and `status` expect it. Leave it unset so each database derives its own role when the migration runs; set it only when a name is already taken or you must keep a name. Setup refuses a role that owns objects in another database. See [Several databases on one server](../explanation/security-model.md#several-databases-on-one-server).
+- **`capture.migrator_roles`:** the roles `verify` trusts to hold `ADMIN OPTION` on the owner role, usually the migration roles. Any other non-superuser `ADMIN` holder, and any `INHERIT` or `SET` member, is an `unsafe_privileges` error. On PostgreSQL 16+, `verify` also reports roles that reach the owner role through memberships in its members. When unset, only the database owner is trusted; when set, the list replaces that default. Set it when migrations run as a role that does not own the database. `init` writes the same list into the migration, which refuses an existing owner role that other roles are members of. On PostgreSQL 15, `verify` reports every member of the owner role, and this setting has no effect there. The migration then refuses an existing owner role with any member other than the migration role.
 
 ## Export redaction (`[[export.redaction.rules]]`)
 

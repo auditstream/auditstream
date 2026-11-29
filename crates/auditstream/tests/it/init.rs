@@ -659,3 +659,82 @@ async fn legacy_manifest_refreshes_outdated_functions_and_preserves_history() {
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("up to date"));
 }
+
+/// `USAGE` on the schema, `SELECT` on `changes`, `EXECUTE` on `log_event()` for `role`.
+async fn history_privileges(db: &TestDb, role: &str) -> String {
+    db.query_scalar_string(&format!(
+        "SELECT pg_catalog.has_schema_privilege('{role}', 'auditstream', 'USAGE')::text || ',' || \
+                pg_catalog.has_table_privilege('{role}', 'auditstream.changes', 'SELECT')::text || ',' || \
+                pg_catalog.has_function_privilege('{role}', 'auditstream.log_event(text, jsonb, jsonb)', 'EXECUTE')::text"
+    ))
+    .await
+    .expect("privileges")
+}
+
+#[tokio::test]
+async fn app_and_reader_roles_receive_only_their_privileges_from_the_migration() {
+    let mut db = TestDb::new().await.expect("create TestDb");
+    create_fixture_tables(&db).await;
+    let suffix = db.database_name().replace("auditstream_test_", "");
+    let app = format!("init_app_{suffix}");
+    let reader = format!("init_reader_{suffix}");
+    let other = format!("init_other_{suffix}");
+    for role in [&app, &reader, &other] {
+        db.track_role(role);
+    }
+    db.execute_batch(&format!(
+        "CREATE ROLE \"{app}\" NOLOGIN; CREATE ROLE \"{reader}\" NOLOGIN; CREATE ROLE \"{other}\" NOLOGIN"
+    ))
+    .await
+    .expect("roles");
+    let dir = tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("auditstream.toml"),
+        format!("[capture]\napp_roles = [\"{app}\"]\nreader_roles = [\"{reader}\"]\n"),
+    )
+    .expect("write auditstream.toml");
+
+    let out = auditstream_cmd()
+        .current_dir(dir.path())
+        .env("AUDITSTREAM_DATABASE_URL", db.url())
+        .args(["init", "--migrations", "sql", "--table", "public.invoice"])
+        .output()
+        .expect("run init");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let migration = dir.path().join(String::from_utf8_lossy(&out.stdout).trim());
+    apply_generated_migration(&db, "sql", &migration).await;
+    assert_eq!(history_privileges(&db, &app).await, "true,true,true");
+    assert_eq!(history_privileges(&db, &reader).await, "true,true,false");
+    assert_eq!(history_privileges(&db, &other).await, "false,false,false");
+
+    // Privileges granted outside the migration are reported, then revoked by the next run.
+    db.execute_batch(&format!(
+        "GRANT USAGE ON SCHEMA auditstream TO \"{other}\"; \
+         GRANT SELECT ON auditstream.changes TO \"{other}\"; \
+         GRANT EXECUTE ON FUNCTION auditstream.log_event(text, jsonb, jsonb) TO \"{reader}\""
+    ))
+    .await
+    .expect("grants made outside the migration");
+    auditstream_cmd()
+        .current_dir(dir.path())
+        .env("AUDITSTREAM_DATABASE_URL", db.url())
+        .args(["verify"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(format!("{other} (USAGE)")))
+        .stdout(predicate::str::contains(format!("{reader} (EXECUTE)")));
+    apply_generated_migration(&db, "sql", &migration).await;
+    assert_eq!(history_privileges(&db, &reader).await, "true,true,false");
+    assert_eq!(history_privileges(&db, &other).await, "false,false,false");
+    auditstream_cmd()
+        .current_dir(dir.path())
+        .env("AUDITSTREAM_DATABASE_URL", db.url())
+        .args(["verify", "--fail-on", "warning"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ok: no findings"));
+}

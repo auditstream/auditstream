@@ -668,8 +668,15 @@ pub(crate) struct CaptureConfig {
     pub(crate) tables: Vec<String>,
     /// Excluded columns (`schema.table.column`).
     pub(crate) exclude: Vec<String>,
-    /// Configured application PostgreSQL roles checked for Row-Level Security bypasses.
+    /// Application PostgreSQL roles: migrations grant them `USAGE`, `SELECT` on `changes` and
+    /// `EXECUTE` on `log_event()`; `verify` checks them for Row-Level Security bypasses.
     pub(crate) app_roles: Vec<String>,
+    /// Read-only PostgreSQL roles: migrations grant them `USAGE` and `SELECT` on `changes` only.
+    pub(crate) reader_roles: Vec<String>,
+    /// Owner role of the history schema; `None` derives one per database.
+    pub(crate) owner_role: Option<String>,
+    /// Roles trusted to hold `ADMIN` on the owner role; `None` trusts the database owner.
+    pub(crate) migrator_roles: Option<Vec<String>>,
 }
 
 /// Resolved `[migrations]` configuration section.
@@ -718,6 +725,10 @@ struct CaptureFileConfig {
     exclude: Vec<String>,
     #[serde(default)]
     app_roles: Vec<String>,
+    #[serde(default)]
+    reader_roles: Vec<String>,
+    owner_role: Option<String>,
+    migrator_roles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -777,6 +788,9 @@ impl Config {
             tables: file.capture.tables,
             exclude: file.capture.exclude,
             app_roles: file.capture.app_roles,
+            reader_roles: file.capture.reader_roles,
+            owner_role: file.capture.owner_role,
+            migrator_roles: file.capture.migrator_roles,
         };
         let mut migrations = MigrationsConfig {
             format: file.migrations.format,
@@ -798,7 +812,17 @@ impl Config {
         };
 
         apply_command_overrides(&cli.command, &mut capture, &mut migrations, &mut export);
-        validate_app_roles(&capture.app_roles)?;
+        validate_role_names("app role", &capture.app_roles)?;
+        validate_role_names("reader role", &capture.reader_roles)?;
+        validate_role_names(
+            "migrator role",
+            capture.migrator_roles.as_deref().unwrap_or_default(),
+        )?;
+        if let Some(owner_role) = &capture.owner_role {
+            auditstream_pg::ddl::validate_owner_role_name(owner_role)
+                .map_err(|err| anyhow!("invalid capture.owner_role: {err}"))
+                .exit_code(Exit::Usage)?;
+        }
 
         let file_path = cli
             .config
@@ -871,13 +895,13 @@ fn apply_export_overrides(args: &crate::commands::export::Args, export: &mut Exp
     };
 }
 
-fn validate_app_roles(app_roles: &[String]) -> anyhow::Result<()> {
-    if app_roles
+fn validate_role_names(label: &str, roles: &[String]) -> anyhow::Result<()> {
+    if roles
         .iter()
         .any(|role| role.is_empty() || role.contains('\0'))
     {
         return Err(anyhow!(
-            "app role name must not be empty or contain NUL bytes"
+            "{label} name must not be empty or contain NUL bytes"
         ))
         .exit_code(Exit::Usage);
     }
@@ -936,6 +960,7 @@ mod tests {
         assert_eq!(cfg.capture.tables, Vec::<String>::new());
         assert_eq!(cfg.capture.exclude, Vec::<String>::new());
         assert_eq!(cfg.capture.app_roles, Vec::<String>::new());
+        assert_eq!(cfg.capture.reader_roles, Vec::<String>::new());
         assert_eq!(cfg.migrations.format, None);
         assert_eq!(cfg.migrations.dir, None);
         assert_eq!(cfg.export.cursor_file, None);
@@ -956,6 +981,9 @@ schema = "custom_audit"
 tables = ["public.invoice"]
 exclude = ["public.invoice.password_hash"]
 app_roles = ["app_user"]
+reader_roles = ["tenant_reader"]
+owner_role = "billing_audit_owner"
+migrator_roles = ["billing_migrator"]
 
 [migrations]
 format = "prisma"
@@ -981,6 +1009,15 @@ batch_size = 250
         assert_eq!(cfg.capture.tables, vec!["public.invoice"]);
         assert_eq!(cfg.capture.exclude, vec!["public.invoice.password_hash"]);
         assert_eq!(cfg.capture.app_roles, vec!["app_user"]);
+        assert_eq!(cfg.capture.reader_roles, vec!["tenant_reader"]);
+        assert_eq!(
+            cfg.capture.owner_role.as_deref(),
+            Some("billing_audit_owner")
+        );
+        assert_eq!(
+            cfg.capture.migrator_roles,
+            Some(vec!["billing_migrator".to_owned()])
+        );
 
         let cli_override = Cli::try_parse_from([
             "auditstream",
@@ -1069,6 +1106,26 @@ batch_size = 250
         );
         assert_eq!(cfg.schema, "flag_schema");
         assert_eq!(cfg.export.batch_size, 42);
+    }
+
+    #[test]
+    fn invalid_owner_role_or_migrator_role_is_a_usage_error() {
+        let cli = Cli::try_parse_from(["auditstream", "verify"]).unwrap();
+        for (snippet, needle) in [
+            ("owner_role = \"Audit-Owner\"", "capture.owner_role"),
+            ("owner_role = \"pg_owner\"", "capture.owner_role"),
+            ("migrator_roles = [\"\"]", "migrator role"),
+        ] {
+            let dir = tempdir().unwrap();
+            fs::write(
+                dir.path().join("auditstream.toml"),
+                format!("[capture]\n{snippet}\n"),
+            )
+            .unwrap();
+            let err = Config::load_with_fallback_env(&cli, dir.path(), None).unwrap_err();
+            assert_eq!(exit_code_for(&err), Exit::Usage, "{snippet}");
+            assert!(err.to_string().contains(needle), "{err}");
+        }
     }
 
     #[test]

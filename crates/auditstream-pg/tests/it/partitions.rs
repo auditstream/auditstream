@@ -1,6 +1,6 @@
 //! Live PostgreSQL integration tests for `auditstream_pg::partitions` (D8).
 
-use auditstream_pg::ddl::{self, DEFAULT_SCHEMA, DdlOptions, OWNER_ROLE, quote_ident};
+use auditstream_pg::ddl::{self, DEFAULT_SCHEMA, DdlOptions, quote_ident};
 use auditstream_pg::partitions::{
     self, EnsureOptions, PartitionError, SkipReason, YearMonth, target_months_from,
 };
@@ -28,6 +28,7 @@ async fn non_superuser_creates_future_partitions_owned_by_auditstream_owner_and_
     let db = TestDb::non_superuser()
         .await
         .expect("create non_superuser TestDb");
+    let owner_role = ddl::default_owner_role(db.database_name());
 
     // Ensure this non-superuser migrator can administer `auditstream_owner` even when
     // parallel test databases in the shared cluster already hold objects owned by it.
@@ -46,7 +47,7 @@ async fn non_superuser_creates_future_partitions_owned_by_auditstream_owner_and_
              EXCEPTION WHEN dependent_objects_still_exist THEN \
                EXECUTE 'GRANT {owner} TO {migrator} WITH ADMIN OPTION'; \
              END $$",
-            owner = quote_ident(OWNER_ROLE),
+            owner = quote_ident(&owner_role),
             migrator = quote_ident(&migrator_role),
         )))
         .await
@@ -90,7 +91,7 @@ async fn non_superuser_creates_future_partitions_owned_by_auditstream_owner_and_
         .fetch_one(db.pool())
         .await
         .expect("fetch partition owner and bound");
-        assert_eq!(owner, OWNER_ROLE);
+        assert_eq!(owner, owner_role);
         assert!(
             bound.contains("FOR VALUES FROM"),
             "expected range partition bound, got: {bound}"
@@ -435,6 +436,7 @@ async fn ensure_ahead_under_alter_default_privileges_keeps_child_partitions_appe
     let db = TestDb::non_superuser()
         .await
         .expect("create non_superuser TestDb");
+    let owner_role = ddl::default_owner_role(db.database_name());
     let admin_url = db.admin_url().to_owned();
     let migrator_role = db.role_name().expect("migrator role").to_owned();
     let app_role = format!("partdef_{}", db.database_name());
@@ -452,7 +454,7 @@ async fn ensure_ahead_under_alter_default_privileges_keeps_child_partitions_appe
                  EXCEPTION WHEN dependent_objects_still_exist THEN \
                    EXECUTE 'GRANT {owner} TO {migrator} WITH ADMIN OPTION'; \
                  END $$",
-                owner = quote_ident(OWNER_ROLE),
+                owner = quote_ident(&owner_role),
                 migrator = quote_ident(&migrator_role),
             )))
             .await
@@ -564,6 +566,7 @@ async fn ensure_ahead_under_alter_default_privileges_keeps_child_partitions_appe
 async fn partition_bot_with_admin_only_never_gains_permanent_inherit_on_ensure_ahead() {
     let _lock = TestDb::cluster_lock().await.expect("acquire cluster lock");
     let db = TestDb::new().await.expect("create TestDb");
+    let owner_role = ddl::default_owner_role(db.database_name());
     let admin_url = db.admin_url().to_owned();
     let ddl_stmts = ddl::generate(&DdlOptions::new(DEFAULT_SCHEMA, vec![]));
     {
@@ -591,7 +594,7 @@ async fn partition_bot_with_admin_only_never_gains_permanent_inherit_on_ensure_a
     if pg_version >= 160_000 {
         db.execute(&format!(
             "GRANT {} TO {} WITH ADMIN OPTION, INHERIT FALSE, SET FALSE",
-            quote_ident(OWNER_ROLE),
+            quote_ident(&owner_role),
             quote_ident(&bot_role),
         ))
         .await
@@ -618,24 +621,24 @@ async fn partition_bot_with_admin_only_never_gains_permanent_inherit_on_ensure_a
     // After commit, partition_bot must NOT inherit auditstream_owner or retain SET/zombie rows.
     let has_usage: bool = sqlx::query_scalar("SELECT pg_catalog.pg_has_role($1, $2, 'USAGE')")
         .bind(&bot_role)
-        .bind(OWNER_ROLE)
+        .bind(&owner_role)
         .fetch_one(db.pool())
         .await
         .expect("check bot USAGE");
     assert!(
         !has_usage,
-        "ensure_ahead must never leave partition_bot with permanent INHERIT/USAGE on {OWNER_ROLE}"
+        "ensure_ahead must never leave partition_bot with permanent INHERIT/USAGE on {owner_role}"
     );
     if pg_version >= 160_000 {
         let has_set: bool = sqlx::query_scalar("SELECT pg_catalog.pg_has_role($1, $2, 'SET')")
             .bind(&bot_role)
-            .bind(OWNER_ROLE)
+            .bind(&owner_role)
             .fetch_one(db.pool())
             .await
             .expect("check bot SET");
         assert!(
             !has_set,
-            "ensure_ahead must never leave partition_bot with permanent SET on {OWNER_ROLE}"
+            "ensure_ahead must never leave partition_bot with permanent SET on {owner_role}"
         );
         let has_self_zombie: bool = sqlx::query_scalar(
             "SELECT EXISTS ( \
@@ -646,7 +649,7 @@ async fn partition_bot_with_admin_only_never_gains_permanent_inherit_on_ensure_a
              )",
         )
         .bind(&bot_role)
-        .bind(OWNER_ROLE)
+        .bind(&owner_role)
         .fetch_one(db.pool())
         .await
         .expect("check self-granted zombie row");
@@ -686,7 +689,7 @@ async fn partition_bot_with_admin_only_never_gains_permanent_inherit_on_ensure_a
         .expect("create group_bot");
         db.execute(&format!(
             "GRANT {} TO {} WITH ADMIN OPTION, INHERIT FALSE, SET FALSE",
-            quote_ident(OWNER_ROLE),
+            quote_ident(&owner_role),
             quote_ident(&group_admin),
         ))
         .await
@@ -700,7 +703,7 @@ async fn partition_bot_with_admin_only_never_gains_permanent_inherit_on_ensure_a
         .expect("grant group_admin to group_bot");
         db.execute(&format!(
             "GRANT {} TO {} WITH INHERIT TRUE, SET FALSE GRANTED BY {}",
-            quote_ident(OWNER_ROLE),
+            quote_ident(&owner_role),
             quote_ident(&group_bot),
             quote_ident(&group_admin),
         ))
@@ -719,7 +722,7 @@ async fn partition_bot_with_admin_only_never_gains_permanent_inherit_on_ensure_a
             "SELECT pg_catalog.pg_has_role($1, $2, 'USAGE'), pg_catalog.pg_has_role($1, $2, 'SET')",
         )
         .bind(&group_bot)
-        .bind(OWNER_ROLE)
+        .bind(&owner_role)
         .fetch_one(db.pool())
         .await
         .expect("check group_bot membership after ensure_ahead");

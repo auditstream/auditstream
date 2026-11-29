@@ -19,7 +19,14 @@ auditstream [GLOBAL OPTIONS] verify [--format text|json] [--fix] [--fail-on erro
 | `--format` | `text`, `json` | `text` | Output format written to stdout |
 | `--fix` | — | off | Create missing monthly partitions 3 months ahead before verifying |
 | `--fail-on` | `error`, `warning` | `error` | Minimum finding severity that causes exit code `1` (`warning` fails on advisory warnings too) |
-| `--app-role` | PostgreSQL role name | `capture.app_roles` | Repeatable application role checked for RLS bypasses (`SUPERUSER`, `BYPASSRLS`, or `auditstream_owner` membership) when RLS is enabled on `<schema>.changes` |
+| `--app-role` | PostgreSQL role name | `capture.app_roles` | Repeatable application role checked for RLS bypasses (`SUPERUSER`, `BYPASSRLS`, or owner role membership) when RLS is enabled on `<schema>.changes` |
+
+`verify` expects the database's owner role: `capture.owner_role`, or by default the role derived from the database name (see [Several databases on one server](../../explanation/security-model.md#several-databases-on-one-server)).
+It trusts superusers and `capture.migrator_roles` (by default, the database owner) to hold `ADMIN` on the owner role, and reports every other holder.
+Set `capture.migrator_roles` when migrations run as a role that does not own the database.
+On PostgreSQL 16+, it also reports roles that reach the owner role through memberships in its members, such as `ADMIN OPTION` on a trusted migration role.
+A chain of `ADMIN OPTION` only that ends at a `CREATEROLE` role is a `warning`; any other chain is an `error`.
+On PostgreSQL 15, it reports every member of the owner role, and `capture.migrator_roles` has no effect.
 
 When `capture.tables` is absent or empty, `verify` checks installed triggers, configured `capture.exclude` entries, and audit schema/history security, and prints a notice on stderr.
 The connecting PostgreSQL role needs read access to system catalogs plus `USAGE` on the audit schema and `SELECT` on `<schema>.changes` (for example any configured application role or a superuser). When Row-Level Security is enabled on `<schema>.changes`, verify with a role that has exclusively unobstructed `SELECT` visibility (for example `auditstream_exporter` or `auditstream_verify` with a `PERMISSIVE USING (true)` policy, while scoping tenant `PERMISSIVE` policies to `TO <app_role>` rather than `PUBLIC`) so `changes_default` row counts can be inspected reliably.
@@ -28,26 +35,29 @@ The connecting PostgreSQL role needs read access to system catalogs plus `USAGE`
 
 | Kind | Severity | Meaning |
 | --- | --- | --- |
-| `missing` | `error` | Owner role (`auditstream_owner`), history table, attached `changes_default` partition, history primary key (`changes_pkey`), required history index, helper function, audited table, or trigger does not exist |
+| `missing` | `error` | Owner role, history table, attached `changes_default` partition, history primary key (`changes_pkey`), required history index, helper function, audited table, or trigger does not exist |
 | `disabled` | `error` | A trigger (or partition child clone) is disabled (`D`) or replica-only (`R`) |
-| `outdated` | `error` | Function body/security (`SECURITY DEFINER`, `STRICT`, parallel/leakproof/support)/signature/defaults/volatility/`proconfig` (`SET search_path`), history primary key (`changes_pkey`) or index definition/validity/options/opclass, history child partition `relkind` or `DEFAULT` partition name, or trigger definition/exclusions drifted |
+| `outdated` | `error` (`warning` for storage parameters, column storage and `REPLICA IDENTITY`; `info` for a configured application or reader role that lacks a privilege the migration grants it) | Function body/security (`SECURITY DEFINER`, `STRICT`, parallel/leakproof/support)/signature/defaults/volatility/`proconfig` (`SET search_path`), history primary key (`changes_pkey`) or index definition/validity/options/opclass, history child partition `relkind` or `DEFAULT` partition name, trigger definition/exclusions, or a history table column default, `NOT NULL`, `id` identity, `changes_id_seq` option, storage parameter, `UNLOGGED` setting, `REPLICA IDENTITY` or `CHECK` constraint drifted. Migrations reset these: apply the latest Auditstream migration again |
 | `partitioned_table` | `warning` | Audited table is partitioned; direct child-partition writes bypass statement triggers |
 | `default_partition_rows` | `error` | `changes_default` holds rows, blocking monthly partition attachment |
 | `invalid_exclusion` | `error` | A primary key column, non-existent (renamed/dropped) column, or unverified table is listed in `capture.exclude` or on an installed trigger |
 | `insufficient_partitions` | `error` | Fewer than 2 contiguous monthly partitions exist ahead of the current UTC month |
-| `unsafe_privileges` | `error` | Unexpected `PUBLIC` or non-owner privileges exist on the audit schema, `changes`, child partitions, `changes_id_seq`, or helper functions; `auditstream_owner` has unsafe attributes, direct or recursive PostgreSQL 16+ indirect `ADMIN` memberships, or roles granted to it; or `session_replication_role` is overridden to `replica` or granted to `PUBLIC`/non-superusers |
-| `invalid_ownership` | `error` | Audit schema, `changes`, a child partition, `changes_id_seq`, or a helper function is not owned by `auditstream_owner` |
-| `tampered_history` | `error` | Unexpected trigger (including internal RI triggers), rewrite rule, child-partition Row-Level Security policy, or unexpected helper function overload in the audit schema |
-| `forced_rls` | `error` | `FORCE ROW LEVEL SECURITY` is enabled on `<schema>.changes` or an attached child partition, breaking `auditstream_owner` `SECURITY DEFINER` trigger writes and partition maintenance |
+| `unsafe_privileges` | `error` (`warning` for an `ADMIN OPTION` chain ending at a `CREATEROLE` role) | Privileges other than the generated ones exist on the audit schema, `changes` (including column privileges), child partitions, `changes_id_seq`, or helper functions (the generated ones are the owner role's, `USAGE`, `SELECT` and `EXECUTE` on `log_event()` for `capture.app_roles`, and `USAGE` and `SELECT` for `capture.reader_roles`, `auditstream_exporter` and `auditstream_verify`); the owner role has unsafe attributes, `INHERIT`/`SET` members, `ADMIN` holders other than superusers and `capture.migrator_roles`, roles that reach it through memberships in its members (PostgreSQL 16+), roles granted to it, or objects in another database; default privileges in the audit schema or for the owner role; large objects owned by the owner role (`error`) or by v0.1's `auditstream_owner` (`warning`); or `session_replication_role` is overridden to `replica` or granted to `PUBLIC`/non-superusers |
+| `invalid_ownership` | `error` | Audit schema, `changes`, a child partition, `changes_id_seq`, or a helper function is not owned by the database's owner role (for example a v0.1 installation still owned by `auditstream_owner`) |
+| `tampered_history` | `error` | Unexpected trigger (including internal RI triggers), rewrite rule, child-partition Row-Level Security policy, unexpected helper function overload, or any other object in the audit schema that Auditstream does not create; or a column, constraint, publication membership, changed column type, or index using objects outside `pg_catalog` on the history tables. Migrations stop until these are removed |
+| `forced_rls` | `error` | `FORCE ROW LEVEL SECURITY` is enabled on `<schema>.changes` or an attached child partition, breaking owner role `SECURITY DEFINER` trigger writes and partition maintenance |
 | `rls_without_select_policy` | `error` | Row-Level Security is enabled on `<schema>.changes` with zero `PERMISSIVE` policies covering `SELECT`, causing non-owner reads to silently return 0 rows |
 | `rls_hides_default_partition` | `warning` | Row-Level Security is active on `<schema>.changes` for the verifying role without exclusively unobstructed `SELECT` visibility (either filtered/no `USING (true)` policy, a blocking `RESTRICTIVE` policy, or a non-trivial sibling `PERMISSIVE` policy such as `TO PUBLIC`), so `changes_default` row counts cannot be inspected reliably |
-| `rls_bypassed_by_app_role` | `warning` | Row-Level Security is enabled on `<schema>.changes`, but a configured application role has `SUPERUSER`, `BYPASSRLS`, or membership in `auditstream_owner` (or the history table owner) and bypasses RLS |
+| `rls_bypassed_by_app_role` | `warning` | Row-Level Security is enabled on `<schema>.changes`, but a configured application or reader role has `SUPERUSER`, `BYPASSRLS`, or membership in the owner role (or the history table owner) and bypasses RLS |
+| `rls_policy` | `info` | A Row-Level Security policy on `<schema>.changes`, with its command, roles and expressions, listed for review. Migrations keep every policy, so check that you created each one, especially after upgrading from v0.1 on a server where several databases shared `auditstream_owner` |
+
+`info` findings never fail `verify`, whatever `--fail-on` says.
 
 ## Output
 
 ### Text output
 
-Prints `ok: no findings` when clean.
+Prints `ok: no findings` when clean, and `ok: no errors or warnings` after the `info` findings when there are only those.
 Otherwise prints one line per finding with severity, table or object, kind, detail, and a fix hint.
 With `--fix`, partition creation results are reported on stderr.
 

@@ -494,9 +494,33 @@ async fn drop_database_and_role(
         eprintln!("auditstream-testkit: failed to drop database `{db_name}`: {err}");
     }
 
-    for role in extra_roles
+    // Auditstream gives every database its own owner role, `auditstream_owner_` + the first 32
+    // characters of the database name in `[a-z0-9_]` + `_` + a hash, and roles outlive the
+    // database. Drop this database's roles once nothing on the server depends on them.
+    let slug: String = db_name
+        .chars()
+        .take(32)
+        .map(|c| match c.to_ascii_lowercase() {
+            lower @ ('a'..='z' | '0'..='9') => lower,
+            _ => '_',
+        })
+        .collect();
+    let owner_roles: Vec<String> = sqlx::query_scalar(
+        "SELECT r.rolname::text FROM pg_catalog.pg_roles r \
+          WHERE r.rolname LIKE $1 \
+            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_shdepend s WHERE s.refobjid = r.oid)",
+    )
+    .bind(format!(
+        "auditstream\\_owner\\_{}\\_%",
+        slug.replace('_', "\\_")
+    ))
+    .fetch_all(&mut admin)
+    .await
+    .unwrap_or_default();
+
+    for role in owner_roles
         .iter()
-        .rev()
+        .chain(extra_roles.iter().rev())
         .map(String::as_str)
         .chain(role_name)
     {

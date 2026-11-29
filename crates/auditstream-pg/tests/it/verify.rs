@@ -554,9 +554,13 @@ async fn reports_unsafe_privileges_and_invalid_ownership_across_history_objects(
         .await
         .expect("connect app_pool");
 
-    let clean_as_app = verify::check(&app_pool, &specs)
-        .await
-        .expect("verify::check must succeed as least-privilege app_role without child grants");
+    let clean_as_app = verify::check_with_options(
+        &app_pool,
+        &verify::VerifyOptions::new(DEFAULT_SCHEMA, specs.clone())
+            .with_app_roles(vec![app_role.clone()]),
+    )
+    .await
+    .expect("verify::check must succeed as least-privilege app_role without child grants");
     assert!(
         clean_as_app.is_clean(),
         "legitimate app_role grants and unsorted triggers::generate excludes must be clean, got: {:?}",
@@ -680,7 +684,8 @@ async fn log_event_tampering_overloads_and_extra_proconfig_guc_are_reported() {
 
     // 1. Drop and recreate log_event() without DEFAULT NULL, without SECURITY DEFINER, with STRICT,
     //    and with a tampered body (PG rejects removing defaults via CREATE OR REPLACE).
-    db.execute_batch(
+    db.execute_batch(&crate::with_owner(
+        db.database_name(),
         "DROP FUNCTION auditstream.log_event(text, jsonb, jsonb); \
          CREATE FUNCTION auditstream.log_event( \
            action text, \
@@ -694,7 +699,7 @@ async fn log_event_tampering_overloads_and_extra_proconfig_guc_are_reported() {
          AS $$ BEGIN RETURN gen_random_uuid(); END $$; \
          ALTER FUNCTION auditstream.log_event(text, jsonb, jsonb) OWNER TO auditstream_owner; \
          REVOKE ALL ON FUNCTION auditstream.log_event(text, jsonb, jsonb) FROM PUBLIC;",
-    )
+    ))
     .await
     .expect("tamper log_event()");
 
@@ -926,10 +931,10 @@ async fn detached_or_missing_default_partition_and_broken_history_indexes_are_re
 
     // 3. Attach a DEFAULT partition with a non-canonical name -> Outdated + still inspects rows.
     db.execute_batch(
-        "CREATE TABLE auditstream.changes_fallback PARTITION OF auditstream.changes DEFAULT; \
+        &crate::with_owner(db.database_name(), "CREATE TABLE auditstream.changes_fallback PARTITION OF auditstream.changes DEFAULT; \
          ALTER TABLE auditstream.changes_fallback OWNER TO auditstream_owner; \
          INSERT INTO auditstream.changes (occurred_at, source, op, db_user, schema_version) \
-         VALUES ('2020-01-15T10:00:00.000000Z'::timestamptz, 'app', 'fallback.row', 'postgres', 1);",
+         VALUES ('2020-01-15T10:00:00.000000Z'::timestamptz, 'app', 'fallback.row', 'postgres', 1);"),
     )
     .await
     .expect("create renamed default partition with row");
@@ -963,7 +968,8 @@ async fn detached_or_missing_default_partition_and_broken_history_indexes_are_re
 
     // 3b. Sub-partitioned changes_default (`relkind = 'p'`) reports Outdated relkind AND counts
     //     rows via constant leaf OIDs.
-    db.execute_batch(
+    db.execute_batch(&crate::with_owner(
+        db.database_name(),
         "CREATE TABLE auditstream.changes_default PARTITION OF auditstream.changes DEFAULT \
            PARTITION BY RANGE (occurred_at); \
          CREATE TABLE auditstream.changes_default_leaf PARTITION OF auditstream.changes_default \
@@ -972,7 +978,7 @@ async fn detached_or_missing_default_partition_and_broken_history_indexes_are_re
          ALTER TABLE auditstream.changes_default_leaf OWNER TO auditstream_owner; \
          INSERT INTO auditstream.changes (occurred_at, source, op, db_user, schema_version) \
          VALUES ('2020-03-10T12:00:00.000000Z'::timestamptz, 'app', 'sub.row', 'postgres', 1);",
-    )
+    ))
     .await
     .expect("create sub-partitioned changes_default");
     let sub_part = verify::check(db.pool(), &specs)
@@ -1229,14 +1235,15 @@ async fn owner_role_and_session_replication_role_security_checks_detect_cluster_
     let parent_role = format!("vt_par_{}", db.database_name());
     let member_q = auditstream_pg::ddl::quote_ident(&member_role);
     let parent_q = auditstream_pg::ddl::quote_ident(&parent_role);
+    let owner_role = auditstream_pg::ddl::default_owner_role(db.database_name());
+    let owner_q = auditstream_pg::ddl::quote_ident(&owner_role);
     let mut tx = db.pool().begin().await.expect("begin tamper tx");
     for stmt in [
         format!("CREATE ROLE {member_q} NOLOGIN"),
         format!("CREATE ROLE {parent_q} NOLOGIN"),
-        "ALTER ROLE auditstream_owner LOGIN SUPERUSER CREATEROLE CREATEDB REPLICATION BYPASSRLS"
-            .to_owned(),
-        format!("GRANT auditstream_owner TO {member_q}"),
-        format!("GRANT {parent_q} TO auditstream_owner"),
+        format!("ALTER ROLE {owner_q} LOGIN SUPERUSER CREATEROLE CREATEDB REPLICATION BYPASSRLS"),
+        format!("GRANT {owner_q} TO {member_q}"),
+        format!("GRANT {parent_q} TO {owner_q}"),
         format!(
             "GRANT SET, ALTER SYSTEM ON PARAMETER session_replication_role TO {member_q} WITH GRANT OPTION"
         ),
@@ -1261,7 +1268,7 @@ async fn owner_role_and_session_replication_role_security_checks_detect_cluster_
     assert!(
         report.findings.iter().any(|f| {
             f.kind == FindingKind::UnsafePrivileges
-                && f.object == "auditstream_owner"
+                && f.object == owner_role
                 && f.detail.contains("LOGIN")
                 && f.detail.contains("SUPERUSER")
                 && f.detail.contains("CREATEROLE")
@@ -1273,7 +1280,7 @@ async fn owner_role_and_session_replication_role_security_checks_detect_cluster_
     assert!(
         report.findings.iter().any(|f| {
             f.kind == FindingKind::UnsafePrivileges
-                && f.object == "auditstream_owner"
+                && f.object == owner_role
                 && f.detail.contains("unsafe role membership")
                 && f.detail.contains(&member_role)
         }),
@@ -1283,7 +1290,7 @@ async fn owner_role_and_session_replication_role_security_checks_detect_cluster_
     assert!(
         report.findings.iter().any(|f| {
             f.kind == FindingKind::UnsafePrivileges
-                && f.object == "auditstream_owner"
+                && f.object == owner_role
                 && f.detail.contains("unexpectedly a member of role")
                 && f.detail.contains(&parent_role)
         }),
@@ -1349,8 +1356,9 @@ async fn non_superuser_install_passes_verify() {
     let app_role = format!("ns_app_{}", db.database_name());
     let app_pw = uuid::Uuid::new_v4().simple().to_string();
     let app_q = quote_ident(&app_role);
+    let owner_role = auditstream_pg::ddl::default_owner_role(db.database_name());
 
-    // 1. Drop pre-existing `auditstream_owner` and confirm missing owner role is reported before
+    // 1. Drop a leftover owner role and confirm the missing owner role is reported before
     //    install, while also preparing a least-privilege app role for post-install verification.
     let (without_query, query) = match admin_url.split_once('?') {
         Some((before, q)) => (before, Some(q)),
@@ -1367,9 +1375,12 @@ async fn non_superuser_install_passes_verify() {
         .await
         .expect("connect superuser to test db");
     super_pool
-        .execute("DROP ROLE IF EXISTS auditstream_owner")
+        .execute(AssertSqlSafe(format!(
+            "DROP ROLE IF EXISTS {}",
+            quote_ident(&owner_role)
+        )))
         .await
-        .expect("drop pre-existing auditstream_owner");
+        .expect("drop a pre-existing owner role");
     super_pool
         .execute(AssertSqlSafe(format!(
             "CREATE ROLE {app_q} LOGIN PASSWORD '{app_pw}' NOSUPERUSER NOCREATEDB NOCREATEROLE"
@@ -1379,18 +1390,18 @@ async fn non_superuser_install_passes_verify() {
 
     let missing_report = verify::check(&super_pool, &[])
         .await
-        .expect("verify missing auditstream_owner");
+        .expect("verify missing owner role");
     assert!(
         missing_report.findings.iter().any(|f| {
             f.kind == FindingKind::Missing
                 && f.severity == Severity::Error
-                && f.object == "auditstream_owner"
+                && f.object == owner_role
         }),
-        "expected Missing finding for absent auditstream_owner, got: {:?}",
+        "expected Missing finding for absent owner role, got: {:?}",
         missing_report.findings
     );
 
-    // 2. Non-superuser CREATEROLE migrator installs DDL + triggers (creating `auditstream_owner`
+    // 2. Non-superuser CREATEROLE migrator installs DDL + triggers (creating the owner role
     //    with its mandatory PG 16+ ADMIN-only row in `pg_auth_members`) and grants read access to
     //    `app_role`.
     create_invoice_table(&db).await;
@@ -1413,7 +1424,9 @@ async fn non_superuser_install_passes_verify() {
     let app_pool = auditstream_pg::connect(&app_url)
         .await
         .expect("connect app_pool");
-    let app_report = verify::check(&app_pool, &specs)
+    let with_app_role = verify::VerifyOptions::new(DEFAULT_SCHEMA, specs.clone())
+        .with_app_roles(vec![app_role.clone()]);
+    let app_report = verify::check_with_options(&app_pool, &with_app_role)
         .await
         .expect("verify non-superuser install as app_role");
     assert!(
@@ -1423,7 +1436,7 @@ async fn non_superuser_install_passes_verify() {
     );
     app_pool.close().await;
 
-    let super_report = verify::check(&super_pool, &specs)
+    let super_report = verify::check_with_options(&super_pool, &with_app_role)
         .await
         .expect("verify non-superuser install as superuser");
     assert!(
@@ -1433,7 +1446,7 @@ async fn non_superuser_install_passes_verify() {
     );
 
     // 4. On PG 16+, verify that granting the CREATEROLE migrator to `app_role` via either
-    //    INHERIT or ADMIN-only (indirect ADMIN escalation to `auditstream_owner`) is caught inside
+    //    INHERIT or ADMIN-only (indirect ADMIN escalation to the owner role) is caught inside
     //    an uncommitted transaction.
     let pg_version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
         .fetch_one(&super_pool)
@@ -1461,7 +1474,7 @@ async fn non_superuser_install_passes_verify() {
             assert!(
                 indirect_report.findings.iter().any(|f| {
                     f.kind == FindingKind::UnsafePrivileges
-                        && f.object == "auditstream_owner"
+                        && f.object == owner_role
                         && f.detail.contains("indirect ADMIN")
                         && f.detail.contains(&app_role)
                 }),
@@ -1479,7 +1492,12 @@ async fn non_superuser_install_passes_verify() {
     let _ = admin
         .execute(AssertSqlSafe(format!("DROP ROLE IF EXISTS {app_q}")))
         .await;
-    let _ = admin.execute("DROP ROLE IF EXISTS auditstream_owner").await;
+    let _ = admin
+        .execute(AssertSqlSafe(format!(
+            "DROP ROLE IF EXISTS {}",
+            quote_ident(&owner_role)
+        )))
+        .await;
     let _ = admin.close().await;
 }
 
@@ -1533,11 +1551,12 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
     .expect("create RLS test roles");
 
     let specs = vec![invoice_spec(vec!["password_hash"])];
-    let stmts = migrations::install_statements(
-        &DdlOptions::new(DEFAULT_SCHEMA, vec![app_role.clone()]),
-        &specs,
-    )
-    .expect("compose install statements");
+    // The exporter is listed with the application roles, so migrations keep its privileges.
+    let rls_roles = vec![app_role.clone(), exporter_role.clone()];
+    let rls_options =
+        verify::VerifyOptions::new(DEFAULT_SCHEMA, specs.clone()).with_app_roles(rls_roles.clone());
+    let stmts = migrations::install_statements(&DdlOptions::new(DEFAULT_SCHEMA, rls_roles), &specs)
+        .expect("compose install statements");
     db.execute_statements(&stmts)
         .await
         .expect("install capture DDL and triggers");
@@ -1585,7 +1604,7 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
         "expected SQLSTATE 42501 under FORCE RLS, got: {write_err}"
     );
 
-    let forced_parent = verify::check(db.pool(), &specs)
+    let forced_parent = verify::check_with_options(db.pool(), &rls_options)
         .await
         .expect("verify forced parent RLS");
     assert!(
@@ -1641,7 +1660,7 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
     .await
     .expect("force RLS on child partitions");
 
-    let forced_children = verify::check(db.pool(), &specs)
+    let forced_children = verify::check_with_options(db.pool(), &rls_options)
         .await
         .expect("verify forced child partitions");
     let forced_count = forced_children
@@ -1696,7 +1715,7 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
         db.execute(policy_sql)
             .await
             .expect("create non-permissive-select policy");
-        let rep = verify::check(db.pool(), &specs)
+        let rep = verify::check_with_options(db.pool(), &rls_options)
             .await
             .expect("verify RlsWithoutSelectPolicy");
         assert!(
@@ -1751,7 +1770,7 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
     // App user (tenant-filtered) sees RlsHidesDefaultPartition warning, skips default_partition
     // probe, and `partitions::coverage` fails closed with `PartitionError::RlsFiltered` instead
     // of silently returning `default_row_count = 0`.
-    let app_rep = verify::check(&app_pool, &specs)
+    let app_rep = verify::check_with_options(&app_pool, &rls_options)
         .await
         .expect("verify as tenant-filtered app_user");
     assert!(
@@ -1787,7 +1806,7 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
 
     // Non-superuser NOBYPASSRLS exporter with exclusively unobstructed PERMISSIVE USING (true)
     // sees BOTH rows in `verify`, `history_stats`, and `coverage`!
-    let exp_rep = verify::check(&exp_pool, &specs)
+    let exp_rep = verify::check_with_options(&exp_pool, &rls_options)
         .await
         .expect("verify as auditstream_exporter");
     assert!(
@@ -1830,7 +1849,7 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
     )
     .await
     .expect("install sibling hostile PUBLIC policy");
-    let trap_rep = verify::check(&exp_pool, &specs)
+    let trap_rep = verify::check_with_options(&exp_pool, &rls_options)
         .await
         .expect("verify must not crash on hostile sibling PUBLIC policy");
     assert!(trap_rep.default_partition.is_none());
@@ -1862,7 +1881,7 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
     )
     .await
     .expect("add PUBLIC RESTRICTIVE FOR ALL policy");
-    let exp_blocked = verify::check(&exp_pool, &specs)
+    let exp_blocked = verify::check_with_options(&exp_pool, &rls_options)
         .await
         .expect("verify as exporter with PUBLIC RESTRICTIVE policy");
     assert!(exp_blocked.default_partition.is_none());
@@ -1883,13 +1902,9 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
     )
     .await
     .expect("clean restrictive policy and seeded default rows");
-    let clean_exp = verify::check_with_options(
-        &exp_pool,
-        &verify::VerifyOptions::new(DEFAULT_SCHEMA, specs.clone())
-            .with_app_roles(vec![app_role.clone()]),
-    )
-    .await
-    .expect("clean verify as exporter with safe app_role");
+    let clean_exp = verify::check_with_options(&exp_pool, &rls_options)
+        .await
+        .expect("clean verify as exporter with safe app_role");
     assert!(
         clean_exp.is_clean(),
         "valid multi-tenant RLS with NOSUPERUSER NOBYPASSRLS app_role must verify cleanly, got: {:?}",
@@ -1905,9 +1920,12 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
         .await
         .expect("read server_version_num");
     let mut tx = db.pool().begin().await.expect("begin bypass tx");
-    tx.execute(AssertSqlSafe(format!("GRANT auditstream_owner TO {mem_q}")))
-        .await
-        .expect("grant auditstream_owner to member_role");
+    tx.execute(AssertSqlSafe(format!(
+        "GRANT {} TO {mem_q}",
+        quote_ident(&auditstream_pg::ddl::default_owner_role(db.database_name()))
+    )))
+    .await
+    .expect("grant the owner role to member_role");
     if pg_version >= 160_000 {
         tx.execute(AssertSqlSafe(format!(
             "GRANT {byp_q} TO {app_q} WITH INHERIT TRUE, SET FALSE"
@@ -1948,7 +1966,7 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
         (&bypass_role, "(BYPASSRLS)"),
         (&set_bypass_role, "(member of BYPASSRLS role)"),
         (&super_role, "(SUPERUSER)"),
-        (&member_role, "(member of auditstream_owner)"),
+        (&member_role, "(member of the owner role)"),
     ] {
         assert!(
             bypass_findings.iter().any(|f| {

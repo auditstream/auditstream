@@ -5,6 +5,7 @@ mod e2e;
 mod export;
 mod history;
 mod init;
+mod multi_database;
 mod search_path;
 mod status;
 mod support;

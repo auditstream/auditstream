@@ -42,7 +42,7 @@ $$";
 
 // Rejects runners that commit each statement separately (such as the Drizzle Neon HTTP migrator or
 // `psql -f` on a Prisma file), which discard transaction-local settings, break DDL atomicity, and
-// lose session state needed to revoke the temporary `auditstream_owner` self-grant on PG 16+.
+// lose session state needed to revoke the temporary owner role self-grant on PG 16+.
 const REQUIRE_TRANSACTION: &str = "DO $$
 BEGIN
   IF pg_catalog.current_setting('auditstream._migration_tx', true) IS DISTINCT FROM 'on' THEN
@@ -218,7 +218,21 @@ fn validate_tables(tables: &[TableTriggerSpec]) -> Result<(), MigrationError> {
 }
 
 fn validate_ddl(ddl: &DdlOptions) -> Result<(), MigrationError> {
-    ddl::validate_schema_name(&ddl.schema).map_err(MigrationError::InvalidMetadata)
+    ddl::validate_schema_name(&ddl.schema).map_err(MigrationError::InvalidMetadata)?;
+    if let Some(owner_role) = &ddl.owner_role {
+        ddl::validate_owner_role_name(owner_role).map_err(MigrationError::InvalidMetadata)?;
+    }
+    if ddl
+        .migrator_roles
+        .iter()
+        .flatten()
+        .any(|role| role.is_empty() || role.contains('\0'))
+    {
+        return Err(MigrationError::InvalidMetadata(
+            "migrator role name must not be empty or contain NUL bytes".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_options(options: &MigrationOptions) -> Result<(), MigrationError> {
@@ -234,7 +248,7 @@ fn validate_options(options: &MigrationOptions) -> Result<(), MigrationError> {
 /// schema and functions, attaches capture triggers before enabling LZ4 TOAST compression (when
 /// supported), creating future monthly partitions, and reconciling leaf BRIN `autosummarize = on`
 /// options (avoiding lock-order deadlocks with concurrent writers), revokes any temporary
-/// `auditstream_owner` self-grant, and restores `lock_timeout`.
+/// owner role self-grant, and restores `lock_timeout`.
 ///
 /// Callers MUST execute the returned statements sequentially inside a single transaction
 /// (for example via `sqlx::Transaction`, a transactional migrator, or [`render_install_sql()`]);
@@ -293,7 +307,7 @@ pub fn preview(options: &MigrationOptions) -> Result<PreviewOutcome, MigrationEr
 /// Writes an Auditstream migration in the configured format (`prisma`, `drizzle`, or `sql`).
 ///
 /// - Composes D2 history schema DDL and D3 capture triggers, keeping D2's temporary
-///   `auditstream_owner` self-grant active until after D3 creates/alters functions so
+///   owner role self-grant active until after D3 creates/alters functions so
 ///   PostgreSQL 16+ non-superuser migrators succeed.
 /// - Re-running with the same selection and function SQL writes nothing and returns [`WriteOutcome::UpToDate`].
 /// - Re-running with a changed selection leaves all existing migration files byte-identical,
@@ -355,13 +369,20 @@ fn build_manifest(
         })
         .collect();
 
-    let value = json!({
+    let mut value = json!({
         "app_roles": app_roles,
         "definitions_sha256": definition_digest::from_statements(statements),
         "schema": options.ddl.schema,
         "schema_version": CURRENT_SCHEMA_VERSION,
         "tables": tables_json,
     });
+    // Recorded only when set, so manifests written without reader roles stay unchanged.
+    let mut reader_roles = options.ddl.reader_roles.clone();
+    reader_roles.sort();
+    reader_roles.dedup();
+    if !reader_roles.is_empty() {
+        value["reader_roles"] = json!(reader_roles);
+    }
 
     Manifest {
         canonical_json: serde_json::to_string(&value)
@@ -437,7 +458,7 @@ fn compose_statements_inner(
     tables: &[TableTriggerSpec],
     dropped_tables: &[(String, String)],
 ) -> Vec<String> {
-    // Keep D2's temporary `auditstream_owner` self-grant active while D3 creates/alters functions,
+    // Keep D2's temporary owner role self-grant active while D3 creates/alters functions,
     // and run LZ4 TOAST compression, future monthly partition creation, and leaf BRIN
     // `autosummarize = on` reconciliation after triggers/drops so holding a lock on `changes`
     // cannot deadlock with in-flight writers holding an audited table.
@@ -468,6 +489,8 @@ fn compose_statements_inner(
         .chain(std::iter::once(ddl_parts.toast_compression))
         .chain(std::iter::once(ddl_parts.future_partitions))
         .chain(std::iter::once(ddl_parts.brin_autosummarize))
+        .chain(std::iter::once(ddl_parts.history_definition))
+        .chain(std::iter::once(ddl_parts.owner_recheck))
         .chain(std::iter::once(ddl_parts.role_cleanup))
         .chain(std::iter::once(RESTORE_LOCK_TIMEOUT.to_owned()))
         .chain(std::iter::once(ddl::restore_search_path_sql()))
@@ -747,6 +770,10 @@ mod tests {
             .iter()
             .position(|s| s.contains("SET (autosummarize = on)"))
             .expect("BRIN autosummarize statement");
+        let recheck_idx = with_drops
+            .iter()
+            .position(|s| *s == ddl_parts.owner_recheck)
+            .expect("owner role re-check statement");
         let cleanup_idx = with_drops
             .iter()
             .position(|s| *s == ddl_parts.role_cleanup)
@@ -755,7 +782,11 @@ mod tests {
         assert!(last_drop_idx < toast_idx);
         assert!(toast_idx < future_part_idx);
         assert!(future_part_idx < brin_idx);
-        assert!(brin_idx < cleanup_idx);
+        assert!(
+            brin_idx < recheck_idx,
+            "re-check runs after every object exists"
+        );
+        assert!(recheck_idx < cleanup_idx);
         assert!(
             with_drops.iter().any(|s| {
                 s.contains("changes_occurred_at_brin_idx")
@@ -769,9 +800,7 @@ mod tests {
         let guard_pos = toast_sql
             .find("default_toast_compression")
             .expect("pg_settings capability guard");
-        let role_pos = toast_sql
-            .find("SET LOCAL ROLE")
-            .expect("auditstream_owner role switch");
+        let role_pos = toast_sql.find("SET LOCAL ROLE").expect("owner role switch");
         let alter_pos = toast_sql
             .find("SET COMPRESSION lz4")
             .expect("ALTER TABLE SET COMPRESSION lz4");

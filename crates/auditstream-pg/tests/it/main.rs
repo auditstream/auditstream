@@ -4,12 +4,22 @@ mod capture;
 mod ddl;
 mod introspect;
 mod migrations;
+mod owner_role;
 mod partitions;
 mod reader;
 mod search_path;
 mod tls;
 mod triggers;
 mod verify;
+
+/// Replaces the v0.1 owner role name in hand-written test SQL with the owner role that generated
+/// migrations derive for `database`.
+pub(crate) fn with_owner(database: &str, sql: &str) -> String {
+    sql.replace(
+        auditstream_pg::ddl::V0_1_OWNER_ROLE,
+        &auditstream_pg::ddl::quote_ident(&auditstream_pg::ddl::default_owner_role(database)),
+    )
+}
 
 /// Returns whether the connected PostgreSQL server supports disabling
 /// `standard_conforming_strings` (removed in PostgreSQL 19 with SQLSTATE `0A000`).

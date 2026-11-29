@@ -7,7 +7,7 @@
 //! transaction advisory lock (`pg_advisory_xact_lock`), applies `lock_timeout` via parameterized
 //! transaction-local `pg_catalog.set_config('lock_timeout', $1, true)` (default `'5s'`) so long
 //! transactions cannot stall application writes behind an `ACCESS EXCLUSIVE` wait queue, writes explicit UTC `+00` partition bounds immune to
-//! session `TimeZone`, and sets every partition owner to `auditstream_owner`.
+//! session `TimeZone`, and sets every partition owner to the owner of `{schema}.changes`.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -16,7 +16,7 @@ use sqlx::{AssertSqlSafe, FromRow, PgPool};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::ddl::{DEFAULT_SCHEMA, OWNER_ROLE, quote_ident, quote_literal};
+use crate::ddl::{DEFAULT_SCHEMA, quote_ident, quote_literal};
 
 /// Default number of future months covered ahead of the current UTC month.
 pub const DEFAULT_MONTHS_AHEAD: u32 = 3;
@@ -265,7 +265,7 @@ impl EnsureOptions {
 ///
 /// - Uses explicit UTC `+00` partition bounds immune to session `TimeZone`.
 /// - Serializes concurrent calls with a transaction advisory lock.
-/// - Sets every new partition's owner to `auditstream_owner` (supporting non-superuser
+/// - Sets every new partition's owner to the owner of `{schema}.changes` (supporting non-superuser
 ///   migrators via a temporary self-grant revoked before commit).
 /// - Skips any month blocked by rows in `changes_default` (reporting the conflicting row
 ///   count) while still creating all other missing months.
@@ -330,8 +330,19 @@ pub async fn ensure_ahead_with_options(
         .execute(&mut *tx)
         .await?;
 
-    let grant_mode = ensure_owner_membership(&mut tx).await?;
-    let saved_role = enter_owner_role(&mut tx).await?;
+    // Partitions belong to whoever owns the parent: the database's owner role after an upgrade,
+    // or the v0.1 shared role on an installation not yet upgraded.
+    let owner: String = sqlx::query_scalar(
+        "SELECT pg_catalog.pg_get_userbyid(c.relowner)::text \
+           FROM pg_catalog.pg_class c \
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+          WHERE n.nspname = $1 AND c.relname = 'changes' AND c.relkind IN ('r', 'p')",
+    )
+    .bind(&options.schema)
+    .fetch_one(&mut *tx)
+    .await?;
+    let grant_mode = ensure_owner_membership(&mut tx, &owner).await?;
+    let saved_role = enter_owner_role(&mut tx, &owner).await?;
 
     let schema_q = quote_ident(&options.schema);
 
@@ -370,7 +381,7 @@ pub async fn ensure_ahead_with_options(
     }
 
     restore_role(&mut tx, &saved_role).await?;
-    revoke_owner_membership(&mut tx, grant_mode).await?;
+    revoke_owner_membership(&mut tx, &owner, grant_mode).await?;
 
     tx.commit().await?;
 
@@ -785,11 +796,12 @@ async fn count_all_default_rows(
 
 async fn enter_owner_role(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: &str,
 ) -> Result<(String, String), sqlx::Error> {
     let saved: (String, String) = sqlx::query_as("SELECT current_user::text, session_user::text")
         .fetch_one(&mut **tx)
         .await?;
-    let set_owner_sql = format!("SET LOCAL ROLE {}", quote_ident(OWNER_ROLE));
+    let set_owner_sql = format!("SET LOCAL ROLE {}", quote_ident(owner));
     sqlx::query(AssertSqlSafe(set_owner_sql))
         .execute(&mut **tx)
         .await?;
@@ -959,17 +971,18 @@ enum OwnerGrantMode {
 
 async fn ensure_owner_membership(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: &str,
 ) -> Result<OwnerGrantMode, sqlx::Error> {
     let server_version_num: i32 =
         sqlx::query_scalar("SELECT pg_catalog.current_setting('server_version_num')::int")
             .fetch_one(&mut **tx)
             .await?;
-    let owner_q = quote_ident(OWNER_ROLE);
+    let owner_q = quote_ident(owner);
 
     if server_version_num >= 160_000 {
         let has_set: bool =
             sqlx::query_scalar("SELECT pg_catalog.pg_has_role(current_user, $1, 'SET')")
-                .bind(OWNER_ROLE)
+                .bind(owner)
                 .fetch_one(&mut **tx)
                 .await?;
         if has_set {
@@ -990,15 +1003,16 @@ async fn ensure_owner_membership(
               ORDER BY (m.member = u.oid) DESC, m.member \
               LIMIT 1",
         )
-        .bind(OWNER_ROLE)
+        .bind(owner)
         .fetch_optional(&mut **tx)
         .await?;
 
         let Some((grantor_oid, grantor_name)) = grantor else {
             // Let PostgreSQL raise its standard 42501 error for callers lacking ADMIN OPTION.
-            let sql = format!(
-                "DO $$ BEGIN EXECUTE pg_catalog.format('GRANT {owner_q} TO %I WITH INHERIT FALSE, SET TRUE', current_user); END $$"
-            );
+            let sql = crate::ddl::do_block(&format!(
+                "BEGIN EXECUTE pg_catalog.format('GRANT %I TO %I WITH INHERIT FALSE, SET TRUE', {}, current_user); END",
+                quote_literal(owner)
+            ));
             sqlx::query(AssertSqlSafe(sql)).execute(&mut **tx).await?;
             return Ok(OwnerGrantMode::SelfRow(None));
         };
@@ -1014,7 +1028,7 @@ async fn ensure_owner_membership(
                   AND m.grantor = $2::pg_catalog.oid \
              )",
         )
-        .bind(OWNER_ROLE)
+        .bind(owner)
         .bind(grantor_oid)
         .fetch_one(&mut **tx)
         .await?;
@@ -1039,7 +1053,7 @@ async fn ensure_owner_membership(
 
     let has_member: bool =
         sqlx::query_scalar("SELECT pg_catalog.pg_has_role(current_user, $1, 'MEMBER')")
-            .bind(OWNER_ROLE)
+            .bind(owner)
             .fetch_one(&mut **tx)
             .await?;
     if !has_member {
@@ -1057,6 +1071,7 @@ async fn ensure_owner_membership(
 
 async fn revoke_owner_membership(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: &str,
     mode: OwnerGrantMode,
 ) -> Result<(), sqlx::Error> {
     if matches!(mode, OwnerGrantMode::None) {
@@ -1065,7 +1080,7 @@ async fn revoke_owner_membership(
     let current_user_name: String = sqlx::query_scalar("SELECT current_user::text")
         .fetch_one(&mut **tx)
         .await?;
-    let owner_q = quote_ident(OWNER_ROLE);
+    let owner_q = quote_ident(owner);
     let user_q = quote_ident(&current_user_name);
     let sql = match mode {
         OwnerGrantMode::None => return Ok(()),

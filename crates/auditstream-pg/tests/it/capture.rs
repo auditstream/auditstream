@@ -11,10 +11,10 @@
 use auditstream_core::{
     Actor, ActorType, Context, decode, encode, encode_with_context, tag, tag_with_context,
 };
-use auditstream_pg::ddl::{self, DEFAULT_SCHEMA, DdlOptions, OWNER_ROLE, quote_ident};
+use auditstream_pg::ddl::{self, DEFAULT_SCHEMA, DdlOptions, quote_ident};
 use auditstream_pg::introspect;
 use auditstream_pg::triggers::{self, TableTriggerSpec, TriggerOptions};
-use auditstream_pg::verify::{self, FindingKind, Severity};
+use auditstream_pg::verify::{self, FindingKind, Severity, VerifyOptions};
 use auditstream_testkit::{ClusterLock, TestDb};
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnection;
@@ -62,13 +62,13 @@ impl Drop for AppRoleGuard {
 /// Isolated test database with D2 + D3 installed and a dedicated non-privileged app role.
 ///
 /// Field declaration order ensures `app_conn` drops first, then `db` drops (force-dropping
-/// the database and all objects owned by `auditstream_owner`), then `_app_role_guard` drops
+/// the database and all objects owned by `auditstream_owner`), then `app_role_guard` drops
 /// the unique cluster role, and finally `_cluster_lock` releases the cluster advisory lock
 /// so parallel tests that recreate `auditstream_owner` never race with live databases.
 struct CaptureFixture {
     app_conn: PgConnection,
     db: TestDb,
-    _app_role_guard: AppRoleGuard,
+    app_role_guard: AppRoleGuard,
     _cluster_lock: ClusterLock,
 }
 
@@ -193,7 +193,7 @@ impl CaptureFixture {
         Self {
             app_conn,
             db,
-            _app_role_guard: AppRoleGuard {
+            app_role_guard: AppRoleGuard {
                 admin_url,
                 role_name: app_role,
             },
@@ -321,10 +321,17 @@ impl CaptureFixture {
         tx.commit().await.expect("commit trigger tx");
     }
 
-    async fn assert_verify_clean(&self, specs: &[TableTriggerSpec]) {
-        let report = verify::check(self.db.pool(), specs)
+    /// Runs `verify` with the fixture's application role configured (as `capture.app_roles`).
+    async fn verify(&self, specs: &[TableTriggerSpec]) -> verify::VerifyReport {
+        let options = VerifyOptions::new(DEFAULT_SCHEMA, specs.to_vec())
+            .with_app_roles(vec![self.app_role_guard.role_name.clone()]);
+        verify::check_with_options(self.db.pool(), &options)
             .await
-            .expect("verify::check");
+            .expect("verify")
+    }
+
+    async fn assert_verify_clean(&self, specs: &[TableTriggerSpec]) {
+        let report = self.verify(specs).await;
         assert!(
             report.is_clean(),
             "expected clean verify, got: {:?}",
@@ -364,9 +371,7 @@ impl CaptureFixture {
         fq_table: &str,
         col: &str,
     ) {
-        let report = verify::check(self.db.pool(), specs)
-            .await
-            .expect("verify::check");
+        let report = self.verify(specs).await;
         assert!(
             report.has_errors() && report.findings.len() == 5,
             "got: {:?}",
@@ -394,9 +399,7 @@ impl CaptureFixture {
     }
 
     async fn assert_outdated_pk(&self, specs: &[TableTriggerSpec], expected: &[(&str, &str)]) {
-        let report = verify::check(self.db.pool(), specs)
-            .await
-            .expect("verify::check");
+        let report = self.verify(specs).await;
         assert!(
             report.has_errors() && report.findings.len() == expected.len() * 4,
             "got: {:?}",
@@ -1194,9 +1197,7 @@ async fn partitioned_table_captures_parent_writes_and_pins_direct_partition_inse
     );
 
     // 3. Confirm D7 (`verify::check`) reports this partitioned table so operators see the caveat.
-    let report = verify::check(fx.db.pool(), &[spec])
-        .await
-        .expect("verify partitioned table");
+    let report = fx.verify(&[spec]).await;
     assert!(
         report
             .findings
@@ -1334,7 +1335,8 @@ async fn owner_role_owns_history_and_trigger_functions_after_install() {
     .fetch_all(fx.db.pool())
     .await
     .expect("read changes owner");
-    assert_eq!(owners, vec![("changes".to_owned(), OWNER_ROLE.to_owned())]);
+    let owner_role = ddl::default_owner_role(fx.db.database_name());
+    assert_eq!(owners, vec![("changes".to_owned(), owner_role)]);
 }
 
 #[tokio::test]
