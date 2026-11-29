@@ -1,6 +1,6 @@
 # Reference
 
-Exact reference pages for the Auditstream v0.1 engine, CLI, configuration, and PostgreSQL schema.
+Exact reference pages for the Auditstream engine, CLI, configuration, and PostgreSQL schema.
 
 ## CLI commands
 
@@ -20,3 +20,4 @@ Exact reference pages for the Auditstream v0.1 engine, CLI, configuration, and P
 
 - [History table (`auditstream.changes`) and `log_event`](history-table.md)
 - [Normative specification (`spec/`)](../../spec/README.md)
+- [Changes in 0.2.0](changes-in-0.2.md)
