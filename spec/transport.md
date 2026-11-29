@@ -33,6 +33,25 @@ other-value        = *( %x20-26 / %x28-2E / %x30-7E / %x80-FF ) ; valid UTF-8 by
 
 Because `base64url-unpadded` contains only ASCII letters, digits, `-`, and `_`, it can never contain `'`, `/`, or `*/` and therefore cannot break out of the single-quoted value or close the block comment.
 
+### Statements that already carry a tag
+
+When an adapter sends a statement while an actor scope is active, the trailing comment that database readers extract MUST carry the active scope's payload. An adapter MUST NOT let an existing tag override the active scope, whether the tag was built for another actor, built in an enclosing scope, reused from a prepared statement, or taken from input.
+
+An adapter that sends the SQL text itself (for example a driver wrapper) MUST handle a statement that already ends with one or more sqlcommenter comments as follows:
+
+- If the comment that the [reader extraction algorithm](#reader-extraction-algorithm-for-comments) extracts carries an `auditstream` value equal to the active scope's encoding, and no other block comment in the run of comments that ends the statement carries an `auditstream` key, the adapter MAY send the statement unchanged. A final comment that readers do not extract (for example one whose `/*` directly follows `*`) does not qualify.
+- Otherwise, and whenever it does not send the statement unchanged, the adapter MUST remove every `auditstream` key-value pair, valid or malformed, from the sqlcommenter comments that end the statement, MUST keep their other key-value pairs, and MUST remove a comment left without pairs. It MUST then append the active scope's comment as specified in [Comment placement and grammar](#comment-placement-and-grammar). The statement MUST end with exactly one valid `auditstream` key. Pairs outside the 4,096-character tail that database readers scan, and text in comments that are not sqlcommenter comments (for example because they contain `/`), MAY stay: readers never extract them.
+
+An adapter that only contributes key-value pairs to a comment that a framework appends (for example a Prisma SQL comments plugin) cannot rewrite the statement. It MUST contribute the active scope's `auditstream` pair, and the framework's comment MUST be the final comment of the statement.
+
+An adapter that does not tag some kind of call, such as a driver's tagged templates, MUST document it: those statements record the actor of a tag already in their text, or none.
+
+When no actor scope is active, an adapter MAY send a statement that already carries a tag unchanged. The [named prepared statements prohibition](#named-prepared-statements-prohibition) still applies to such a statement.
+
+*(Informative)* To attribute one statement to a different actor, an application opens a nested actor scope rather than writing its own comment.
+
+Conformance cases for these rules are in `spec/conformance/transport/active-scope.json`.
+
 ### Canonical JSON and base64url encoding
 
 Before encoding, encoders MUST validate the payload against the full actor and context schema (`spec/actor.md`) and serialize it to **canonical compact JSON**:
@@ -102,6 +121,10 @@ Database readers MUST resolve the actor in the following strict precedence order
 | 4 | none | None of the above produced an actor | `NULL` | `NULL` |
 
 In all cases — including when `actor` is `NULL` — the trigger MUST still write the history row with `db_user` set to `session_user`.
+
+### Trust model
+
+A trailing comment, like a `set_config` value, is an assertion made by the application over its database connection. It is not authentication. Database readers record the asserted actor (`actor_source = 'comment'` or `'set_config'`) without verifying it, and any code that can append text to a statement can assert any actor. Adapters MUST NOT build comment text from untrusted input. Consumers MUST NOT treat a recorded actor as stronger evidence of identity than the trust placed in the database role that sent the statement (`db_user`).
 
 ### Reader extraction algorithm for comments
 
