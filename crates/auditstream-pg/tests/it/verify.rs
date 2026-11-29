@@ -346,6 +346,92 @@ async fn partitioned_table_warns_and_detects_disabled_child_partition_clone() {
     assert_eq!(clone_report.findings[1].kind, FindingKind::PartitionedTable);
 }
 
+fn orders_spec(schema: &str, table: &str) -> TableTriggerSpec {
+    TableTriggerSpec::new(
+        schema,
+        table,
+        vec!["id".to_owned(), "region".to_owned()],
+        vec![],
+    )
+    .partitioned()
+    .with_partition_key_columns(vec!["region".to_owned()])
+}
+
+#[tokio::test]
+async fn renamed_partitioned_tables_are_named_when_missing_and_warned_until_regenerated() {
+    let db = TestDb::new().await.expect("create TestDb");
+    db.execute_batch(
+        "CREATE SCHEMA shop; \
+         CREATE TABLE shop.orders (\
+           id int NOT NULL, region text NOT NULL, PRIMARY KEY (id, region)\
+         ) PARTITION BY LIST (region); \
+         CREATE TABLE shop.orders_eu PARTITION OF shop.orders FOR VALUES IN ('eu');",
+    )
+    .await
+    .expect("partitioned table");
+    install_fixture(&db, &[orders_spec("shop", "orders")]).await;
+    db.execute_batch(
+        "ALTER TABLE shop.orders RENAME TO purchase_orders; ALTER SCHEMA shop RENAME TO store;",
+    )
+    .await
+    .expect("rename table and schema");
+
+    // The configuration still names the old table: the error names the renamed one.
+    let report = verify::check(db.pool(), &[orders_spec("shop", "orders")])
+        .await
+        .expect("verify with the old name");
+    let missing: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::Missing)
+        .collect();
+    assert_eq!(missing.len(), 1, "{:?}", report.findings);
+    assert_eq!(missing[0].severity, Severity::Error);
+    assert_eq!(missing[0].object, "shop.orders");
+    assert!(
+        missing[0]
+            .detail
+            .contains("`store.purchase_orders` has the capture triggers generated for it"),
+        "{}",
+        missing[0].detail
+    );
+
+    // The configuration names the new table: the triggers keep working, so the names they were
+    // generated with are only a warning.
+    let renamed = orders_spec("store", "purchase_orders");
+    let report = verify::check(db.pool(), std::slice::from_ref(&renamed))
+        .await
+        .expect("verify with the new name");
+    assert!(!report.has_errors(), "{:?}", report.findings);
+    let stale: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::Outdated)
+        .collect();
+    assert_eq!(stale.len(), 1, "{:?}", report.findings);
+    assert_eq!(stale[0].severity, Severity::Warning);
+    assert_eq!(stale[0].object, "store.purchase_orders");
+    assert!(
+        stale[0].detail.contains("generated for `shop.orders`"),
+        "{}",
+        stale[0].detail
+    );
+
+    // Triggers generated for the new name clear the warning.
+    install_fixture(&db, std::slice::from_ref(&renamed)).await;
+    let report = verify::check(db.pool(), std::slice::from_ref(&renamed))
+        .await
+        .expect("verify after regenerating");
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.kind == FindingKind::PartitionedTable),
+        "{:?}",
+        report.findings
+    );
+}
+
 #[tokio::test]
 async fn partitioned_table_without_row_movement_triggers_is_reported_until_refreshed() {
     const MOVE_TRIGGERS: [&str; 5] = [

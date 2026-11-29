@@ -1073,6 +1073,116 @@ async fn upgrades_a_v0_1_0_installation_in_place() {
         .expect("drop role");
 }
 
+/// Output of `auditstream init --migrations sql` at tag `auditstream-v0.1.0` for the partitioned
+/// table `books.ledger` of [`ledger_spec`], without application roles.
+const V0_1_0_PARTITIONED_SQL: &str = include_str!("fixtures/v0.1.0/partitioned_sql.sql");
+
+fn ledger_spec(schema: &str, table: &str) -> TableTriggerSpec {
+    TableTriggerSpec::new(
+        schema,
+        table,
+        vec!["id".to_owned(), "bucket".to_owned()],
+        Vec::new(),
+    )
+    .partitioned()
+    .with_partition_key_columns(vec!["bucket".to_owned()])
+}
+
+/// Writes through `table` and returns `schema.table:op` of the rows they record, in order.
+async fn ledger_writes(db: &TestDb, table: &str, id: i32) -> Vec<String> {
+    let mark = db
+        .query_scalar_i64("SELECT coalesce(max(id), 0) FROM auditstream.changes")
+        .await
+        .expect("history mark");
+    db.execute_batch(&format!(
+        "INSERT INTO {table} VALUES ({id}, 10, 1); \
+         UPDATE {table} SET amount = 2 WHERE id = {id}; \
+         UPDATE {table} SET bucket = 150 WHERE id = {id}; \
+         DELETE FROM {table} WHERE id = {id}; \
+         TRUNCATE {table};"
+    ))
+    .await
+    .unwrap_or_else(|err| panic!("writes through {table}: {err}"));
+    db.query_strings(&format!(
+        "SELECT schema_name || '.' || table_name || ':' || op || ':' \
+                || (table_oid = '{table}'::pg_catalog.regclass)::text \
+           FROM auditstream.changes WHERE id > {mark} ORDER BY id"
+    ))
+    .await
+    .expect("recorded rows")
+}
+
+#[tokio::test]
+async fn a_v0_1_0_partitioned_installation_keeps_recording_after_the_upgrade_and_renames() {
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let mut db = TestDb::new().await.expect("create TestDb");
+    let legacy = format!("legacy_owner_{}", db.database_name());
+    db.track_role(&legacy);
+    db.execute_batch(
+        "CREATE SCHEMA books; \
+         CREATE TABLE books.ledger (\
+           id int NOT NULL, bucket int NOT NULL, amount int NOT NULL, PRIMARY KEY (id, bucket)\
+         ) PARTITION BY RANGE (bucket); \
+         CREATE TABLE books.ledger_p1 PARTITION OF books.ledger FOR VALUES FROM (0) TO (100); \
+         CREATE TABLE books.ledger_p2 PARTITION OF books.ledger FOR VALUES FROM (100) TO (200);",
+    )
+    .await
+    .expect("partitioned table");
+    db.execute_batch(
+        &V0_1_0_PARTITIONED_SQL.replace(auditstream_pg::ddl::V0_1_OWNER_ROLE, &legacy),
+    )
+    .await
+    .expect("v0.1.0 install");
+    // v0.1.0's capture() looks the parent up by name and needs USAGE on its schema.
+    db.execute(&format!(
+        "GRANT USAGE ON SCHEMA books TO {}",
+        quote_ident(&legacy)
+    ))
+    .await
+    .expect("grant schema usage to the v0.1.0 owner");
+    let v0_1_rows = ledger_writes(&db, "books.ledger", 1).await;
+    assert_eq!(
+        v0_1_rows.len(),
+        4,
+        "v0.1.0 records no row movement: {v0_1_rows:?}"
+    );
+
+    let upgrade = migrations::render_install_sql(
+        &DdlOptions::new(DEFAULT_SCHEMA, Vec::new()),
+        &[ledger_spec("books", "ledger")],
+    )
+    .expect("render upgrade");
+    db.execute_batch(&upgrade).await.expect("upgrade");
+    let expected = |name: &str| -> Vec<String> {
+        ["INSERT", "UPDATE", "UPDATE", "DELETE", "TRUNCATE"]
+            .iter()
+            .map(|op| format!("{name}:{op}:true"))
+            .collect()
+    };
+    assert_eq!(
+        ledger_writes(&db, "books.ledger", 2).await,
+        expected("books.ledger")
+    );
+
+    db.execute("ALTER TABLE books.ledger RENAME TO journal")
+        .await
+        .expect("rename table");
+    assert_eq!(
+        ledger_writes(&db, "books.journal", 3).await,
+        expected("books.journal")
+    );
+    db.execute("ALTER SCHEMA books RENAME TO accounts")
+        .await
+        .expect("rename schema");
+    db.execute("ALTER TABLE accounts.ledger_p1 RENAME TO journal_p1")
+        .await
+        .expect("rename partition");
+    assert_eq!(
+        ledger_writes(&db, "accounts.journal", 4).await,
+        expected("accounts.journal")
+    );
+}
+
 /// Trigger definitions the `auditstream-v0.1.0` engine generated for a LIST-partitioned
 /// `public.orders (id, region)` table.
 const V0_1_0_PARTITIONED_TRIGGERS: [&str; 4] = [

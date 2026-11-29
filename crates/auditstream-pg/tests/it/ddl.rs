@@ -691,7 +691,8 @@ async fn alter_default_privileges_cannot_grant_writes_on_changes_or_child_partit
     );
 
     // Defense in depth: even if a superuser attaches capture() with spoofed TG_ARGV[2..3]
-    // pointing to an unrelated table, capture() rejects the write with SQLSTATE 42501.
+    // naming another table, capture() takes the audited table from the catalog and records
+    // only the identity of the table the trigger was created on, never `public.invoice`.
     {
         let (base, _) = admin_url.rsplit_once('/').expect("admin url slash");
         let admin_db_url = format!("{base}/{}", db.database_name());
@@ -703,32 +704,56 @@ async fn alter_default_privileges_cannot_grant_writes_on_changes_or_child_partit
                 "CREATE TABLE public.unrelated_evil (id int PRIMARY KEY, status text); \
                  CREATE TRIGGER spoof_insert AFTER INSERT ON public.unrelated_evil \
                  REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT \
+                 EXECUTE FUNCTION auditstream.capture('[\"id\"]', '[]', 'public', 'invoice'); \
+                 CREATE TRIGGER spoof_update AFTER UPDATE ON public.unrelated_evil \
+                 FOR EACH ROW \
                  EXECUTE FUNCTION auditstream.capture('[\"id\"]', '[]', 'public', 'invoice');",
             )
             .await
-            .expect("create unrelated table with spoofed trigger");
-        let spoof_insert_err = db_admin
-            .execute("INSERT INTO public.unrelated_evil (id, status) VALUES (999, 'forged')")
+            .expect("create unrelated table with spoofed triggers");
+        let mark: i64 = sqlx::query_scalar("SELECT coalesce(max(id), 0) FROM auditstream.changes")
+            .fetch_one(&mut db_admin)
             .await
-            .expect_err("capture() must reject TG_RELID not belonging to named parent");
+            .expect("history mark");
+        db_admin
+            .execute(
+                "INSERT INTO public.unrelated_evil (id, status) VALUES (999, 'forged'); \
+                 UPDATE public.unrelated_evil SET status = 'forged again';",
+            )
+            .await
+            .expect("writes to the unrelated table succeed");
+        let recorded: Vec<(Option<String>, Option<String>, bool, String)> = sqlx::query_as(
+            "SELECT schema_name, table_name, \
+                    table_oid = 'public.unrelated_evil'::pg_catalog.regclass, op \
+               FROM auditstream.changes WHERE id > $1 ORDER BY id",
+        )
+        .bind(mark)
+        .fetch_all(&mut db_admin)
+        .await
+        .expect("read spoof rows");
+        let own = |op: &str| {
+            (
+                Some("public".to_owned()),
+                Some("unrelated_evil".to_owned()),
+                true,
+                op.to_owned(),
+            )
+        };
         assert_eq!(
-            spoof_insert_err
-                .as_database_error()
-                .and_then(sqlx::error::DatabaseError::code)
-                .as_deref(),
-            Some("42501"),
-            "expected SQLSTATE 42501 on parent spoof, got: {spoof_insert_err}"
+            recorded,
+            vec![own("INSERT"), own("UPDATE")],
+            "capture() must record the unrelated table's own identity"
         );
 
-        // The row-movement statement triggers are validated the same way before they open a
-        // window or frame for the named parent.
+        // The statement triggers that row movement uses record nothing for the named parent.
         db_admin
             .execute(
                 "DROP TRIGGER spoof_insert ON public.unrelated_evil; \
+                 DROP TRIGGER spoof_update ON public.unrelated_evil; \
                  INSERT INTO public.unrelated_evil (id, status) VALUES (1, 'a'), (2, 'b');",
             )
             .await
-            .expect("drop spoofed insert trigger and seed rows");
+            .expect("drop spoofed triggers and seed rows");
         for (timing, statement) in [
             (
                 "BEFORE UPDATE",
@@ -755,27 +780,23 @@ async fn alter_default_privileges_cannot_grant_writes_on_changes_or_child_partit
                 )))
                 .await
                 .expect("create spoofed row-movement statement trigger");
-            let err = db_admin
+            db_admin
                 .execute(statement)
                 .await
-                .expect_err("capture() must reject a statement trigger on an unrelated table");
-            assert_eq!(
-                err.as_database_error()
-                    .and_then(sqlx::error::DatabaseError::code)
-                    .as_deref(),
-                Some("42501"),
-                "expected SQLSTATE 42501 for {timing} spoof, got: {err}"
-            );
-            assert!(
-                err.to_string()
-                    .contains("is not a partition of public.invoice"),
-                "{timing}: {err}"
-            );
+                .unwrap_or_else(|err| panic!("{timing}: {err}"));
             db_admin
                 .execute("DROP TRIGGER spoof_move ON public.unrelated_evil")
                 .await
                 .expect("drop spoofed row-movement trigger");
         }
+        let named: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM auditstream.changes WHERE id > $1 AND table_name <> 'unrelated_evil'",
+        )
+        .bind(mark)
+        .fetch_one(&mut db_admin)
+        .await
+        .expect("count rows naming another table");
+        assert_eq!(named, 0, "no row may name another table");
 
         // Also inject leaked grants on a historical partition, SELECT WITH GRANT OPTION on changes,
         // column-level UPDATE on changes, sequence grants, and function grants to verify re-running
@@ -933,7 +954,7 @@ async fn alter_default_privileges_cannot_grant_writes_on_changes_or_child_partit
         .fetch_one(&mut app_conn)
         .await
         .expect("app_role retains SELECT on auditstream.changes after healing");
-    assert_eq!(count, 0);
+    assert_eq!(count, 2, "only the two rows recorded for `unrelated_evil`");
 
     app_conn.close().await.expect("close app_conn");
     drop(db);
