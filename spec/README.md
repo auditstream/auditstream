@@ -55,13 +55,13 @@ The specification follows Semantic Versioning 2.0.0 starting at `0.1.0`, version
 
 ### When an RFC is required
 
-Every breaking contract change and every new cross-repository capability MUST start with an RFC under `rfcs/NNNN-title.md` stating the problem, proposal, alternatives, and migration path. An RFC MUST allow at least 3 business days of final comments before merging.
+Every breaking contract change and every new cross-repository capability MUST start with an RFC under `rfcs/NNNN-title.md` stating the problem, proposal, alternatives, and migration path. An RFC MUST allow at least 3 business days of final comments before merging. A fix for a security defect under embargo follows [Embargoed security fixes](../docs/handbook/security-and-community.md#embargoed-security-fixes) instead: its RFC is published with the advisory.
 
 ### Order of a contract change
 
-Contract changes MUST follow a fixed cross-repository order:
+Contract changes MUST follow a fixed cross-repository order, except for [embargoed security fixes](../docs/handbook/security-and-community.md#embargoed-security-fixes):
 
-1. Merge the RFC (when required) and the specification pull request in `auditstream/auditstream` with review from both maintainers.
+1. Merge the RFC (when required) and the specification pull request in `auditstream/auditstream` with review from two maintainers (a maintainer who authors the pull request counts as one of them).
 2. Release the specification with a version bump, a [spec/CHANGELOG.md](CHANGELOG.md) entry, and tagged conformance fixtures (`spec-v<version>`).
 3. Open one implementation sub-issue per repository (`auditstream`, `auditstream-js`, and any other adapter repository) against the released spec version.
 
