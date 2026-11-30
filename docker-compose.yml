@@ -28,18 +28,19 @@ services:
     build:
       context: .
       dockerfile_inline: |
-        ARG AUDITSTREAM_IMAGE=ghcr.io/auditstream/auditstream:0.2.1
+        ARG AUDITSTREAM_IMAGE=ghcr.io/auditstream/auditstream:0.2.2
         FROM $${AUDITSTREAM_IMAGE} AS cli
         FROM postgres:18-alpine
         COPY --from=cli /usr/local/bin/auditstream /usr/local/bin/auditstream
       args:
-        AUDITSTREAM_IMAGE: ${AUDITSTREAM_IMAGE:-ghcr.io/auditstream/auditstream:0.2.1}
+        AUDITSTREAM_IMAGE: ${AUDITSTREAM_IMAGE:-ghcr.io/auditstream/auditstream:0.2.2}
     user: postgres
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       AUDITSTREAM_DATABASE_URL: postgres://postgres:postgres@postgres:5432/auditstream_demo
+      APP_DATABASE_URL: postgres://app_user:app@postgres:5432/auditstream_demo
     entrypoint: ["/bin/sh", "-eu", "-c"]
     command:
       - |
@@ -47,7 +48,7 @@ services:
         trap 'rm -rf "$$work_dir"' EXIT
         cd "$$work_dir"
 
-        echo "==> 1/5 Creating sample table public.invoice..."
+        echo "==> 1/6 Creating sample table public.invoice and the application role app_user..."
         psql "$$AUDITSTREAM_DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
         CREATE TABLE IF NOT EXISTS public.invoice (
           id int PRIMARY KEY,
@@ -55,20 +56,25 @@ services:
           total numeric(12, 2) NOT NULL,
           password_hash text
         );
+        -- The application connects as this role: not a superuser, owns nothing.
+        SELECT 'CREATE ROLE app_user LOGIN PASSWORD ''app'''
+        WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_user') \gexec
+        GRANT SELECT, INSERT, UPDATE, DELETE ON public.invoice TO app_user;
         SQL
 
-        echo "==> 2/5 Generating idempotent Auditstream migration (excluding password_hash)..."
+        echo "==> 2/6 Generating idempotent Auditstream migration (excluding password_hash)..."
         auditstream init \
           --migrations sql \
           --table public.invoice \
-          --exclude public.invoice.password_hash
+          --exclude public.invoice.password_hash \
+          --app-role app_user
 
-        echo "==> 3/5 Applying generated migration and running auditstream verify..."
+        echo "==> 3/6 Applying generated migration and running auditstream verify..."
         psql "$$AUDITSTREAM_DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/*_auditstream.sql
         auditstream verify
 
-        echo "==> 4/5 Recording sample writes with human and delegated AI agent actors..."
-        psql "$$AUDITSTREAM_DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+        echo "==> 4/6 Recording sample writes as app_user, with human and delegated AI agent actors..."
+        psql "$$APP_DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
         DELETE FROM public.invoice WHERE id = 1;
         -- {"type":"user","id":"usr_42","tenant":"org_acme"}
         INSERT INTO public.invoice (id, status, total, password_hash)
@@ -86,15 +92,22 @@ services:
         /*auditstream='eyJ0eXBlIjoiYWlfYWdlbnQiLCJpZCI6ImJpbGxpbmctYWdlbnQiLCJ0ZW5hbnQiOiJvcmdfYWNtZSIsIm9uQmVoYWxmT2YiOnsidHlwZSI6InVzZXIiLCJpZCI6InVzcl80MiJ9fQ'*/;
         SQL
 
-        echo "==> 5/5 Inspecting captured history for public.invoice #1..."
-        if auditstream history --help | grep -q -- '--diff'; then
-          auditstream history --table public.invoice --record-id 1 --diff
-        else
-          auditstream history --table public.invoice --record-id 1
-        fi
+        echo "==> 5/6 Inspecting captured history for public.invoice #1 as app_user..."
+        export AUDITSTREAM_DATABASE_URL="$$APP_DATABASE_URL"
+        auditstream history --table public.invoice --record-id 1 --diff
         echo ""
         echo "==> Full JSON events (password_hash excluded):"
         auditstream history --table public.invoice --record-id 1 --format json
+
+        echo ""
+        echo "==> 6/6 Trying to change the history as app_user (PostgreSQL answers 42501)..."
+        for statement in "UPDATE auditstream.changes SET actor = NULL" "DELETE FROM auditstream.changes" "TRUNCATE auditstream.changes"; do
+          echo "$$statement"
+          if psql "$$APP_DATABASE_URL" -v VERBOSITY=sqlstate -c "$$statement" 2>&1; then
+            echo "FAIL: app_user changed the history"
+            exit 1
+          fi
+        done
 
         echo ""
         echo "Quickstart complete! Tear down with: docker compose down -v"

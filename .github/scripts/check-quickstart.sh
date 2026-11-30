@@ -15,6 +15,7 @@ printf '%s\n' "$events" | jq -se '
   and any(.[]; .op == "INSERT" and .actor.type == "user" and .actor.id == "usr_42" and .actor_source == "comment")
   and any(.[]; .op == "UPDATE" and .actor.type == "ai_agent" and .actor.id == "billing-agent" and .actor.onBehalfOf.id == "usr_42" and .actor_source == "comment")
 ' >/dev/null
+test "$(grep -c 'ERROR:  42501' "$out_log")" -eq 3
 if printf '%s\n' "$events" | grep -Eq 'password_hash|hash_initial|hash_rotated'; then
   echo "FAIL: excluded password_hash leaked into quickstart history output" >&2
   exit 1

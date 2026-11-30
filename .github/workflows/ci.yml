@@ -317,7 +317,7 @@ jobs:
         id: setup
         uses: $/actions/setup
         with:
-          version: "0.2.1"
+          version: "0.2.2"
       - name: Prepare uppercase SHA-256 pin for round-trip action test
         id: prep-pin
         env:
@@ -326,25 +326,25 @@ jobs:
           INSTALLED_SHA256: ${{ steps.setup.outputs.sha256 }}
         run: |
           set -euo pipefail
-          test "$INSTALLED_VERSION" = "0.2.1"
+          test "$INSTALLED_VERSION" = "0.2.2"
           test -x "$INSTALLED_BIN"
           test "$(command -v auditstream)" = "$INSTALLED_BIN"
           [[ "$INSTALLED_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          auditstream --version | grep -q "0.2.1"
+          auditstream --version | grep -q "0.2.2"
           upper_sha="$(printf '%s' "$INSTALLED_SHA256" | tr '[:lower:]' '[:upper:]')"
           printf 'upper-sha256=%s\n' "$upper_sha" >> "$GITHUB_OUTPUT"
       - name: Re-install via composite action with tag prefix and explicit sha256 pin
         id: setup-pinned
         uses: $/actions/setup
         with:
-          version: "auditstream-v0.2.1"
+          version: "auditstream-v0.2.2"
           sha256: ${{ steps.prep-pin.outputs.upper-sha256 }}
       - name: Confirm composite action forwards and rejects invalid sha256 input
         id: setup-bad-sha
         continue-on-error: true
         uses: $/actions/setup
         with:
-          version: "0.2.1"
+          version: "0.2.2"
           sha256: "not-a-hash"
       - name: Verify pinned outputs, negative rejections, and live PostgreSQL verify
         env:
@@ -356,7 +356,7 @@ jobs:
           BAD_SHA_OUTCOME: ${{ steps.setup-bad-sha.outcome }}
         run: |
           set -euo pipefail
-          test "$PINNED_VERSION" = "0.2.1"
+          test "$PINNED_VERSION" = "0.2.2"
           test "$PINNED_SHA256" = "$EXPECTED_SHA256"
           test -x "$PINNED_BIN"
           test "$(command -v auditstream)" = "$PINNED_BIN"
@@ -382,8 +382,8 @@ jobs:
 
           assert_install_rejects "must be a pinned SemVer release" INPUT_VERSION="latest"
           assert_install_rejects "must be a pinned SemVer release" INPUT_VERSION="01.0.0"
-          assert_install_rejects "64-character hex digest" INPUT_VERSION="0.2.1" INPUT_SHA256="not-a-hash"
-          assert_install_rejects "SHA-256 checksum mismatch" INPUT_VERSION="0.2.1" \
+          assert_install_rejects "64-character hex digest" INPUT_VERSION="0.2.2" INPUT_SHA256="not-a-hash"
+          assert_install_rejects "SHA-256 checksum mismatch" INPUT_VERSION="0.2.2" \
             INPUT_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
 
           # Offline negative tests for the default .sha256 sidecar verification branch (INPUT_SHA256="").
@@ -412,11 +412,11 @@ jobs:
           chmod 0755 "$stub_dir/curl"
           stub_path="${stub_dir}:${PATH}"
 
-          assert_install_rejects "SHA-256 checksum mismatch" PATH="$stub_path" RUNNER_OS="Linux" RUNNER_ARCH="X64" INPUT_VERSION="0.2.1" \
+          assert_install_rejects "SHA-256 checksum mismatch" PATH="$stub_path" RUNNER_OS="Linux" RUNNER_ARCH="X64" INPUT_VERSION="0.2.2" \
             STUB_SHA_CONTENT="0000000000000000000000000000000000000000000000000000000000000000 *auditstream-x86_64-unknown-linux-musl.tar.xz"
-          assert_install_rejects "malformed checksum file" PATH="$stub_path" RUNNER_OS="Linux" RUNNER_ARCH="X64" INPUT_VERSION="0.2.1" \
+          assert_install_rejects "malformed checksum file" PATH="$stub_path" RUNNER_OS="Linux" RUNNER_ARCH="X64" INPUT_VERSION="0.2.2" \
             STUB_SHA_CONTENT=$'0000000000000000000000000000000000000000000000000000000000000000 *a\n1111111111111111111111111111111111111111111111111111111111111111 *b'
-          assert_install_rejects "instead of 'auditstream-x86_64-unknown-linux-musl.tar.xz'" PATH="$stub_path" RUNNER_OS="Linux" RUNNER_ARCH="X64" INPUT_VERSION="0.2.1" \
+          assert_install_rejects "instead of 'auditstream-x86_64-unknown-linux-musl.tar.xz'" PATH="$stub_path" RUNNER_OS="Linux" RUNNER_ARCH="X64" INPUT_VERSION="0.2.2" \
             STUB_SHA_CONTENT="0000000000000000000000000000000000000000000000000000000000000000 *other.tar.xz"
 
           if ! command -v psql >/dev/null 2>&1; then

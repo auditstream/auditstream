@@ -14,7 +14,7 @@ Adapters attach the actor to each query, generated triggers record changes in `a
 
 **[auditstream.dev](https://auditstream.dev)** · **[Documentation](https://auditstream.dev/docs/)** · **[Quickstart](https://auditstream.dev/docs/getting-started/)** · **[TypeScript SDK](https://auditstream.dev/docs/typescript/)** · **[Benchmarks](https://auditstream.dev/docs/evidence/)**
 
-**Status:** CLI v0.2.1 · Spec v0.2.0 (pre-1.0; breaking changes bump minor). See [Version policy](docs/handbook/releases.md#version-policy).
+**Status:** CLI v0.2.2 · Spec v0.2.0 (pre-1.0; breaking changes bump minor). See [Version policy](docs/handbook/releases.md#version-policy).
 
 ## How it works
 
@@ -43,7 +43,7 @@ brew install auditstream/tap/auditstream
 npm i -g auditstream
 
 # Docker
-docker run --rm ghcr.io/auditstream/auditstream:0.2.1 --help
+docker run --rm ghcr.io/auditstream/auditstream:0.2.2 --help
 ```
 
 - **PowerShell (Windows):** `powershell -ExecutionPolicy Bypass -c "irm https://github.com/auditstream/auditstream/releases/latest/download/auditstream-installer.ps1 | iex"`
@@ -63,20 +63,34 @@ docker compose down -v
 
 If port `5432` is already in use locally, prefix with `AUDITSTREAM_PG_PORT=55432`.
 
-> The quick starts connect as a superuser to stay short. A superuser, the owner of the audited tables and the migration role can change or bypass the history. In a real setup, connect the application as a separate role without those privileges and list it in `capture.app_roles`: it can read the history and call `log_event()`, and PostgreSQL rejects its writes to the history with `ERROR 42501`.
+The superuser only installs Auditstream. The sample writes run as `app_user`, which reads the history, calls `log_event()` and gets `ERROR 42501` when it tries to change the history.
 
-### Manual 6-command walkthrough
+### Manual walkthrough
 
-Or run these six commands from an empty directory with Docker, `psql`, and `auditstream` installed:
+Or run these commands from an empty directory with Docker, `psql`, and `auditstream` installed:
 
 ```sh
 docker run -d --rm --name as-readme -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:18
-psql postgres://postgres:postgres@127.0.0.1:5432/postgres -c "CREATE TABLE public.invoice (id int PRIMARY KEY, status text NOT NULL, password_hash text);"
-auditstream --database-url postgres://postgres:postgres@127.0.0.1:5432/postgres init --migrations sql --table public.invoice --exclude public.invoice.password_hash
-psql postgres://postgres:postgres@127.0.0.1:5432/postgres -v ON_ERROR_STOP=1 -f migrations/*_auditstream.sql
+export ADMIN="postgres://postgres:postgres@127.0.0.1:5432/postgres"
+export APP="postgres://app_user:app@127.0.0.1:5432/postgres"
+until psql "$ADMIN" -c "SELECT 1" >/dev/null 2>&1; do sleep 1; done
+
+# The application role: not a superuser, owns nothing
+psql "$ADMIN" -c "CREATE TABLE public.invoice (id int PRIMARY KEY, status text NOT NULL, password_hash text)"
+psql "$ADMIN" -c "CREATE ROLE app_user LOGIN PASSWORD 'app'" -c "GRANT SELECT, INSERT, UPDATE ON public.invoice TO app_user"
+
+# Install, as the superuser
+auditstream --database-url "$ADMIN" init --migrations sql --table public.invoice --exclude public.invoice.password_hash --app-role app_user
+psql "$ADMIN" -v ON_ERROR_STOP=1 -f migrations/*_auditstream.sql
+auditstream --database-url "$ADMIN" verify
+
+# Write and read, as the application
 # eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0 decodes to {"type":"user","id":"usr_42"}
-psql postgres://postgres:postgres@127.0.0.1:5432/postgres -c "INSERT INTO public.invoice VALUES (1, 'draft', 'secret') /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;"
-auditstream --database-url postgres://postgres:postgres@127.0.0.1:5432/postgres history --table public.invoice --record-id 1
+psql "$APP" -c "INSERT INTO public.invoice VALUES (1, 'draft', 'secret') /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
+auditstream --database-url "$APP" history --table public.invoice --record-id 1
+
+# The application cannot change the history
+psql "$APP" -v VERBOSITY=sqlstate -c "DELETE FROM auditstream.changes"
 ```
 
 Example output:
@@ -84,7 +98,11 @@ Example output:
 ```text
 OCCURRED_AT                  OP      TABLE           RECORD_ID  ACTOR        ACTOR_SOURCE  CHANGED
 2026-11-24T15:22:00.000000Z  INSERT  public.invoice  {"id":1}   user:usr_42  comment       -
+
+ERROR:  42501
 ```
+
+A superuser, the owner of the audited tables and the migration role can still change or bypass the history, so keep them out of the application. `auditstream verify` fails when a role in `capture.app_roles` is one of these.
 
 Stop the container with `docker stop as-readme`.
 Follow the full walkthrough in [Record your first audit trail](docs/tutorials/first-audit-trail.md).
