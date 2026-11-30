@@ -40,6 +40,12 @@ install-updater = false
 # Enable GitHub build provenance attestations for release artifacts
 github-attestations = true
 
+# Build the Apple silicon binary on an Intel runner: the queue for macOS arm64
+# runners stopped the 0.2.1 release twice. Apple's toolchain builds both
+# architectures, and release-builds.yml runs the binary on Apple silicon.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15-intel"
+
 # Pin GitHub Actions used by the generated release workflow to full commit SHAs
 [dist.github-action-commits]
 "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1"
