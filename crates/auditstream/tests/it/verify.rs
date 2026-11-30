@@ -253,7 +253,7 @@ async fn disabled_dropped_outdated_and_default_row_each_exit_1_with_finding() {
 }
 
 #[tokio::test]
-async fn fewer_than_two_months_ahead_fails_and_verify_fix_creates_partitions_and_passes() {
+async fn fewer_than_three_months_ahead_fails_and_verify_fix_creates_partitions_and_passes() {
     let db = TestDb::new().await.expect("create TestDb");
     create_invoice_table(&db).await;
     install_capture(
@@ -267,7 +267,7 @@ async fn fewer_than_two_months_ahead_fails_and_verify_fix_creates_partitions_and
     )
     .await;
 
-    // Drop the two farthest future monthly partitions so only 1 month ahead remains (< 2).
+    // Drop the farthest future monthly partition so only 2 months ahead remain (< 3).
     let parts = db
         .query_strings(
             "SELECT child.relname \
@@ -279,11 +279,11 @@ async fn fewer_than_two_months_ahead_fails_and_verify_fix_creates_partitions_and
                 AND parent.relname = 'changes' \
                 AND child.relname <> 'changes_default' \
               ORDER BY child.relname DESC \
-              LIMIT 2",
+              LIMIT 1",
         )
         .await
-        .expect("list farthest 2 partitions");
-    assert_eq!(parts.len(), 2);
+        .expect("list farthest partition");
+    assert_eq!(parts.len(), 1);
     for name in &parts {
         db.execute(&format!("DROP TABLE auditstream.\"{name}\""))
             .await
@@ -301,9 +301,13 @@ async fn fewer_than_two_months_ahead_fails_and_verify_fix_creates_partitions_and
         .assert()
         .code(1)
         .stdout(predicate::str::contains("insufficient_partitions"))
+        .stdout(predicate::str::contains(
+            "only 2 month(s) covered ahead (minimum required: 3)",
+        ))
         .stdout(predicate::str::contains("auditstream verify --fix"));
 
-    // With --fix: creates the 2 missing partitions (covering 3 months ahead), reports them, and exits 0!
+    // With --fix: creates the missing partition and one more (4 months ahead, so 3 remain after the
+    // month ends), reports them, and exits 0.
     let fix_out = auditstream_cmd()
         .current_dir(dir.path())
         .env("AUDITSTREAM_DATABASE_URL", db.url())
@@ -324,12 +328,124 @@ async fn fewer_than_two_months_ahead_fails_and_verify_fix_creates_partitions_and
     let parsed: serde_json::Value =
         serde_json::from_slice(&fix_out.stdout).expect("parse verify --fix json");
     assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["months_covered_ahead"], 3);
+    assert_eq!(parsed["months_covered_ahead"], 4);
+    assert_eq!(parsed["blocked_partitions"], serde_json::json!([]));
     assert_eq!(
         parsed["created_partitions"].as_array().map(Vec::len),
         Some(2)
     );
     assert_eq!(parsed["findings"].as_array().map(Vec::len), Some(0));
+}
+
+#[tokio::test]
+async fn missing_current_month_fails_before_any_row_lands_in_default_and_fix_names_blocked_months()
+{
+    let db = TestDb::new().await.expect("create TestDb");
+    create_invoice_table(&db).await;
+    install_capture(
+        &db,
+        &[TableTriggerSpec::new(
+            "public",
+            "invoice",
+            vec!["id".to_owned()],
+            vec!["password_hash".to_owned()],
+        )],
+    )
+    .await;
+
+    let current = db
+        .query_strings(
+            "SELECT pg_catalog.to_char(pg_catalog.now() AT TIME ZONE 'UTC', '\"changes_\"YYYY_MM')",
+        )
+        .await
+        .expect("current month")
+        .remove(0);
+    let drop_current = format!("DROP TABLE auditstream.\"{current}\"");
+
+    let dir = tempdir().expect("tempdir");
+    write_invoice_config(dir.path());
+    let verify = |args: &[&str]| {
+        auditstream_cmd()
+            .current_dir(dir.path())
+            .env("AUDITSTREAM_DATABASE_URL", db.url())
+            .arg("verify")
+            .args(args)
+            .output()
+            .expect("run verify")
+    };
+    let status_problems = || {
+        let out = auditstream_cmd()
+            .current_dir(dir.path())
+            .env("AUDITSTREAM_DATABASE_URL", db.url())
+            .args(["status", "--format", "json"])
+            .output()
+            .expect("run status");
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse status json");
+        report["problems_found"].clone()
+    };
+    assert_eq!(status_problems(), 0);
+
+    // 1. The current month is missing, DEFAULT is still empty: verify and status report it.
+    db.execute(&drop_current).await.expect("drop current month");
+    let out = verify(&["--format", "json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    let findings = report["findings"].as_array().expect("findings");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["kind"], "insufficient_partitions");
+    assert_eq!(findings[0]["object"], format!("auditstream.{current}"));
+    assert_eq!(report["months_covered_ahead"], 3);
+    assert_eq!(status_problems(), 1);
+
+    // 2. --fix creates it.
+    let out = verify(&["--fix", "--format", "json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    assert!(
+        report["created_partitions"]
+            .as_array()
+            .is_some_and(|parts| parts.contains(&serde_json::json!(current))),
+        "{report}"
+    );
+    assert_eq!(status_problems(), 0);
+
+    // 3. Missing again, and now a row of this month is in DEFAULT: --fix cannot create it and says so.
+    db.execute(&drop_current)
+        .await
+        .expect("drop current month again");
+    db.execute("INSERT INTO public.invoice (id, status) VALUES (1, 'open')")
+        .await
+        .expect("insert invoice");
+    let out = verify(&["--fix", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "could not create {current}: changes_default holds 1 row(s) of that month"
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("already covered"), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    assert_eq!(report["blocked_partitions"], serde_json::json!([current]));
+    let kinds: Vec<&str> = report["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .filter_map(|finding| finding["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"insufficient_partitions"), "{kinds:?}");
+    assert!(kinds.contains(&"default_partition_rows"), "{kinds:?}");
+
+    // 4. A normal run without --fix has no blocked partitions.
+    let out = verify(&["--format", "json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    assert_eq!(report["blocked_partitions"], serde_json::json!([]));
 }
 
 #[tokio::test]

@@ -10,7 +10,7 @@ use std::io;
 
 use anyhow::anyhow;
 use auditstream_pg::introspect::{self, IntrospectOptions, TableInfo};
-use auditstream_pg::partitions::{self, HistoryTableStats};
+use auditstream_pg::partitions::{self, HistoryTableStats, MIN_MONTHS_AHEAD};
 use auditstream_pg::verify::{self, InstalledTableCapture, VerifyOptions};
 use clap::{Args as ClapArgs, ValueEnum};
 use serde::Serialize;
@@ -22,9 +22,6 @@ use crate::commands::common::{
 };
 use crate::config::Config;
 use crate::exit::{Exit, ExitCodeExt, write_stdout};
-
-/// Minimum future monthly partitions required to consider partition coverage healthy.
-const MIN_MONTHS_COVERED_AHEAD: u32 = 2;
 
 /// Expected number of `auditstream_*` triggers installed per audited table (partitioned tables
 /// also get the row-movement triggers).
@@ -184,9 +181,9 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
         .exit_code(Exit::Database)?;
     pool.close().await;
 
-    let partition_gap_problem = usize::from(
-        history_stats.exists && history_stats.months_covered_ahead < MIN_MONTHS_COVERED_AHEAD,
-    );
+    let partition_gap_problem =
+        usize::from(history_stats.exists && history_stats.months_covered_ahead < MIN_MONTHS_AHEAD)
+            + usize::from(history_stats.exists && !history_stats.current_month_covered);
     let problems_found =
         verify_report.errors().count() + unmatched_excludes_count + partition_gap_problem;
 

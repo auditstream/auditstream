@@ -24,7 +24,7 @@ auditstream verify --format json
 
 ## Maintain monthly partitions automatically
 
-Pass `--fix` to create missing monthly partitions three months ahead before running the verification check:
+Pass `--fix` to create missing monthly partitions four months ahead before running the verification check:
 
 ```sh
 auditstream verify --fix
