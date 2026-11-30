@@ -3,6 +3,14 @@
 All notable changes to Auditstream are documented in this file.
 
 
+## [0.2.2] - 2026-11-30
+
+### Features
+- **(cli)** check application roles and add init --app-role ([#260](https://github.com/auditstream/auditstream/pull/260))
+- **(cli)** print the SQL that moves rows out of changes_default ([#262](https://github.com/auditstream/auditstream/pull/262))
+
+
+
 ## [0.2.1] - 2026-11-30
 
 ### Bug Fixes
