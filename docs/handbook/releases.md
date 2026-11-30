@@ -9,7 +9,9 @@ The engine releases with release-plz and dist, the adapters with Changesets, and
 3. The tag starts the dist workflow: GitHub Release, shell and PowerShell installers, the npm package `auditstream`, and the Homebrew formula in `auditstream/homebrew-tap`.
 4. A custom dist publish job builds a multi-architecture image from the musl binaries and pushes it to `ghcr.io/auditstream/auditstream`.
 
-Before the tag, `release-builds.yml` builds the same seven targets, the installers, the npm package and the Homebrew formula on the release pull request, and runs each binary. Merge the release pull request after it passes; only its Apple silicon job may fail, when GitHub has no runner for it.
+dist writes installers for npm and PowerShell that do not check the archive they download. `.github/scripts/harden-installers.mjs` adds the check to both, and stops the build when a new version of dist changes their text.
+
+Before the tag, `release-builds.yml` builds the same seven targets, the installers, the npm package and the Homebrew formula on the release pull request, runs each binary, and checks that the installers refuse a replaced archive. Merge the release pull request after it passes; only its Apple silicon job may fail, when GitHub has no runner for it.
 
 ## Adapters
 

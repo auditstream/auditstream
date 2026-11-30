@@ -11,6 +11,8 @@ on:
       - "Dockerfile"
       - "dist-workspace.toml"
       - "rust-toolchain.toml"
+      - ".github/scripts/check-installer*"
+      - ".github/scripts/harden-installers.mjs"
       - ".github/scripts/install-dist.sh"
       - ".github/workflows/release.yml"
       - ".github/workflows/release-builds.yml"
@@ -77,7 +79,8 @@ jobs:
         run: |
           set -euo pipefail
           read -ra args <<< "$DIST_ARGS"
-          dist build --print=linkage "${args[@]}"
+          dist build --print=linkage --output-format=json "${args[@]}" > dist-manifest.json
+          cp dist-manifest.json "target/distrib/${TARGET}-dist-manifest.json"
       - name: Run the binary
         if: matrix.targets[0] != 'aarch64-apple-darwin'
         run: |
@@ -91,6 +94,7 @@ jobs:
             target/distrib/auditstream-*.tar.xz
             target/distrib/auditstream-*.zip
             target/distrib/auditstream-*.sha256
+            target/distrib/*-dist-manifest.json
           retention-days: 1
           if-no-files-found: error
 
@@ -100,6 +104,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.installers.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,12 +118,49 @@ jobs:
           path: target/distrib/
           merge-multiple: true
       - name: Build the installers, the npm package and the formula
+        id: installers
         run: |
           set -euo pipefail
-          dist build --artifacts=global
+          dist build --artifacts=global --output-format=json > dist-manifest.json
+          node .github/scripts/harden-installers.mjs target/distrib dist-manifest.json
           for f in auditstream-installer.sh auditstream-installer.ps1 auditstream-npm-package.tar.gz auditstream.rb; do
             test -s "target/distrib/$f"
           done
+          echo "version=$(jq -er '.releases[] | select(.app_name == "auditstream") | .app_version' dist-manifest.json)" >> "$GITHUB_OUTPUT"
+      - name: Install from the build and refuse replaced archives
+        env:
+          VERSION: ${{ steps.installers.outputs.version }}
+        run: bash .github/scripts/check-installers.sh target/distrib "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: powershell-installer
+          path: target/distrib/auditstream-installer.ps1
+          retention-days: 1
+          if-no-files-found: error
+
+  powershell-installer:
+    needs: global
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: powershell-installer
+          path: built
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: artifacts-build-local-x86_64-pc-windows-msvc
+          path: built
+      - name: Install from the build and refuse a replaced archive
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.global.outputs.version }}
+        run: .github/scripts/check-installer.ps1 -Installer built/auditstream-installer.ps1 -Archive built/auditstream-x86_64-pc-windows-msvc.zip -Version $env:VERSION
 
   # The only job that needs an Apple silicon runner. Nothing waits for it.
   run-on-apple-silicon:
