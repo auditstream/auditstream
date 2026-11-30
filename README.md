@@ -14,7 +14,7 @@ Adapters attach the actor to each query, generated triggers record changes in `a
 
 **[auditstream.dev](https://auditstream.dev)** · **[Documentation](https://auditstream.dev/docs/)** · **[Quickstart](https://auditstream.dev/docs/getting-started/)** · **[TypeScript SDK](https://auditstream.dev/docs/typescript/)** · **[Benchmarks](https://auditstream.dev/docs/evidence/)**
 
-**Status:** CLI v0.1.0 · Spec v0.1.1 (pre-1.0; breaking changes bump minor). See [Version policy](docs/handbook/releases.md#version-policy).
+**Status:** CLI v0.2.0 · Spec v0.2.0 (pre-1.0; breaking changes bump minor). See [Version policy](docs/handbook/releases.md#version-policy).
 
 ## How it works
 
@@ -43,7 +43,7 @@ brew install auditstream/tap/auditstream
 npm i -g auditstream
 
 # Docker
-docker run --rm ghcr.io/auditstream/auditstream:0.1.0 --help
+docker run --rm ghcr.io/auditstream/auditstream:0.2.0 --help
 ```
 
 - **PowerShell (Windows):** `powershell -ExecutionPolicy Bypass -c "irm https://github.com/auditstream/auditstream/releases/latest/download/auditstream-installer.ps1 | iex"`
@@ -112,14 +112,14 @@ Measured with 0.1.0 on 2026-11-24, PostgreSQL 19.0 and PgBouncer 1.26.1 ([benchm
 | Target | Status | Details |
 | --- | --- | --- |
 | PostgreSQL | Supported & tested | 15 to 19 (14 reached end of life on 2026-11-12) |
-| MySQL | Evaluating | Not supported yet — PostgreSQL is the only engine in v0.1 |
+| MySQL | Evaluating | Not supported yet — PostgreSQL is the only engine today |
 | TypeScript SDK | Supported | Node.js 22.12+ (tested on 22, 24, and 26), `@prisma/client` 7.1+ (7.x; Prisma 8 after stable release), Drizzle 0.45 and 1.x |
 | Python SDK | Planned | No native SDK yet — works today via [`psycopg` and SQL comments](https://auditstream.dev/docs/python/) |
 | Plain SQL | Supported | Any language or driver (Go, Ruby, Java, `psql`) via [SQL comments or `set_config`](https://auditstream.dev/docs/plain-sql/) |
 
 ## Limits
 
-- **Aurora DSQL** has no triggers and cannot run Auditstream v0.1.
+- **Aurora DSQL** has no triggers and cannot run Auditstream.
 - **CockroachDB** is unproven and unsupported.
 - **Prisma Accelerate** apps must use transaction-local `set_config` instead of trailing SQL comments.
 - **AWS RDS Proxy** pins sessions under `set_config`; use the trailing SQL comment transport there.
@@ -131,7 +131,7 @@ Measured with 0.1.0 on 2026-11-24, PostgreSQL 19.0 and PgBouncer 1.26.1 ([benchm
 - [Documentation site (`auditstream.dev/docs`)](https://auditstream.dev/docs/) — getting started, TypeScript / Python / Plain SQL guides, CLI reference, and benchmark evidence
 - [User guide](docs/README.md) — tutorials, how-to guides, CLI and schema reference, and capture explanation
 - [Engineering handbook](docs/handbook/README.md) — architecture, capture design, evidence, and release process
-- [Specification 0.1.1](spec/README.md) — normative actor, transport, history table, and export contract
+- [Specification 0.2.0](spec/README.md) — normative actor, transport, history table, and export contract
 - [Architecture Decision Records (ADRs)](docs/decisions/README.md) — key technical decisions
 - TypeScript adapters in [`auditstream/auditstream-js`](https://github.com/auditstream/auditstream-js):
   - [`@auditstream/node`](https://github.com/auditstream/auditstream-js/blob/main/packages/node/README.md)

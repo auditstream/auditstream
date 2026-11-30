@@ -30,7 +30,7 @@ Audit logs are not governed by consent-only erasure rules, nor are they exempt f
 | **[CNIL Délibération 2021-122](https://www.cnil.fr/fr/la-cnil-publie-une-recommandation-relative-aux-mesures-de-journalisation)** (non-binding recommendation) | Recommends a rolling **6 to 12 month** log retention ceiling unless sector law, litigation, or specific risk justifies a longer period | Matches monthly `auditstream.changes_YYYY_MM` partition expiration cleanly. |
 | **[UK ICO, right to erasure](https://ico.org.uk/for-organisations/uk-gdpr-guidance-and-resources/individual-rights/individual-rights/right-to-erasure/)** (page under review after the Data (Use and Access) Act 2025) | Backup data that cannot be erased at once must be put "beyond use": not used for any other purpose, and kept only until it is replaced on an established schedule. The four-safeguard test often quoted comes from the 2012 guidance under the Data Protection Act 1998 | Active `auditstream.changes` relies on minimization plus a lawful basis or erasure exemption; treat **PostgreSQL backups, WAL/PITR timelines, and segregated WORM archives** as beyond-use stores guarded against resurrecting deleted PII on restore until scheduled expiration. |
 
-## Practical `v0.1.x` minimization playbook
+## Practical `v0.2.x` minimization playbook
 
 Keep direct PII out of `auditstream.changes` before a single row is written.
 
@@ -39,9 +39,9 @@ Keep direct PII out of `auditstream.changes` before a single row is written.
 `auditstream_delete` runs `AFTER DELETE ... REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT` and stores `to_jsonb(r) - excluded_columns` in `auditstream.changes.before`.
 If an audited `public.users` table stores unexcluded `email`, `cpf`, `full_name`, or `phone` columns, executing a DSAR deletion (`DELETE FROM public.users WHERE id = 42;`) **copies the user's full PII into `auditstream.changes.before`**.
 
-Prevent this using Pattern A (strongest in `v0.1.x`) or Pattern B.
+Prevent this using Pattern A (strongest in `v0.2.x`) or Pattern B.
 
-### Pattern A (recommended in `v0.1.x`): split direct PII into an unaudited table
+### Pattern A (recommended in `v0.2.x`): split direct PII into an unaudited table
 
 Store operational state in an audited table with a surrogate primary key, and store direct personal data in a sibling `1:1` table that is **not** in `capture.tables`:
 
@@ -70,7 +70,7 @@ CREATE TABLE public.user_pii (
 tables = ["public.users", "public.invoices"]
 ```
 
-Why Pattern A is fail-closed in `v0.1.x`:
+Why Pattern A is fail-closed in `v0.2.x`:
 
 - Adding a new PII column to `public.user_pii` (for example `birth_date`) can never leak into `auditstream.changes`.
 - Fulfilling a DSAR deletion by running `DELETE FROM public.user_pii WHERE user_id = $1;` writes **zero** rows to `auditstream.changes` (because `public.user_pii` is unaudited); running `DELETE FROM public.users WHERE id = $1;` (with `ON DELETE CASCADE` to `user_pii`) records only `{id, status, role, plan}` in `changes.before` — zero PII enters the history table.
@@ -92,9 +92,9 @@ exclude = [
 ]
 ```
 
-Operational caveats for Pattern B on `v0.1.x`:
+Operational caveats for Pattern B on `v0.2.x`:
 
-- **`ALTER TABLE ... ADD COLUMN` is fail-open until `v0.2`:** `capture.exclude` is a denylist. Adding a new PII column (for example `ALTER TABLE public.users ADD COLUMN national_id text;`) begins capturing that column immediately until you add it to `capture.exclude` and re-apply triggers. Enforce schema review in CI until `v0.2` ships opt-in per-table `capture.include` allowlists ([#172](https://github.com/auditstream/auditstream/issues/172)).
+- **`ALTER TABLE ... ADD COLUMN` is fail-open until `v0.3`:** `capture.exclude` is a denylist. Adding a new PII column (for example `ALTER TABLE public.users ADD COLUMN national_id text;`) begins capturing that column immediately until you add it to `capture.exclude` and re-apply triggers. Enforce schema review in CI until `v0.3` ships opt-in per-table `capture.include` allowlists ([#172](https://github.com/auditstream/auditstream/issues/172)).
 - **`RENAME COLUMN` and `DROP COLUMN` drift detection works today:** Run [`auditstream verify`](../reference/cli/verify.md) in CI after every migration. `verify` fails with `invalid_exclusion` (`error`) whenever a column in `capture.exclude` or on an installed trigger is renamed or dropped.
 - **Always use surrogate primary keys:** Primary key columns cannot be excluded (`capture.exclude` rejects PK columns) and `[[export.redaction.rules]]` never modifies `record_id`. Never use `email`, `cpf`, `ssn`, or `phone` as the primary key of an audited table or inside `auditstream.log_event()` `target` payloads. See [Configuration reference: Export redaction](../reference/config.md#export-redaction-exportredactionrules).
 
@@ -110,7 +110,7 @@ Operational caveats for Pattern B on `v0.1.x`:
 
 Size your retention window between your applicable mandatory/contractual **floors** (for example 6 completed prior months under Marco Civil Art. 15 where applicable, or 12 months total — with at least the most recent 3 months immediately available for analysis and months 4–12 optionally in off-host WORM storage — under PCI-DSS v4.0.1 Req 10.5.1) and applicable storage-limitation **ceilings** (for example CNIL Délibération 2021-122's rolling 6–12 month recommendation unless sector law or specific risk justifies longer). Always retain the **current UTC month plus `N` full prior UTC months** so retention floors are never clipped mid-month.
 
-### Pre-drop checklist (`v0.1.x`)
+### Pre-drop checklist (`v0.2.x`)
 
 Before detaching and dropping a monthly partition (for example `auditstream.changes_2025_01`):
 
@@ -118,7 +118,7 @@ Before detaching and dropping a monthly partition (for example `auditstream.chan
 2. **Confirm `changes_default` holds no expired rows:** Run `auditstream verify` as a role with unobstructed `SELECT` visibility on `auditstream.changes` (such as `auditstream_verify` or a superuser) — or pass `--fail-on warning` when Row-Level Security is enabled. When RLS hides `changes_default` from the verifying role, `verify` emits `rls_hides_default_partition` (`warning`) and exits `0` under default `--fail-on error`; with unobstructed visibility, any row in `auditstream.changes_default` fails with `default_partition_rows` (exit `1`).
 3. **Never use `DETACH PARTITION ... CONCURRENTLY`:** PostgreSQL forbids `DETACH CONCURRENTLY` whenever a `DEFAULT` partition (`changes_default`) is attached, and `CONCURRENTLY` cannot run inside a transaction (which would risk leaving a temporary owner role grant active on managed PostgreSQL).
 
-### Manual 2-transaction partition disposal (`v0.1.x`)
+### Manual 2-transaction partition disposal (`v0.2.x`)
 
 First run a read-only pre-check **outside any transaction** (as an unobstructed role such as `auditstream_exporter`, `auditstream_verify`, or a superuser) querying parent `auditstream.changes` over the partition's exact UTC month bounds (`AccessShareLock` only, no `ACCESS EXCLUSIVE` lock on `auditstream.changes`, and no direct child-partition privileges needed) to confirm `max_xact_id < cutoff_xact_id`:
 
@@ -193,7 +193,7 @@ COMMIT;
 
 Run `auditstream verify` after TX2 to confirm `ok: no findings` (including zero leftover `owner_role` memberships).
 
-> **Automated retention in `v0.2`:** Declarative `[retention]` configuration and commit-safe `auditstream prune` — automating the 2-transaction `DETACH` + `__pruning` rename + `DROP` flow with fail-closed cursor, filter, and `changes_default` guards — are tracked in [#145](https://github.com/auditstream/auditstream/issues/145).
+> **Automated retention in `v0.3`:** Declarative `[retention]` configuration and commit-safe `auditstream prune` — automating the 2-transaction `DETACH` + `__pruning` rename + `DROP` flow with fail-closed cursor, filter, and `changes_default` guards — are tracked in [#145](https://github.com/auditstream/auditstream/issues/145).
 
 ## Why `auditstream erase` and in-trigger crypto-shredding are non-goals
 
@@ -341,12 +341,12 @@ Record these boundaries honestly in your incident ticket and DPO notification:
 
 ## Capabilities today vs. planned roadmap
 
-| Capability | `v0.1.x` (available today) | Planned roadmap |
+| Capability | `v0.2.x` (available today) | Planned roadmap |
 | --- | --- | --- |
-| Keep PII out of `auditstream.changes` | Pattern A (`user_pii` table split) or Pattern B (`capture.exclude`) + IDs-only actors | **`v0.2`** ([#172](https://github.com/auditstream/auditstream/issues/172)): Opt-in per-table `capture.include` allowlist (fail-closed on `ADD COLUMN`) |
-| Detect renamed/dropped excluded columns | `auditstream verify` (`invalid_exclusion`, `error`) | **`v0.2`** ([#172](https://github.com/auditstream/auditstream/issues/172), [#167](https://github.com/auditstream/auditstream/issues/167)): Extended to `capture.include` and `tenant_column` |
+| Keep PII out of `auditstream.changes` | Pattern A (`user_pii` table split) or Pattern B (`capture.exclude`) + IDs-only actors | **`v0.3`** ([#172](https://github.com/auditstream/auditstream/issues/172)): Opt-in per-table `capture.include` allowlist (fail-closed on `ADD COLUMN`) |
+| Detect renamed/dropped excluded columns | `auditstream verify` (`invalid_exclusion`, `error`) | **`v0.3`** ([#172](https://github.com/auditstream/auditstream/issues/172), [#167](https://github.com/auditstream/auditstream/issues/167)): Extended to `capture.include` and `tenant_column` |
 | Minimize outbound exports / app events | `[[export.redaction.rules]]` (`mask` / `remove`) | **`v0.3`** ([#112](https://github.com/auditstream/auditstream/issues/112)): Preserved and recorded in signed export manifests |
-| Bounded monthly partition retention | Manual 2-TX `DETACH` + `DROP TABLE` ([above](#bounded-retention-and-monthly-partition-disposal)) | **`v0.2`** ([#145](https://github.com/auditstream/auditstream/issues/145)): Declarative `[retention]` + commit-safe `auditstream prune` |
+| Bounded monthly partition retention | Manual 2-TX `DETACH` + `DROP TABLE` ([above](#bounded-retention-and-monthly-partition-disposal)) | **`v0.3`** ([#145](https://github.com/auditstream/auditstream/issues/145)): Declarative `[retention]` + commit-safe `auditstream prune` |
 | Cryptographic tamper-evidence | PostgreSQL role separation (per-database owner role) + `auditstream verify` + self-managed WORM archival | **`v0.3`** ([#112](https://github.com/auditstream/auditstream/issues/112)): S3/WORM sink + CloudTrail-style chained signed manifests (`prev_manifest_sha256`) + `verify-export` |
 
 ## Related documentation
