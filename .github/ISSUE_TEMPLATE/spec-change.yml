@@ -23,7 +23,7 @@ body:
     id: spec_target
     attributes:
       label: Affected spec files and current version
-      placeholder: spec/transport.md (0.1.0)
+      placeholder: spec/transport.md (0.2.0)
     validations:
       required: true
   - type: textarea

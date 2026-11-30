@@ -98,8 +98,8 @@ Auditstream builds row images and detects `UPDATE` diffs with `pg_catalog.to_jso
 ### Wide rows, HOT updates, and WAL amplification
 
 - **User-table HOT updates preserved:** Auditstream adds no audit columns or indexes to audited tables, so PostgreSQL preserves Heap-Only Tuple (HOT) updates on user tables (verified live on PostgreSQL 17.12 on a 30-column table with `fillfactor = 80`: **84.2% HOT updates**).
-- **Full-row snapshots and LZ4 TOAST compression:** In v0.1.x, `UPDATE` events store full `before` and `after` row images (minus `capture.exclude`). On PostgreSQL servers compiled with LZ4 support, Auditstream automatically enables `COMPRESSION lz4` on `changes.(before, after)` to reduce TOAST storage and CPU cost on wide rows ([History table reference: TOAST compression](../reference/history-table.md#toast-compression)).
-- **WAL amplification on wide tables:** On 30-column single-column updates (PostgreSQL 17.12), full row images with `pglz` produce **`~1.83×` total WAL** (`243.6 MB -> 445.1 MB`, `+83%`). A planned v0.2 opt-in per-table `diff` storage mode (storing only changed keys in `before`/`after` with LZ4 compression, [#166](https://github.com/auditstream/auditstream/issues/166)) reduces total WAL on the same workload to **`~1.07×`** (`260.3 MB`, `+7%`).
+- **Full-row snapshots and LZ4 TOAST compression:** Today `UPDATE` events store full `before` and `after` row images (minus `capture.exclude`). On PostgreSQL servers compiled with LZ4 support, Auditstream automatically enables `COMPRESSION lz4` on `changes.(before, after)` to reduce TOAST storage and CPU cost on wide rows ([History table reference: TOAST compression](../reference/history-table.md#toast-compression)).
+- **WAL amplification on wide tables:** On 30-column single-column updates (PostgreSQL 17.12), full row images with `pglz` produce **`~1.83×` total WAL** (`243.6 MB -> 445.1 MB`, `+83%`). A planned opt-in per-table `diff` storage mode (storing only changed keys in `before`/`after` with LZ4 compression, [#166](https://github.com/auditstream/auditstream/issues/166)) reduces total WAL on the same workload to **`~1.07×`** (`260.3 MB`, `+7%`).
 
 ### Partition scaling and constant `occurred_at` timestamps
 
@@ -113,11 +113,11 @@ On the read path, locking 120 partitions under 64 concurrent clients causes `LWL
 | **`WHERE occurred_at >= '<RFC3339>'::timestamptz` (constant)** | **`71,894 TPS`** | **`69,861 TPS`** | **`0.0%` (`26×–28.5×` faster)** |
 
 Always pass application-computed constant RFC 3339 timestamps on time-bounded history queries so PostgreSQL prunes partitions before locking them.
-To keep unfiltered lookups fast — especially on PostgreSQL 15–17 where per-backend fast-path lock slots cap at 16 — detach and drop old monthly partitions once every unfiltered export cursor **and its saved boundary `anchor` row** have advanced into a newer partition (automated commit-safe `auditstream prune` is planned for v0.2 in [#145](https://github.com/auditstream/auditstream/issues/145)). See [Isolate tenants with Row-Level Security (RLS)](../how-to/multi-tenant-rls.md#constant-timestamps-for-partition-pruning).
+To keep unfiltered lookups fast — especially on PostgreSQL 15–17 where per-backend fast-path lock slots cap at 16 — detach and drop old monthly partitions once every unfiltered export cursor **and its saved boundary `anchor` row** have advanced into a newer partition (automated commit-safe `auditstream prune` is planned for v0.3 in [#145](https://github.com/auditstream/auditstream/issues/145)). See [Isolate tenants with Row-Level Security (RLS)](../how-to/multi-tenant-rls.md#constant-timestamps-for-partition-pruning).
 
 ## Where Auditstream does not run
 
-- **Aurora DSQL** does not support triggers and cannot run Auditstream v0.1.
+- **Aurora DSQL** does not support triggers and cannot run Auditstream.
 - **CockroachDB** triggers are unproven with `current_query()` extraction and are unsupported.
 - **Prisma Accelerate** does not expose raw SQL to client extensions; use the `set_config` transport inside transactions there.
 - **AWS RDS Proxy** pins sessions when `set_config(..., true)` runs; use the trailing SQL comment transport behind RDS Proxy.

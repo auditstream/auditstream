@@ -2,7 +2,7 @@
 
 > Read the hosted documentation at **[auditstream.dev/docs](https://auditstream.dev/docs)**, or browse the source pages in this directory.
 
-Welcome to the Auditstream v0.1 user guide.
+Welcome to the Auditstream user guide.
 These pages follow the Diátaxis structure: tutorials, how-to guides, reference, and explanation.
 
 ## Tutorials

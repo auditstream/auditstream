@@ -26,7 +26,7 @@ If you configure a custom `--schema`, substitute that schema name for `auditstre
 | `context` | `jsonb` | `NULL` | `NULL` | Resolved `context` object, or `NULL` |
 | `actor_source` | `text` | `NULL` | `NULL` | `'set_config'`, `'comment'`, `'jwt'`, `'invalid'`, or `NULL` |
 | `db_user` | `text` | `NOT NULL` | `session_user` | Session role that initiated the statement |
-| `schema_version` | `smallint` | `NOT NULL` | `1` | History table layout version (`1` in v0.1) |
+| `schema_version` | `smallint` | `NOT NULL` | `1` | History table layout version (currently `1`) |
 
 The primary key is `(id, occurred_at)` to satisfy PostgreSQL range partitioning.
 

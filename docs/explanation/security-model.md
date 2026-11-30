@@ -34,7 +34,7 @@ It does not replace host hardening, application authentication, or external immu
 | Capture integrity | `SECURITY DEFINER` functions with pinned `search_path`, revoked `capture()` and `capture_move()` `EXECUTE`, partition-ancestor validation, stateless actor parsing, and private per-session row-movement state | Run `auditstream verify` in CI and on a schedule; avoid direct writes to child partitions of audited user tables | Direct child-partition writes, DDL (`DROP TABLE`, `DETACH PARTITION`, `ALTER TABLE`), and `session_replication_role = replica` bypass triggers |
 | Actor attribution | Strict precedence (`set_config` > trailing SQL comment > JWT `sub`); malformed payloads never abort SQL writes (`actor_source = 'invalid'`) | Authenticate users server-side, strip untrusted proxy headers, keep actors to opaque IDs only, and bound context inside 512 bytes | Only `db_user` (`session_user`) is PostgreSQL-authenticated; actors are application assertions |
 | Tenant isolation | `--tenant` and `audit.query()` `tenant` filter; `verify` RLS checks; fail-closed `export` RLS guard | Enforce authorization server-side; project BFF DTOs; enable PostgreSQL RLS with dedicated `auditstream_verify` / `auditstream_exporter` roles when needed | `--tenant` filters self-asserted metadata and omits `actor IS NULL`, `'invalid'`, and `'jwt'` rows |
-| Secrets and PII | `capture.exclude` drops columns before insert; `[[export.redaction.rules]]` masks or removes top-level keys in `export` and `history` (fail-closed exit `5`) | Put credentials, tokens, and PANs in `capture.exclude`; use surrogate PKs and opaque `target` IDs | v0.1 redaction covers top-level `before`/`after` keys only; `record_id` and nested JSONB paths are untouched |
+| Secrets and PII | `capture.exclude` drops columns before insert; `[[export.redaction.rules]]` masks or removes top-level keys in `export` and `history` (fail-closed exit `5`) | Put credentials, tokens, and PANs in `capture.exclude`; use surrogate PKs and opaque `target` IDs | redaction covers top-level `before`/`after` keys only; `record_id` and nested JSONB paths are untouched |
 | CLI and exports | TLS `verify-full` warnings, URL secret redaction, terminal sanitization, Unix `0600` + `O_NOFOLLOW`, SHA-256 setup verification | Use `sslmode=verify-full` on non-loopback hosts; target a single primary or standby; import CSV as plain text or use JSONL | CSV does not escape leading `=`, `+`, `-`, `@` to preserve forensic fidelity; heterogeneous multi-replica LBs break cursor checks |
 
 ## In-scope engine guarantees
@@ -169,7 +169,7 @@ Auditstream separates **capture-time exclusion** from **read/export-time redacti
   - Both commands fail closed with exit code `5` if a matching rule hits a non-object or malformed JSON payload.
     `auditstream history` aborts before writing anything to stdout.
     `auditstream export` aborts before writing the failing batch (to stdout or `--output`) or advancing the cursor past the last flushed batch.
-  - **v0.1 scope limit:** Rules match top-level `before`/`after` keys only, and `record_id` is never redacted.
+  - **Scope limit:** Rules match top-level `before`/`after` keys only, and `record_id` is never redacted.
     Use surrogate primary keys and opaque `log_event()` `target` identifiers when outputs must exclude PII.
     Nested JSONB path redaction and `record_id` redaction or HMAC pseudonymization are planned for v0.3.
 
@@ -210,7 +210,7 @@ They can set `session_replication_role = replica`, drop triggers, rewrite histor
   - On a server that hosts several databases, give each database its own migration role and list it in that database's `capture.migrator_roles`.
   - Run `auditstream verify` on a schedule to detect privilege, ownership, or trigger tampering.
   - Export events incrementally to external write-once storage (such as S3 Object Lock Compliance Mode) under a separate administrative boundary.
-    Native WORM object-storage sinks and externally signed SHA-256 export manifests are planned post-v0.1 (`#112`).
+    Native WORM object-storage sinks and externally signed SHA-256 export manifests are planned (`#112`).
 
 ### 2. Application-asserted actor identity vs. PostgreSQL `db_user`
 

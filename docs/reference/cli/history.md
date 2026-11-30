@@ -131,11 +131,11 @@ When `[[export.redaction.rules]]` are configured in `auditstream.toml`, `auditst
 - **Terminal escaping preserved:** `--format table` and `--diff` continue applying terminal escaping (stripping ANSI/C0/C1/BiDi controls and normalizing line breaks) to all displayed fields and keys when redaction is active.
 - **Fail-closed on non-object payloads:** If a matching redaction rule encounters a non-object or malformed JSON payload (such as an `app` event whose `data` is a JSON array), `auditstream history` aborts with exit code `5` before emitting the redaction note or writing any event to stdout (use `--omit-payload` for payload-free metadata or `--unredacted` for break-glass inspection).
 
-### Redaction scope (v0.1)
+### Redaction scope
 
-- **Top-level `before`/`after` keys only:** In v0.1, `[[export.redaction.rules]]` matches top-level JSON object keys inside `before` and `after` only.
+- **Top-level `before`/`after` keys only:** `[[export.redaction.rules]]` matches top-level JSON object keys inside `before` and `after` only.
 - **Secrets belong in `capture.exclude`:** Secrets, credentials, password hashes, payment card numbers (PAN/CVV), and API tokens should be excluded via `capture.exclude` so triggers never write them into `auditstream.changes`.
-- **Nested JSONB and `record_id`:** Nested JSONB path redaction and `record_id` redaction / HMAC pseudonymization are planned for v0.3. In v0.1, `record_id` is never redacted; prefer surrogate primary keys and opaque `log_event()` `target` identifiers when inspected output must exclude PII. See [Configuration reference: Export redaction](../config.md#export-redaction-exportredactionrules).
+- **Nested JSONB and `record_id`:** Nested JSONB path redaction and `record_id` redaction / HMAC pseudonymization are planned for v0.3. Today `record_id` is never redacted; prefer surrogate primary keys and opaque `log_event()` `target` identifiers when inspected output must exclude PII. See [Configuration reference: Export redaction](../config.md#export-redaction-exportredactionrules).
 
 ## Exit codes
 

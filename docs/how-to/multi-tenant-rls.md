@@ -1,6 +1,6 @@
 # Isolate Tenants with Row-Level Security (RLS)
 
-This guide shows how to enforce multi-tenant Row-Level Security (RLS) on `auditstream.changes` on Auditstream v0.1.x, including managed PostgreSQL services (Amazon RDS, Neon, and Supabase).
+This guide shows how to enforce multi-tenant Row-Level Security (RLS) on `auditstream.changes` on Auditstream v0.2.x, including managed PostgreSQL services (Amazon RDS, Neon, and Supabase).
 
 > **Why `--tenant` alone is not tenant isolation:** `auditstream history --tenant` and `auditstream export --tenant` filter self-asserted `actor.tenant` and `actor.onBehalfOf.tenant` metadata. They omit rows where `actor` is `NULL`, `actor_source = 'invalid'`, or `actor_source = 'jwt'`, and do not enforce database-level authorization. Use PostgreSQL RLS whenever application queries read `auditstream.changes` across tenants.
 
@@ -264,7 +264,7 @@ In PostgreSQL 15–19, `jsonb_eq`, `jsonb_contains`, and `jsonb_object_field_tex
 Because RLS wraps `auditstream.changes` in a security barrier, PostgreSQL refuses to push a caller-supplied `WHERE record_id = $1::jsonb` predicate below the RLS barrier — bypassing the built-in partial hash index `changes_lookup_idx` (`USING hash (record_id) WHERE record_id IS NOT NULL`; see [ADR-0008](../decisions/0008-history-lookup-index.md)).
 Marking a custom wrapper function `LEAKPROOF` is unavailable on managed PostgreSQL (RDS, Neon, Supabase) because `CREATE FUNCTION ... LEAKPROOF` requires true `SUPERUSER`.
 
-Choose one of two v0.1.x workarounds depending on per-tenant history volume:
+Choose one of two v0.2.x workarounds depending on per-tenant history volume:
 
 1. **Moderate per-tenant volume — composite tenant + table expression B-tree:**
    Put `table_name` right after the tenant expression in the partial expression index.
@@ -452,12 +452,12 @@ SELECT id, occurred_at, table_name, op, record_id
 ```
 
 At 120 monthly partitions under 64 concurrent clients, constant timestamps avoid `LWLock:LockManager` lock contention and run `26×–28.5×` faster than `now() - interval '90 days'`.
-When detaching and dropping old monthly partitions manually (automated commit-safe `auditstream prune` is planned for v0.2 in [#145](https://github.com/auditstream/auditstream/issues/145)), ensure every unfiltered export cursor **and its saved boundary `anchor` row** have already advanced into a newer partition — dropping a partition still holding a cursor's `anchor` aborts the next `auditstream export` resume with exit code `3`.
+When detaching and dropping old monthly partitions manually (automated commit-safe `auditstream prune` is planned for v0.3 in [#145](https://github.com/auditstream/auditstream/issues/145)), ensure every unfiltered export cursor **and its saved boundary `anchor` row** have already advanced into a newer partition — dropping a partition still holding a cursor's `anchor` aborts the next `auditstream export` resume with exit code `3`.
 See [How capture works: Partition scaling and constant `occurred_at` timestamps](../explanation/how-capture-works.md#partition-scaling-and-constant-occurred_at-timestamps) for full benchmark evidence and PostgreSQL 15–17 fast-path lock details.
 
-## Forward compatibility note for v0.2
+## Forward compatibility note for v0.3
 
-Row-data RLS (`after->>'tenant_id'` and `before->>'tenant_id'`) relies on full row images on `UPDATE` (the only storage mode in v0.1.x).
-It is **incompatible** with the planned v0.2 opt-in per-table `diff` storage mode ([#166](https://github.com/auditstream/auditstream/issues/166)), which stores only changed column keys in `before` and `after` and omits unchanged `tenant_id` keys on `UPDATE`.
+Row-data RLS (`after->>'tenant_id'` and `before->>'tenant_id'`) relies on full row images on `UPDATE` (the only storage mode in v0.2.x).
+It is **incompatible** with the planned v0.3 opt-in per-table `diff` storage mode ([#166](https://github.com/auditstream/auditstream/issues/166)), which stores only changed column keys in `before` and `after` and omits unchanged `tenant_id` keys on `UPDATE`.
 
-Multi-tenant deployments that plan to adopt v0.2 `diff` mode — or eliminate the `jsonb_eq` RLS lookup wall without a `SECURITY DEFINER` wrapper — should migrate to v0.2's planned first-class nullable `tenant_id` and leakproof `record_id_hash` columns ([#167](https://github.com/auditstream/auditstream/issues/167)) when available.
+Multi-tenant deployments that plan to adopt v0.3 `diff` mode — or eliminate the `jsonb_eq` RLS lookup wall without a `SECURITY DEFINER` wrapper — should migrate to v0.3's planned first-class nullable `tenant_id` and leakproof `record_id_hash` columns ([#167](https://github.com/auditstream/auditstream/issues/167)) when available.

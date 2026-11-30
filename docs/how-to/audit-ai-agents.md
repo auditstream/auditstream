@@ -301,7 +301,7 @@ Auditstream enforces an **IDs-only, 512-byte compact UTF-8 JSON** limit on the c
 
 - **Never store prompts or tool I/O in `actor` or `context`:** trailing SQL comments appear in `pg_stat_activity`, server logs, and `pg_stat_statements`. Exceeding 512 UTF-8 bytes fails with `PAYLOAD_TOO_LARGE` instead of truncating.
 - **Correlate with your LLM observability store:** keep prompts, completions, and tool arguments in Langfuse, Braintrust, or OpenTelemetry. Pass the shared correlation ID in `context.requestId` today so responders can join PostgreSQL row diffs (`before`/`after`/`changed`) to the LLM trace.
-- **Planned v0.2 (`#146`):** native `context.traceId` and `context.spanId` fields plus `--trace-id`, `--actor-type`, and `--xact-id` history filters are tracked in [#146](https://github.com/auditstream/auditstream/issues/146).
+- **Planned v0.3 (`#146`):** native `context.traceId` and `context.spanId` fields plus `--trace-id`, `--actor-type`, and `--xact-id` history filters are tracked in [#146](https://github.com/auditstream/auditstream/issues/146).
 - **`onBehalfOf` nesting limit:** `onBehalfOf` nests strictly one level deep (`ai_agent` acting for `user`). In multi-agent chains, record the executing leaf agent in `actor.id` and the originating human in `onBehalfOf`, and track the full call tree via `requestId`.
 
 ## Inspecting AI agent mutations
