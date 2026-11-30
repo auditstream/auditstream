@@ -46,3 +46,6 @@ try {
     Stop-Process -Id $server.Id -Force
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
+
+# The last installer run was refused on purpose and left its exit code behind.
+exit 0
