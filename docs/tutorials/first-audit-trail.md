@@ -8,7 +8,7 @@ No Node.js setup is required.
 
 ## Install the CLI
 
-Install the prebuilt `auditstream` v0.2.2 CLI through your preferred channel:
+Install the prebuilt `auditstream` v0.2.3 CLI through your preferred channel:
 
 ```sh
 # Shell (macOS / Linux)
@@ -21,7 +21,7 @@ brew install auditstream/tap/auditstream
 npm i -g auditstream
 
 # Docker
-docker run --rm ghcr.io/auditstream/auditstream:0.2.2 --help
+docker run --rm ghcr.io/auditstream/auditstream:0.2.3 --help
 ```
 
 On Windows (PowerShell):
