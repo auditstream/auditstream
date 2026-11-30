@@ -55,9 +55,9 @@ v0.1 captures with generated triggers that write to a partitioned `auditstream.c
 
 ## Cost
 
-Measured on 2026-11-24 against PostgreSQL 19.0 and PgBouncer 1.26.1 after adopting the partial hash lookup index ([ADR-0008](../decisions/0008-history-lookup-index.md)), replacing regexes in `resolve_actor()` with string builtins (`#102`), and adding a single-column PK fast path in `capture()` ([full benchmark evidence](https://auditstream.dev/docs/evidence); see also [Evidence](evidence.md)):
+The first line was measured with 0.2.0, the others with 0.1.0 on 2026-11-24 against PostgreSQL 19.0 and PgBouncer 1.26.1 after adopting the partial hash lookup index ([ADR-0008](../decisions/0008-history-lookup-index.md)), replacing regexes in `resolve_actor()` with string builtins (`#102`), and adding a single-column PK fast path in `capture()` ([full benchmark evidence](https://auditstream.dev/docs/evidence); see also [Evidence](evidence.md)):
 
-- **Durable disk (`fsync=on`, 16 clients):** single-row `UPDATE` adds `+3.2%` (`+5.1 µs/row`), single-row `INSERT` measures `−0.2%`, and a 10,000-row bulk `INSERT` completes in `60.5 ms` (`+3.8 µs/row`).
+- **Single-row writes:** with the CPU as the limit (`tmpfs`, 4 clients) capture takes 73 % of the `UPDATE` throughput and 71 % of the `INSERT` throughput; when commits wait for the disk (`fsync=on`, 16 clients, about 6,600 tps) `UPDATE` loses 7 %. With 10,000 rows per statement it adds about 4 µs per row to an `INSERT` and 24 µs per row to an `UPDATE`. 0.2.0, PostgreSQL 19.0, 2026-11-29 ([raw output](../../bench/results/0.2.0/README.md)).
 - **`tmpfs` ceiling:** statement-level bulk `INSERT`/`DELETE` reach `211k–213k rows/s` and excluded-column no-op updates run at `208k tps` (`0` rows written). Single-statement 10,000-row bulk `UPDATE` runs row-by-row at `~15k rows/s` (`665 ms`, `+64.5 µs/row`) by design so primary-key changes are not split.
 - **PgBouncer 1.26.1:** trailing SQL comments run `1.8×–2.4×` faster than `set_config` across `2,407,659` pooled transactions at 8× oversubscription with `0` actor leaks.
 
@@ -76,7 +76,7 @@ v0.1 captures with triggers. Logical replication, which reads the WAL through `p
 | Database setup | Any Postgres the app can migrate, managed free tiers included | `wal_level = logical` and a role with REPLICATION. Neon and RDS need it switched on first; RDS also needs a reboot |
 | Before and after | `OLD` and `NEW` inside the trigger | Full old rows need `REPLICA IDENTITY FULL` on every audited table, which grows the WAL |
 | Actor | Trailing SQL comment per statement, or `set_config` per transaction | Neither reaches the WAL. Each write needs `pg_logical_emit_message(true, 'auditstream', ...)` in an explicit transaction, or a trigger that emits it |
-| Write cost | Synchronous: `+3.2%` (`+5.1 µs/row`) on durable-disk single-row updates; `~15k rows/s` on single-statement bulk `UPDATE` (`211k–213k rows/s` on bulk `INSERT`/`DELETE` over `tmpfs`) | Lower on the write path; the cost moves to WAL volume and a consumer |
+| Write cost | Synchronous: −7 % of single-row `UPDATE` throughput when commits wait for the disk, −73 % when the CPU is the limit; `~15k rows/s` on single-statement bulk `UPDATE` (`211k–213k rows/s` on bulk `INSERT`/`DELETE` over `tmpfs`) | Lower on the write path; the cost moves to WAL volume and a consumer |
 | Operations | Nothing runs between exports; `export` reads on demand | A consumer runs all the time. A stopped consumer's slot keeps WAL and can fill the disk; `max_slot_wal_keep_size` caps it by invalidating the slot |
 | History | In the user's database, queried by the app and the CLI | Wherever the consumer writes it |
 
