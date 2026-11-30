@@ -17,9 +17,11 @@ sequenceDiagram
     PG->>Trg: Fire AFTER trigger (SECURITY DEFINER)
     Trg->>Res: Resolve actor (set_config -> comment -> JWT -> NULL)
     Res-->>Trg: actor, context, actor_source
-    Trg->>Log: Insert immutable history row (db_user = session_user)
+    Trg->>Log: Insert history row (db_user = session_user)
     PG-->>App: Commit succeeds
 ```
+
+Application roles cannot change the rows that the trigger inserts. Superusers, owners of audited tables, and roles that can act as the owner role can; see the [security model](security-model.md).
 
 ## Triggers
 

@@ -25,7 +25,7 @@ Every row in `auditstream.changes` records `xact_id` (`xid8`, default `pg_curren
 ### Consequences
 
 * Good, because concurrent transactions committing out of `id` order never cause rows to be skipped.
-* Good, because `auditstream.changes` stays strictly append-only and immutable.
+* Good, because `auditstream.changes` stays append-only for application roles (see the [security model](../explanation/security-model.md) for who can still change it).
 * Good, because acknowledging the cursor only after `Sink::flush()` guarantees at-least-once delivery, and `event_id` enables downstream deduplication.
 * Bad, because delivery is at-least-once rather than exactly-once, so consumers must handle duplicate `event_id` values if an export retries before acknowledgement.
 * Bad, because rows belonging to transactions at or above `pg_snapshot_xmin(pg_current_snapshot())` wait until the next export window after earlier in-flight transactions finish.
