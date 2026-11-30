@@ -1,0 +1,8 @@
+neon | -M simple | comment | exit=0 tx=12598 failed=0 tps=1357.044302 | audit rows: comment=12598 | 
+neon | -M simple | setcfg | exit=0 tx=3291 failed=0 tps=342.909479 | audit rows: set_config=3291 | 
+neon | -M extended | comment | exit=0 tx=9438 failed=0 tps=1014.626947 | audit rows: comment=9438 | 
+neon | -M extended | setcfg | exit=0 tx=3359 failed=0 tps=350.056531 | audit rows: set_config=3359 | 
+neon | -M prepared | comment | exit=0 tx=12736 failed=0 tps=1368.265354 | audit rows: comment=12736 | 
+neon | -M prepared | setcfg | exit=0 tx=3194 failed=0 tps=332.254598 | audit rows: set_config=3194 | 
+neon | leak test | exit=0 failed=0 | up_plain:none=2729 up_t:set_config=2638 | pass = up_plain all none, up_t all set_config
+Pooler benchmark suite PASSED.

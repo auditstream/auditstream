@@ -21,7 +21,7 @@ Start PostgreSQL and PgBouncer 1.26 in transaction mode (using more clients than
 docker network create auditstream-poolers
 docker run -d --name as-pg --network auditstream-poolers \
   -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=pg -e POSTGRES_DB=postgres \
-  -p 5432:5432 postgres:16-alpine
+  -p 5432:5432 postgres:19-alpine
 
 docker run -d --name as-pgbouncer --network auditstream-poolers \
   -e DB_HOST=as-pg -e DB_PORT=5432 -e DB_USER=app_user -e DB_PASSWORD=app \

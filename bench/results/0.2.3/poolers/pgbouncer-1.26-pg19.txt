@@ -1,0 +1,14 @@
+Tamper denials observed: 3 (expected 3)
+SQL suite T1-T9 PASSED (17/17 rows matched, 3/3 tamper attempts denied).
+pgbouncer-1.26 | -M simple | comment | exit=0 tx=8453 failed=0 tps=1691.608198 | audit rows: comment=8453 | 
+pgbouncer-1.26 | -M simple | setcfg | exit=0 tx=8052 failed=0 tps=1610.997680 | audit rows: set_config=8052 | 
+pgbouncer-1.26 | -M extended | comment | exit=0 tx=3529 failed=0 tps=705.555031 | audit rows: comment=3529 | 
+pgbouncer-1.26 | -M extended | setcfg | exit=0 tx=4875 failed=0 tps=975.431726 | audit rows: set_config=4875 | 
+pgbouncer-1.26 | -M prepared | comment | exit=0 tx=9257 failed=0 tps=1852.023391 | audit rows: comment=9257 | 
+pgbouncer-1.26 | -M prepared | setcfg | exit=0 tx=8835 failed=0 tps=1768.227150 | audit rows: set_config=8835 | 
+pgbouncer-1.26 | leak test | exit=0 failed=0 | up_plain:none=4150 up_t:set_config=4207 | pass = up_plain all none, up_t all set_config
+Pooler benchmark suite PASSED.
+search_path.sh
+client: 15900 results in 159 sessions, 0 errors, 0 times search_path = pg_catalog, pg_temp
+CLI: 25 runs, 0 exited above 1; planted objects that ran: 0
+PASSED
