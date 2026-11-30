@@ -13,7 +13,9 @@ use anyhow::anyhow;
 use auditstream_core::{
     Actor, ActorSource, ActorType, CompiledRedaction, Event, Op, Redaction, diff,
 };
+use auditstream_pg::PgPool;
 use auditstream_pg::reader::{self, HistoryQuery, MAX_LOOKUP_LIMIT, RecordIdFilter};
+use auditstream_pg::verify;
 use clap::{Args as ClapArgs, ValueEnum};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -135,12 +137,7 @@ pub(crate) fn run(args: &Args, config: &Config) -> anyhow::Result<()> {
 
     let mut events = run_async(async {
         let pool = connect_database(db_url).await?;
-
-        let result = reader::lookup(&pool, &config.schema, &query)
-            .await
-            .map_err(|err| anyhow!("failed to query audit history: {err}"))
-            .exit_code(Exit::Database);
-
+        let result = lookup_events(&pool, config, &query).await;
         pool.close().await;
         result
     })?;
@@ -160,6 +157,84 @@ pub(crate) fn run(args: &Args, config: &Config) -> anyhow::Result<()> {
     }
 
     write_output(args, &events)
+}
+
+/// Looks up the events of `query`. A `--record-id` that names the whole current key of the table
+/// uses the equality the lookup index supports; when nothing matches, the original filter also
+/// finds rows recorded under another key.
+async fn lookup_events(
+    pool: &PgPool,
+    config: &Config,
+    query: &HistoryQuery,
+) -> anyhow::Result<Vec<Event>> {
+    let lookup = async |query: &HistoryQuery| {
+        reader::lookup(pool, &config.schema, query)
+            .await
+            .map_err(|err| anyhow!("failed to query audit history: {err}"))
+            .exit_code(Exit::Database)
+    };
+
+    if let Some(record_id) = current_key_record_id(pool, &config.schema, query).await? {
+        let mut by_key = query.clone();
+        by_key.record_id_filter = Some(RecordIdFilter::Exact(record_id.clone()));
+        let events = lookup(&by_key).await?;
+        if !events.is_empty() {
+            if matches!(query.record_id_filter, Some(RecordIdFilter::Scalar(_))) {
+                logging::emit_note(
+                    config.log_format,
+                    config.quiet,
+                    &format!(
+                        "note: matched record_id {}; pass a JSON object for rows recorded under another key",
+                        sanitize_terminal(&record_id)
+                    ),
+                );
+            }
+            return Ok(events);
+        }
+    }
+    lookup(query).await
+}
+
+/// The complete `record_id` that a `--record-id` value stands for under the key the installed
+/// triggers of the table record, if it does.
+async fn current_key_record_id(
+    pool: &PgPool,
+    audit_schema: &str,
+    query: &HistoryQuery,
+) -> anyhow::Result<Option<String>> {
+    let (Some(filter), Some(schema), Some(table)) =
+        (&query.record_id_filter, &query.schema_name, &query.table)
+    else {
+        return Ok(None);
+    };
+    let captures = verify::installed_captures(pool, audit_schema)
+        .await
+        .map_err(|err| anyhow!("failed to inspect installed auditstream triggers: {err}"))
+        .exit_code(Exit::Database)?;
+    Ok(captures
+        .iter()
+        .find(|capture| capture.schema == *schema && capture.table == *table)
+        .and_then(|capture| complete_record_id(filter, &capture.primary_key)))
+}
+
+fn complete_record_id(filter: &RecordIdFilter, primary_key: &[String]) -> Option<String> {
+    match filter {
+        RecordIdFilter::Exact(_) => None,
+        RecordIdFilter::Scalar(scalar) => {
+            let [column] = primary_key else { return None };
+            let value: Value = serde_json::from_str(scalar).ok()?;
+            let mut object = serde_json::Map::new();
+            object.insert(column.clone(), value);
+            serde_json::to_string(&object).ok()
+        }
+        RecordIdFilter::Contains(object) => {
+            let keys: serde_json::Map<String, Value> = serde_json::from_str(object).ok()?;
+            let complete = !primary_key.is_empty()
+                && keys.len() == primary_key.len()
+                && primary_key.iter().all(|column| keys.contains_key(column));
+            complete.then(|| object.clone())
+        }
+    }
 }
 
 fn write_output(args: &Args, events: &[Event]) -> anyhow::Result<()> {
@@ -820,10 +895,10 @@ mod tests {
     use serde_json::value::RawValue;
 
     use super::{
-        Args, DEFAULT_LIMIT, OutputFormat, RedactionArgs, RedactionPlan, build_query, format_actor,
-        format_redaction_notice, format_utc_rfc3339, parse_record_id_filter, parse_time_flag,
-        prepare_events, render_diff_lines, render_table_lines, resolve_redaction_plan,
-        should_use_color_with,
+        Args, DEFAULT_LIMIT, OutputFormat, RedactionArgs, RedactionPlan, build_query,
+        complete_record_id, format_actor, format_redaction_notice, format_utc_rfc3339,
+        parse_record_id_filter, parse_time_flag, prepare_events, render_diff_lines,
+        render_table_lines, resolve_redaction_plan, should_use_color_with,
     };
     use crate::commands::common::sanitize_terminal;
     use crate::exit::{Exit, exit_code_for};
@@ -851,6 +926,49 @@ mod tests {
 
     fn event_from_json(raw: &str) -> Event {
         serde_json::from_str(raw).expect("valid test event JSON")
+    }
+
+    #[test]
+    fn a_record_id_is_complete_only_for_the_whole_current_key() {
+        let key = |columns: &[&str]| columns.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let scalar = |json: &str| RecordIdFilter::Scalar(json.to_owned());
+        let object = |json: &str| RecordIdFilter::Contains(json.to_owned());
+
+        assert_eq!(
+            complete_record_id(&scalar("1"), &key(&["id"])).as_deref(),
+            Some(r#"{"id":1}"#)
+        );
+        assert_eq!(
+            complete_record_id(&scalar(r#""a\"b""#), &key(&["we\"ird"])).as_deref(),
+            Some(r#"{"we\"ird":"a\"b"}"#)
+        );
+        let big = "12345678901234567890123";
+        assert_eq!(
+            complete_record_id(&scalar(big), &key(&["id"])),
+            Some(format!(r#"{{"id":{big}}}"#))
+        );
+        assert_eq!(complete_record_id(&scalar("1"), &key(&["a", "b"])), None);
+        assert_eq!(complete_record_id(&scalar("1"), &[]), None);
+
+        let both = r#"{"b":2,"a":1}"#;
+        assert_eq!(
+            complete_record_id(&object(both), &key(&["a", "b"])).as_deref(),
+            Some(both)
+        );
+        assert_eq!(
+            complete_record_id(&object(r#"{"a":1}"#), &key(&["a", "b"])),
+            None
+        );
+        assert_eq!(complete_record_id(&object(both), &key(&["a"])), None);
+        assert_eq!(
+            complete_record_id(&object(r#"{"c":1}"#), &key(&["a"])),
+            None
+        );
+        assert_eq!(complete_record_id(&object(both), &[]), None);
+        assert_eq!(
+            complete_record_id(&RecordIdFilter::Exact(both.to_owned()), &key(&["a", "b"])),
+            None
+        );
     }
 
     #[test]

@@ -38,4 +38,4 @@ Upgrade from 0.1.0 because of these. Pull requests carry the details.
 - A publication that names the history (`FOR TABLE` or `FOR TABLES IN SCHEMA`) stops every migration until it is dropped.
 - `verify` of 0.2.0 requires two future monthly partitions, not three ([#208](https://github.com/auditstream/auditstream/issues/208)), and does not report a missing partition of the current month until a write lands in the default partition ([#216](https://github.com/auditstream/auditstream/issues/216)). Later releases fix both.
 - JSON Lines output keeps U+0085, U+2028 and U+2029 inside strings, which some readers treat as line breaks ([#229](https://github.com/auditstream/auditstream/issues/229)).
-- `history` scans a month's partition instead of using the lookup index ([#206](https://github.com/auditstream/auditstream/issues/206)).
+- `history --record-id` of 0.2.0 scans a month's partition instead of using the lookup index ([#206](https://github.com/auditstream/auditstream/issues/206)). Later releases use it for a whole key.
