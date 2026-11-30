@@ -1,17 +1,17 @@
 ---
 name: auditstream
-description: Configure and operate Auditstream (transactional PostgreSQL audit trail engine, CLI, and TypeScript adapters for Prisma, Drizzle, Express, Hono, Next.js, and AI agents) without breaking capture triggers, connection poolers, RLS, or privacy boundaries.
+description: Configure and operate Auditstream (open-source database audit trail engine, CLI, and TypeScript adapters for Prisma, Drizzle, Express, Hono, Next.js, and AI agents) without breaking capture triggers, connection poolers, RLS, or privacy boundaries.
 ---
 
 # Auditstream Agent Skill
 
-Auditstream is a transactional PostgreSQL audit trail — built for humans and AI agents. Database triggers capture row changes into `auditstream.changes` inside PostgreSQL; application code supplies only who acted.
+Auditstream is an open-source database audit trail engine, built for humans and AI agents. Database triggers capture row changes into `auditstream.changes` inside PostgreSQL; application code supplies only who acted.
 
 ## Authoritative references
 
 - **Exact CLI flags:** run `auditstream --help` or `auditstream <cmd> --help` (`init`, `status`, `verify`, `history`, `export`). Do not memorize flags from stale examples.
 - **Documentation & exit codes:** `https://auditstream.dev/docs` (CLI exit codes at `https://auditstream.dev/docs/cli/`; LLM index: `https://auditstream.dev/llms.txt`).
-- **Supported versions:** Engine CLI `0.2.x`, Spec `0.2.0`, TypeScript SDK `@auditstream/*` `0.3.x`, PostgreSQL `15`–`19`, Node.js `22.12+`, `@prisma/client` `7.1+` (`7.x`; Prisma 6 is unsupported), Drizzle `0.45` and `1.x`.
+- **Supported versions:** Engine CLI `0.2.x`, Spec `0.2.0`, TypeScript SDK `@auditstream/*` `0.4.x`, PostgreSQL `15`–`19`, Node.js `22.12+`, `@prisma/client` `7.1+` (`7.x`; Prisma 6 is unsupported), Drizzle `0.45` and `1.x`.
 
 ## 1. Before generating migrations (`auditstream init`)
 

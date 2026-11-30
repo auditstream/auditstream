@@ -8,7 +8,7 @@ The auditstream organization holds one repository per deliverable, and the engin
 | [`auditstream/auditstream-js`](https://github.com/auditstream/auditstream-js) | TypeScript adapters | npm `@auditstream/node`, `@auditstream/prisma`, `@auditstream/drizzle` | Live, public |
 | [`auditstream/site`](https://github.com/auditstream/site) | Documentation and marketing site (`auditstream.dev`) | `https://auditstream.dev` | Live, public |
 | [`auditstream/homebrew-tap`](https://github.com/auditstream/homebrew-tap) | Homebrew formula written by the release pipeline | Homebrew tap `auditstream/tap` | Live, public |
-| [`auditstream/.github`](https://github.com/auditstream/.github) | Organization profile, reusable workflows, and shared community files | None | Live, public |
+| [`auditstream/.github`](https://github.com/auditstream/.github) | Organization profile and reusable workflows; each repository ships its own community files | None | Live, public |
 | `auditstream-python`, `-go`, `-ruby` | Language adapters | PyPI `auditstream`, Go module | Planned (when users ask) |
 
 Ownership rules:

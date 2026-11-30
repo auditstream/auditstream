@@ -2,7 +2,7 @@
 
 *(Informative)* Tracks which specification features each implementation currently supports and verifies against conformance tests.
 
-The adapter columns describe the `main` branch of `auditstream-js`; releases after 0.3.0 target specification `0.2.0`.
+The adapter columns describe the `main` branch of `auditstream-js`; release 0.4.0 and later target specification `0.2.0`.
 
 Each implementation column header declares the specification version it targets (see [spec/README.md](README.md#declaring-a-spec-version)).
 

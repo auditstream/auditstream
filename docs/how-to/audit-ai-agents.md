@@ -1,6 +1,6 @@
 # Audit AI Agent Mutations
 
-Auditstream is a **transactional PostgreSQL audit trail — built for humans and AI agents**.
+Auditstream is an **open-source database audit trail engine, built for humans and AI agents**.
 PostgreSQL triggers capture every database mutation automatically.
 Your TypeScript app attributes *which* agent acted and *which* user it represented via `actor.type = "ai_agent"` and `onBehalfOf` — already shipped in `spec v0.1.0` and `@auditstream/node`.
 
