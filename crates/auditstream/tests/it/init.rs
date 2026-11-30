@@ -738,3 +738,85 @@ async fn app_and_reader_roles_receive_only_their_privileges_from_the_migration()
         .success()
         .stdout(predicate::str::contains("ok: no findings"));
 }
+
+/// `init --app-role` grants what `capture.app_roles` grants, adds to the configured roles instead
+/// of revoking them, and is written to `auditstream.toml` (#205).
+#[tokio::test]
+async fn app_role_flag_adds_to_the_configured_roles() {
+    let mut db = TestDb::new().await.expect("create TestDb");
+    create_fixture_tables(&db).await;
+    let suffix = db.database_name().replace("auditstream_test_", "");
+    let configured = format!("init_cfg_{suffix}");
+    let flag = format!("init_flag_{suffix}");
+    let owner = format!("init_owner_{suffix}");
+    for role in [&configured, &flag, &owner] {
+        db.track_role(role);
+        db.execute_batch(&format!("CREATE ROLE \"{role}\" NOLOGIN"))
+            .await
+            .expect("create role");
+    }
+    let dir = tempdir().expect("tempdir");
+    let config = dir.path().join("auditstream.toml");
+    fs::write(
+        &config,
+        format!("[capture]\n# kept\napp_roles = [\"{configured}\"] # kept too\n"),
+    )
+    .expect("write auditstream.toml");
+    let run = |args: &[&str]| {
+        auditstream_cmd()
+            .current_dir(dir.path())
+            .env("AUDITSTREAM_DATABASE_URL", db.url())
+            .args(args)
+            .assert()
+    };
+
+    let first = run(&["init", "--migrations", "sql", "--table", "public.invoice"]).success();
+    let path = |assert: &assert_cmd::assert::Assert| {
+        dir.path()
+            .join(String::from_utf8_lossy(&assert.get_output().stdout).trim())
+    };
+    apply_generated_migration(&db, "sql", &path(&first)).await;
+    assert!(
+        fs::read_to_string(&config)
+            .expect("read config")
+            .contains(&format!("app_roles = [\"{configured}\"] # kept too")),
+        "an unchanged list keeps its formatting"
+    );
+
+    let second = run(&["init", "--app-role", &flag, "--app-role", &configured]).success();
+    let migration = path(&second);
+    let sql = fs::read_to_string(&migration).expect("read migration");
+    assert!(
+        sql.contains(&format!("\"app_roles\":[\"{configured}\",\"{flag}\"]")),
+        "the manifest records both roles"
+    );
+    apply_generated_migration(&db, "sql", &migration).await;
+    for role in [&configured, &flag] {
+        assert_eq!(history_privileges(&db, role).await, "true,true,true");
+        let writes = db
+            .query_scalar_string(&format!(
+                "SELECT pg_catalog.has_table_privilege('{role}', 'auditstream.changes', 'INSERT, UPDATE, DELETE, TRUNCATE')::text"
+            ))
+            .await
+            .expect("write privileges");
+        assert_eq!(writes, "false");
+    }
+    let written = fs::read_to_string(&config).expect("read config");
+    assert!(
+        written.contains(&format!("app_roles = [\"{configured}\", \"{flag}\"]")),
+        "{written}"
+    );
+    run(&["verify", "--fail-on", "warning"]).success();
+
+    // `verify --app-role` checks that role and still accepts the grants of the configured ones.
+    db.execute_batch(&format!("ALTER TABLE public.invoice OWNER TO \"{owner}\""))
+        .await
+        .expect("role that owns the audited table");
+    run(&["verify"]).success();
+    run(&["verify", "--app-role", &owner])
+        .code(1)
+        .stdout(predicate::str::contains(
+            "owns, or is a member of the owner of, public.invoice",
+        ))
+        .stdout(predicate::str::contains(format!("{configured} (USAGE)")).not());
+}

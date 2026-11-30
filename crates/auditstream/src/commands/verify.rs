@@ -62,7 +62,7 @@ pub(crate) struct Args {
     #[arg(long, value_enum, default_value_t = FailOn::Error)]
     pub(crate) fail_on: FailOn,
 
-    /// Application PostgreSQL role checked for RLS bypasses when RLS is enabled on `changes` (repeatable).
+    /// Application PostgreSQL role to check instead of those in `capture.app_roles` (repeatable).
     #[arg(long, value_name = "ROLE")]
     pub(crate) app_role: Vec<String>,
 }
@@ -244,6 +244,7 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
     let unmatched_excludes = unmatched_configured_excludes(&excludes_by_table, &specs);
     let mut verify_options = VerifyOptions::new(&config.schema, specs)
         .with_app_roles(config.capture.app_roles.clone())
+        .with_unchecked_app_roles(config.capture.unchecked_app_roles.clone())
         .with_reader_roles(config.capture.reader_roles.clone());
     verify_options
         .owner_role

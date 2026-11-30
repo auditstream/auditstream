@@ -141,6 +141,7 @@ Each database has its own owner role.
   `forced_rls` catches `FORCE ROW LEVEL SECURITY`, which breaks owner role trigger writes and partition maintenance.
   `rls_hides_default_partition` and `rls_bypassed_by_app_role` are `warning` findings.
   Pass `--app-role` (or configure `capture.app_roles`) to check application roles for RLS bypasses.
+  The same roles must not be superusers, have `CREATEROLE`, own audited tables or belong to the owner role; each of these is an `unsafe_privileges` error.
 
 Use `--fail-on error` (default) for errors, or `--fail-on warning` in CI to fail on RLS and partitioned-table warnings too.
 
