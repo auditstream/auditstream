@@ -50,7 +50,7 @@ Readers MUST ignore unknown fields in exported JSON objects so additive fields r
 
 JSON Lines (`jsonl`) sinks MUST follow these rules:
 
-- **One record per line:** each exported record MUST be serialized as a single compact JSON object with no unescaped embedded newlines.
+- **One record per line:** each exported record MUST be serialized as a single compact JSON object with no unescaped embedded newlines. Inside strings, `U+0085`, `U+2028` and `U+2029` SHOULD be written as `\u0085`, `\u2028` and `\u2029`, because some readers split lines on them.
 - **Line endings and charset:** lines MUST be terminated with `\n` (LF) and encoded as UTF-8 without a byte-order mark (BOM).
 - **Key order:** object keys MUST be written in the exact 15-field order listed in [Exported fields](#exported-fields).
 - **Absent values:** nullable fields whose SQL value is `NULL` MUST be emitted as explicit JSON `null` (never omitted).
