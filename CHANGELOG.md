@@ -3,6 +3,13 @@
 All notable changes to Auditstream are documented in this file.
 
 
+## [0.2.3] - 2026-11-30
+
+### Bug Fixes
+- **(cli)** check the archive in the npm and PowerShell installers ([#264](https://github.com/auditstream/auditstream/pull/264))
+
+
+
 ## [0.2.2] - 2026-11-30
 
 ### Features
