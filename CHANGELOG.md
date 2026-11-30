@@ -3,6 +3,15 @@
 All notable changes to Auditstream are documented in this file.
 
 
+## [0.2.1] - 2026-11-30
+
+### Bug Fixes
+- **(cli)** report a missing current month and require three future partitions ([#252](https://github.com/auditstream/auditstream/pull/252))
+- **(export)** escape Unicode line breaks in JSON output ([#253](https://github.com/auditstream/auditstream/pull/253))
+- **(cli)** use the lookup index for history by record id ([#255](https://github.com/auditstream/auditstream/pull/255))
+
+
+
 ## [0.2.0] - 2026-11-30
 
 ### Breaking Changes
