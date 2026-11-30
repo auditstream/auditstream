@@ -63,6 +63,46 @@ pub(crate) fn compact_json(raw: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Length and JSON escape of the line separator that starts at `rest`, if any: `U+0085`, `U+2028`
+/// or `U+2029` in UTF-8.
+fn line_separator(rest: &[u8]) -> Option<(usize, &'static [u8; 6])> {
+    match rest {
+        [0xC2, 0x85, ..] => Some((2, b"\\u0085")),
+        [0xE2, 0x80, 0xA8, ..] => Some((3, b"\\u2028")),
+        [0xE2, 0x80, 0xA9, ..] => Some((3, b"\\u2029")),
+        _ => None,
+    }
+}
+
+/// Escapes `U+0085`, `U+2028` and `U+2029` in a JSON text, so readers that split on Unicode line
+/// breaks keep one record per line. In valid JSON these characters only occur inside string
+/// literals, and the parsed values stay the same.
+pub fn escape_line_separators(buf: &mut Vec<u8>) {
+    let is_lead = |b: &u8| matches!(b, 0xC2 | 0xE2);
+    let Some(first) = buf
+        .iter()
+        .enumerate()
+        .position(|(at, b)| is_lead(b) && line_separator(&buf[at..]).is_some())
+    else {
+        return;
+    };
+
+    let tail = buf.split_off(first);
+    buf.reserve(tail.len() + 16);
+    let mut rest = tail.as_slice();
+    while let Some(&byte) = rest.first() {
+        let (read, escape) = match line_separator(rest) {
+            Some((read, escape)) => (read, Some(escape)),
+            None => (1, None),
+        };
+        match escape {
+            Some(escape) => buf.extend_from_slice(escape),
+            None => buf.push(byte),
+        }
+        rest = &rest[read..];
+    }
+}
+
 pub(crate) fn open_append_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
@@ -373,6 +413,37 @@ mod tests {
         for ws in [" ", "\t", "\n", "\r"] {
             let input = format!("{{\"id\":{ws}1}}");
             assert_eq!(super::compact_json(&input).as_ref(), r#"{"id":1}"#);
+        }
+    }
+
+    #[test]
+    fn escape_line_separators_changes_only_the_three_characters() {
+        let escape = |text: &str| {
+            let mut buf = text.as_bytes().to_vec();
+            super::escape_line_separators(&mut buf);
+            String::from_utf8(buf).expect("valid UTF-8")
+        };
+
+        assert_eq!(escape(""), "");
+        assert_eq!(escape(r#"{"a":"b"}"#), r#"{"a":"b"}"#);
+        assert_eq!(
+            escape("{\"a\u{85}\":\"\u{2028}x\u{2029}\u{2029}\",\"b\":1}"),
+            r#"{"a\u0085":"\u2028x\u2029\u2029","b":1}"#
+        );
+        // Characters that share their leading bytes, and an escape that is already there.
+        for text in [
+            "\u{80}\u{84}\u{86}\u{a0}\u{2027}\u{202a}\u{2030}é•",
+            r#""\u2028""#,
+        ] {
+            assert_eq!(escape(text), text);
+        }
+        for ch in '\u{0}'..=char::MAX {
+            let escaped = escape(&ch.to_string());
+            if matches!(ch, '\u{85}' | '\u{2028}' | '\u{2029}') {
+                assert_eq!(escaped, format!("\\u{:04x}", u32::from(ch)));
+            } else {
+                assert_eq!(escaped, ch.to_string());
+            }
         }
     }
 

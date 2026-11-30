@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- JSON Lines: `U+0085`, `U+2028` and `U+2029` inside strings SHOULD be escaped ([#229](https://github.com/auditstream/auditstream/issues/229)). Parsed values do not change.
+
 ### Changed
 
 - The `spec` field of every conformance fixture, the fixture schema and the `$id` and description of every JSON schema name the version of the specification they belong to. The files released with 0.2.0 still name 0.1.0.

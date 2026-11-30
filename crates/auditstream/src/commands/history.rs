@@ -263,11 +263,12 @@ fn write_lines<W: io::Write>(out: &mut W, lines: &[String]) -> anyhow::Result<()
 
 fn write_json_lines<W: io::Write>(out: &mut W, events: &[Event]) -> anyhow::Result<()> {
     for event in events {
-        let mut line = serde_json::to_string(event)
+        let mut line = serde_json::to_vec(event)
             .map_err(|err| anyhow!("failed to serialize event JSON: {err}"))
             .exit_code(Exit::Internal)?;
-        line.push('\n');
-        if !write_stdout(out, line.as_bytes())? {
+        auditstream_export::escape_line_separators(&mut line);
+        line.push(b'\n');
+        if !write_stdout(out, &line)? {
             break;
         }
     }

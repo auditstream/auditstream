@@ -13,7 +13,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter, Stdout};
 /// `raw_value` and `arbitrary_precision`) and strips insignificant ASCII whitespace outside
 /// JSON string literals in place, so JSON columns (`record_id`, `before`, `after`, `actor`,
 /// `context`) always emit on a single line without rounding numeric values or reordering
-/// object keys.
+/// object keys. `U+0085`, `U+2028` and `U+2029` inside strings are escaped, so the output has one
+/// record per line also for readers that split on Unicode line breaks.
 #[derive(Debug)]
 pub struct JsonLinesSink<W> {
     writer: BufWriter<W>,
@@ -51,6 +52,7 @@ impl<W: AsyncWrite + Unpin + Send> Sink for JsonLinesSink<W> {
             self.line_buf.clear();
             serde_json::to_writer(&mut self.line_buf, event)?;
             crate::compact_json_bytes_in_place(&mut self.line_buf);
+            crate::escape_line_separators(&mut self.line_buf);
             self.line_buf.push(b'\n');
             self.writer.write_all(&self.line_buf).await?;
         }
