@@ -7,5 +7,6 @@ expression: "String::from_utf8_lossy(&json_out.stdout).into_owned()"
   "schema": "auditstream",
   "months_covered_ahead": 3,
   "created_partitions": [],
+  "blocked_partitions": [],
   "findings": []
 }

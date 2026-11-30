@@ -17,7 +17,7 @@ auditstream [GLOBAL OPTIONS] verify [--format text|json] [--fix] [--fail-on erro
 | Flag | Values | Default | Description |
 | --- | --- | --- | --- |
 | `--format` | `text`, `json` | `text` | Output format written to stdout |
-| `--fix` | — | off | Create missing monthly partitions 3 months ahead before verifying |
+| `--fix` | — | off | Create missing monthly partitions 4 months ahead before verifying, one more than the check needs, so that it still passes after the month ends. Months that cannot be created because `changes_default` holds their rows are named on stderr and in `blocked_partitions` |
 | `--fail-on` | `error`, `warning` | `error` | Minimum finding severity that causes exit code `1` (`warning` fails on advisory warnings too) |
 | `--app-role` | PostgreSQL role name | `capture.app_roles` | Repeatable application role checked for RLS bypasses (`SUPERUSER`, `BYPASSRLS`, or owner role membership) when RLS is enabled on `<schema>.changes` |
 
@@ -42,7 +42,7 @@ The connecting PostgreSQL role needs read access to system catalogs plus `USAGE`
 | `late_trigger` | `error` | A `BEFORE UPDATE ... FOR EACH ROW` trigger on an audited partitioned table or one of its partitions has a name that sorts after `zz_auditstream_move_begin`: PostgreSQL fires it later, so a partition key it changes is not seen and a row it moves to another partition is not recorded at all; rename the trigger so that its name sorts before `zz_auditstream_move_begin` |
 | `default_partition_rows` | `error` | `changes_default` holds rows, blocking monthly partition attachment |
 | `invalid_exclusion` | `error` | A primary key column, non-existent (renamed/dropped) column, or unverified table is listed in `capture.exclude` or on an installed trigger |
-| `insufficient_partitions` | `error` | Fewer than 2 contiguous monthly partitions exist ahead of the current UTC month |
+| `insufficient_partitions` | `error` | The partition of the current UTC month is missing, or fewer than 3 contiguous monthly partitions exist ahead of it |
 | `unsafe_privileges` | `error` (`warning` for an `ADMIN OPTION` chain ending at a `CREATEROLE` role) | Privileges other than the generated ones exist on the audit schema, `changes` (including column privileges), child partitions, `changes_id_seq`, or helper functions (the generated ones are the owner role's, `USAGE`, `SELECT` and `EXECUTE` on `log_event()` for `capture.app_roles`, and `USAGE` and `SELECT` for `capture.reader_roles`, `auditstream_exporter` and `auditstream_verify`); the owner role has unsafe attributes, `INHERIT`/`SET` members, `ADMIN` holders other than superusers and `capture.migrator_roles`, roles that reach it through memberships in its members (PostgreSQL 16+), roles granted to it, or objects in another database; default privileges in the audit schema or for the owner role; large objects owned by the owner role (`error`) or by v0.1's `auditstream_owner` (`warning`); or `session_replication_role` is overridden to `replica` or granted to `PUBLIC`/non-superusers |
 | `invalid_ownership` | `error` | Audit schema, `changes`, a child partition, `changes_id_seq`, or a helper function is not owned by the database's owner role (for example a v0.1 installation still owned by `auditstream_owner`) |
 | `tampered_history` | `error` | Unexpected trigger (including internal RI triggers), rewrite rule, child-partition Row-Level Security policy, unexpected helper function overload, or any other object in the audit schema that Auditstream does not create; or a column, constraint, publication membership, changed column type, or index using objects outside `pg_catalog` on the history tables. Migrations stop until these are removed |
@@ -70,6 +70,7 @@ With `--fix`, partition creation results are reported on stderr.
   "schema": "auditstream",
   "months_covered_ahead": 3,
   "created_partitions": [],
+  "blocked_partitions": [],
   "findings": [
     {
       "severity": "error",

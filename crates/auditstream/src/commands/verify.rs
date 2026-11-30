@@ -1,7 +1,7 @@
 //! `auditstream verify` command implementation.
 //!
-//! Runs D7's read-only drift detection and partition coverage checks (`>= 2` months covered ahead),
-//! formats findings as one line per finding (text) or structured JSON, optionally creates 3 months
+//! Runs D7's read-only drift detection and partition coverage checks (the current month and `>= 3` months ahead),
+//! formats findings as one line per finding (text) or structured JSON, optionally creates 4 months
 //! of future partitions via `--fix` (D8 `ensure_ahead`), and exits `1` when findings meet or exceed
 //! the configured `--fail-on` severity threshold (default: `error`).
 
@@ -11,7 +11,9 @@ use std::io;
 
 use anyhow::anyhow;
 use auditstream_pg::introspect::{self, IntrospectOptions, TableInfo};
-use auditstream_pg::partitions::{self, DEFAULT_MONTHS_AHEAD};
+use auditstream_pg::partitions::{
+    self, FIX_MONTHS_AHEAD, HistoryTableStats, MIN_MONTHS_AHEAD, SkipReason,
+};
 use auditstream_pg::verify::{self, Finding, FindingKind, Severity, VerifyOptions};
 use clap::{Args as ClapArgs, ValueEnum};
 use serde::Serialize;
@@ -24,9 +26,6 @@ use crate::commands::common::{
 use crate::config::Config;
 use crate::exit::{Exit, ExitCodeExt, write_stdout};
 use crate::logging;
-
-/// Minimum future monthly partitions required ahead of the current UTC month.
-const MIN_MONTHS_COVERED_AHEAD: u32 = 2;
 
 /// Output format for `auditstream verify`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -55,7 +54,7 @@ pub(crate) struct Args {
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub(crate) format: OutputFormat,
 
-    /// Create missing monthly partitions 3 months ahead before verifying.
+    /// Create missing monthly partitions 4 months ahead before verifying.
     #[arg(long)]
     pub(crate) fix: bool,
 
@@ -74,6 +73,7 @@ struct VerifyJsonReport {
     schema: String,
     months_covered_ahead: u32,
     created_partitions: Vec<String>,
+    blocked_partitions: Vec<String>,
     findings: Vec<VerifyFinding>,
 }
 
@@ -93,15 +93,22 @@ pub(crate) fn run(args: &Args, config: &Config) -> anyhow::Result<()> {
     run_command_async(run_async(args, config))
 }
 
+/// Partitions that `--fix` created, and those it could not create.
+#[derive(Debug, Default)]
+struct FixedPartitions {
+    created: Vec<String>,
+    blocked: Vec<String>,
+}
+
 async fn ensure_partitions_if_requested(
     pool: &auditstream_pg::PgPool,
     config: &Config,
     fix: bool,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<FixedPartitions> {
     if !fix {
-        return Ok(Vec::new());
+        return Ok(FixedPartitions::default());
     }
-    let ensure = partitions::ensure_ahead(pool, &config.schema, DEFAULT_MONTHS_AHEAD)
+    let ensure = partitions::ensure_ahead(pool, &config.schema, FIX_MONTHS_AHEAD)
         .await
         .map_err(|err| anyhow!("failed to ensure future partitions: {err}"))
         .exit_code(Exit::Database)?;
@@ -112,12 +119,29 @@ async fn ensure_partitions_if_requested(
         .map(|ym| ym.partition_name())
         .collect();
 
+    let mut blocked = Vec::new();
+    for skipped in &ensure.skipped {
+        if let SkipReason::DefaultPartitionConflict { row_count } = skipped.reason {
+            let name = skipped.month.partition_name();
+            logging::emit_note(
+                config.log_format,
+                config.quiet,
+                &format!(
+                    "fix: could not create {name}: changes_default holds {row_count} row(s) of that month"
+                ),
+            );
+            blocked.push(name);
+        }
+    }
+
     if created_partitions.is_empty() {
-        logging::emit_note(
-            config.log_format,
-            config.quiet,
-            &format!("fix: partitions already covered {DEFAULT_MONTHS_AHEAD} months ahead"),
-        );
+        if blocked.is_empty() {
+            logging::emit_note(
+                config.log_format,
+                config.quiet,
+                &format!("fix: partitions already covered {FIX_MONTHS_AHEAD} months ahead"),
+            );
+        }
     } else {
         logging::emit_note(
             config.log_format,
@@ -129,7 +153,10 @@ async fn ensure_partitions_if_requested(
             ),
         );
     }
-    Ok(created_partitions)
+    Ok(FixedPartitions {
+        created: created_partitions,
+        blocked,
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -141,8 +168,8 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
 
     let pool = connect_database(db_url).await?;
 
-    // Optional --fix step runs D8's ensure_ahead(3) before reading verification state.
-    let created_partitions = ensure_partitions_if_requested(&pool, config, args.fix).await?;
+    // Optional --fix step runs D8's ensure_ahead() before reading verification state.
+    let fixed = ensure_partitions_if_requested(&pool, config, args.fix).await?;
 
     let introspect_opts = IntrospectOptions::with_audit_schema(&config.schema);
     let all_user_schemas: BTreeSet<String> = introspect::user_schemas(&pool, &introspect_opts)
@@ -239,8 +266,7 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
     append_cli_findings(
         &mut findings,
         &config.schema,
-        history_stats.exists,
-        history_stats.months_covered_ahead,
+        &history_stats,
         &unmatched_excludes,
     );
 
@@ -250,7 +276,8 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
         ok,
         schema: config.schema.clone(),
         months_covered_ahead: history_stats.months_covered_ahead,
-        created_partitions,
+        created_partitions: fixed.created,
+        blocked_partitions: fixed.blocked,
         findings,
     };
 
@@ -281,8 +308,7 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
 fn append_cli_findings(
     findings: &mut Vec<VerifyFinding>,
     schema: &str,
-    history_exists: bool,
-    months_covered_ahead: u32,
+    history: &HistoryTableStats,
     unmatched_excludes: &[(String, String, Vec<String>)],
 ) {
     for (tbl_schema, tbl_name, cols) in unmatched_excludes {
@@ -301,17 +327,36 @@ fn append_cli_findings(
         });
     }
 
-    if history_exists && months_covered_ahead < MIN_MONTHS_COVERED_AHEAD {
+    if history.exists
+        && !history.current_month_covered
+        && let Some(month) = history.current_month
+    {
+        findings.push(VerifyFinding {
+            severity: "error",
+            kind: "insufficient_partitions",
+            table: None,
+            object: format!("{schema}.{}", month.partition_name()),
+            detail: format!(
+                "the partition of the current month ({month}) is missing; new events land in `{schema}.changes_default`"
+            ),
+            hint: "Run `auditstream verify --fix` to create it. It cannot be created while changes_default holds rows of that month."
+                .to_owned(),
+        });
+    }
+
+    let months_covered_ahead = history.months_covered_ahead;
+    if history.exists && months_covered_ahead < MIN_MONTHS_AHEAD {
         findings.push(VerifyFinding {
             severity: "error",
             kind: "insufficient_partitions",
             table: None,
             object: format!("{schema}.changes"),
             detail: format!(
-                "only {months_covered_ahead} month(s) covered ahead (minimum required: {MIN_MONTHS_COVERED_AHEAD})"
+                "only {months_covered_ahead} month(s) covered ahead (minimum required: {MIN_MONTHS_AHEAD})"
             ),
-            hint: "Run `auditstream verify --fix` to create 3 months of future partitions."
-                .to_owned(),
+            hint: format!(
+                "Run `auditstream verify --fix` to create {FIX_MONTHS_AHEAD} months of future partitions."
+            ),
         });
     }
 
@@ -500,12 +545,26 @@ fn render_text(report: &VerifyJsonReport) -> String {
 
 #[cfg(test)]
 mod tests {
+    use auditstream_pg::partitions::{HistoryTableStats, YearMonth};
     use auditstream_pg::verify::{Finding, FindingKind, Severity};
 
     use super::{
         FailOn, VerifyFinding, VerifyJsonReport, append_cli_findings, convert_finding,
         failing_findings_count, render_text,
     };
+
+    fn history(current_month_covered: bool, months_covered_ahead: u32) -> HistoryTableStats {
+        HistoryTableStats {
+            exists: true,
+            current_month: YearMonth::new(2026, 11),
+            monthly_partitions: Vec::new(),
+            current_month_covered,
+            months_covered_ahead,
+            default_has_rows: false,
+            estimated_rows: 0,
+            total_size_bytes: 0,
+        }
+    }
 
     #[test]
     fn append_cli_findings_adds_unmatched_excludes_and_sorts_errors_before_warnings() {
@@ -540,7 +599,7 @@ mod tests {
             "typo_table".to_owned(),
             vec!["secret".to_owned()],
         )];
-        append_cli_findings(&mut findings, "auditstream", true, 1, &unmatched);
+        append_cli_findings(&mut findings, "auditstream", &history(true, 1), &unmatched);
         assert_eq!(findings.len(), 5);
         assert_eq!(findings[0].severity, "error");
         assert_eq!(findings[0].kind, "insufficient_partitions");
@@ -551,6 +610,34 @@ mod tests {
         assert_eq!(findings[3].object, "public.typo_table");
         assert_eq!(findings[4].severity, "warning");
         assert_eq!(findings[4].kind, "partitioned_table");
+    }
+
+    #[test]
+    fn partition_findings_need_the_current_month_and_three_months_ahead() {
+        let kinds = |stats: &HistoryTableStats| {
+            let mut findings = Vec::new();
+            append_cli_findings(&mut findings, "auditstream", stats, &[]);
+            findings
+                .iter()
+                .map(|f| (f.kind, f.object.clone()))
+                .collect::<Vec<_>>()
+        };
+        let parent = ("insufficient_partitions", "auditstream.changes".to_owned());
+        let current = (
+            "insufficient_partitions",
+            "auditstream.changes_2026_11".to_owned(),
+        );
+
+        assert_eq!(kinds(&history(true, 3)), vec![]);
+        assert_eq!(kinds(&history(true, 4)), vec![]);
+        assert_eq!(kinds(&history(true, 2)), vec![parent.clone()]);
+        assert_eq!(kinds(&history(false, 3)), vec![current.clone()]);
+        assert_eq!(kinds(&history(false, 0)), vec![parent, current]);
+
+        let mut absent = history(false, 0);
+        absent.exists = false;
+        absent.current_month = None;
+        assert_eq!(kinds(&absent), vec![]);
     }
 
     #[test]
@@ -603,6 +690,7 @@ mod tests {
             schema: "auditstream".to_owned(),
             months_covered_ahead: 3,
             created_partitions: Vec::new(),
+            blocked_partitions: Vec::new(),
             findings: findings.to_vec(),
         });
         assert!(
@@ -718,6 +806,7 @@ mod tests {
             schema: "auditstream".to_owned(),
             months_covered_ahead: 3,
             created_partitions: Vec::new(),
+            blocked_partitions: Vec::new(),
             findings: vec![VerifyFinding {
                 severity: "error",
                 kind: "disabled",

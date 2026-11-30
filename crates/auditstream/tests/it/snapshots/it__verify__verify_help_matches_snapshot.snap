@@ -34,7 +34,7 @@ Options:
           [env: AUDITSTREAM_DATABASE_URL]
 
       --fix
-          Create missing monthly partitions 3 months ahead before verifying
+          Create missing monthly partitions 4 months ahead before verifying
 
       --fail-on <FAIL_ON>
           Minimum finding severity that causes verification to fail (`error` or `warning`)

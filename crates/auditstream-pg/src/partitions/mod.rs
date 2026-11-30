@@ -21,6 +21,14 @@ use crate::ddl::{DEFAULT_SCHEMA, quote_ident, quote_literal};
 /// Default number of future months covered ahead of the current UTC month.
 pub const DEFAULT_MONTHS_AHEAD: u32 = 3;
 
+/// Fewest contiguous future months `auditstream verify` and `status` accept
+/// (`spec/history-table.md`).
+pub const MIN_MONTHS_AHEAD: u32 = DEFAULT_MONTHS_AHEAD;
+
+/// Future months `auditstream verify --fix` creates: one more than [`MIN_MONTHS_AHEAD`], so the
+/// coverage is still sufficient after the current month ends.
+pub const FIX_MONTHS_AHEAD: u32 = MIN_MONTHS_AHEAD + 1;
+
 /// Default PostgreSQL `lock_timeout` applied while creating monthly partitions.
 pub const DEFAULT_LOCK_TIMEOUT: &str = "5s";
 
@@ -547,6 +555,9 @@ pub struct HistoryTableStats {
     pub current_month: Option<YearMonth>,
     /// Existing monthly partitions (`changes_YYYY_MM`) sorted chronologically.
     pub monthly_partitions: Vec<YearMonth>,
+    /// Whether the monthly partition of `current_month` is attached. Without it new events land in
+    /// the `DEFAULT` partition.
+    pub current_month_covered: bool,
     /// Count of contiguous monthly partitions present strictly after `current_month`.
     pub months_covered_ahead: u32,
     /// Whether an attached `DEFAULT` partition of `{schema}.changes` holds at least one row
@@ -598,6 +609,7 @@ pub async fn history_stats(
             exists: false,
             current_month: None,
             monthly_partitions: Vec::new(),
+            current_month_covered: false,
             months_covered_ahead: 0,
             default_has_rows: false,
             estimated_rows: 0,
@@ -637,6 +649,7 @@ pub async fn history_stats(
     default_leaf_oids.dedup();
 
     let present_set: HashSet<YearMonth> = monthly_partitions.iter().copied().collect();
+    let current_month_covered = present_set.contains(&current_month);
     let mut months_covered_ahead: u32 = 0;
     let mut probe = current_month.next();
     while present_set.contains(&probe) {
@@ -661,6 +674,7 @@ pub async fn history_stats(
         exists: true,
         current_month: Some(current_month),
         monthly_partitions,
+        current_month_covered,
         months_covered_ahead,
         default_has_rows,
         estimated_rows,

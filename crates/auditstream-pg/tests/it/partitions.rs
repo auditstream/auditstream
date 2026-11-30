@@ -367,6 +367,7 @@ async fn history_stats_reports_missing_clean_contiguous_gap_and_default_rows() {
     assert!(!missing.exists);
     assert_eq!(missing.current_month, None);
     assert_eq!(missing.monthly_partitions, Vec::<YearMonth>::new());
+    assert!(!missing.current_month_covered);
     assert_eq!(missing.months_covered_ahead, 0);
     assert!(!missing.default_has_rows);
     assert_eq!(missing.estimated_rows, 0);
@@ -380,6 +381,7 @@ async fn history_stats_reports_missing_clean_contiguous_gap_and_default_rows() {
     assert!(fresh.exists);
     let current = fresh.current_month.expect("current_month present");
     assert_eq!(fresh.monthly_partitions.len(), 4);
+    assert!(fresh.current_month_covered);
     assert_eq!(fresh.months_covered_ahead, 3);
     assert!(!fresh.default_has_rows);
 
