@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use auditstream_pg::ddl::{self, DEFAULT_SCHEMA, DdlOptions};
+use auditstream_pg::migrations;
+use auditstream_pg::triggers::TableTriggerSpec;
 use auditstream_testkit::TestDb;
 use insta_cmd::assert_cmd_snapshot;
 use predicates::prelude::*;
@@ -298,6 +300,131 @@ fn unreachable_database_exits_3_and_redacts_password() {
         .stderr(predicate::str::contains(
             "postgresql://postgres:***@127.0.0.1:1/nope",
         ));
+}
+
+/// Scans that the lookup indexes of the history partitions served so far.
+async fn lookup_index_scans(db: &TestDb) -> i64 {
+    db.execute("SELECT pg_catalog.pg_stat_force_next_flush()")
+        .await
+        .expect("flush statistics");
+    db.query_strings(
+        "SELECT COALESCE(sum(s.idx_scan), 0)::text \
+           FROM pg_catalog.pg_stat_all_indexes s \
+           JOIN pg_catalog.pg_index i ON i.indexrelid = s.indexrelid \
+           JOIN pg_catalog.pg_class c ON c.oid = s.indexrelid \
+           JOIN pg_catalog.pg_am am ON am.oid = c.relam \
+          WHERE s.schemaname = 'auditstream' AND am.amname = 'hash'",
+    )
+    .await
+    .expect("read index statistics")
+    .remove(0)
+    .parse()
+    .expect("number of scans")
+}
+
+#[tokio::test]
+async fn record_id_of_the_whole_key_uses_the_lookup_index_and_finds_the_same_events() {
+    let db = TestDb::new().await.expect("create TestDb");
+    db.execute(
+        "CREATE TABLE public.invoice (id int PRIMARY KEY, status text); \
+         CREATE TABLE public.counter (id int PRIMARY KEY, status text); \
+         CREATE TABLE public.line (tenant text, no int, status text, PRIMARY KEY (tenant, no))",
+    )
+    .await
+    .expect("create tables");
+    {
+        let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+        let spec = |table: &str, key: &[&str]| {
+            TableTriggerSpec::new(
+                "public",
+                table,
+                key.iter().map(ToString::to_string).collect(),
+                Vec::new(),
+            )
+        };
+        let statements = migrations::install_statements(
+            &DdlOptions::new(DEFAULT_SCHEMA, vec![]),
+            &[
+                spec("invoice", &["id"]),
+                spec("counter", &["id"]),
+                spec("line", &["tenant", "no"]),
+            ],
+        )
+        .expect("compose install statements");
+        db.execute_statements(&statements).await.expect("install");
+    }
+    db.execute(
+        "INSERT INTO public.invoice SELECT g, 'new' FROM generate_series(1, 4000) g; \
+         INSERT INTO public.counter SELECT g, 'new' FROM generate_series(1, 4000) g; \
+         INSERT INTO public.line SELECT 't' || g % 40, g, 'new' FROM generate_series(1, 4000) g; \
+         UPDATE public.invoice SET status = 'paid' WHERE id = 7; \
+         UPDATE public.line SET status = 'paid' WHERE no = 7; \
+         INSERT INTO auditstream.changes \
+           (source, schema_name, table_name, op, record_id, db_user, schema_version) \
+         VALUES ('db', 'public', 'invoice', 'INSERT', '{\"old_id\":9001}', 'postgres', 1); \
+         ANALYZE auditstream.changes",
+    )
+    .await
+    .expect("seed history");
+
+    let dir = tempdir().expect("tempdir");
+    let history = |table: &str, record_id: &str| {
+        let out = auditstream_cmd()
+            .current_dir(dir.path())
+            .env("AUDITSTREAM_DATABASE_URL", db.url())
+            .args(["history", "--format", "json", "--table", table])
+            .args(["--record-id", record_id])
+            .output()
+            .expect("run history");
+        let stderr = String::from_utf8(out.stderr).expect("utf8");
+        assert!(out.status.success(), "{stderr}");
+        let ops: Vec<String> = parse_json_lines(&out.stdout)
+            .iter()
+            .map(|event| {
+                assert_eq!(event["table_name"], table);
+                event["op"].as_str().expect("op").to_owned()
+            })
+            .collect();
+        (ops, stderr)
+    };
+
+    // Scalar and whole-key forms use the index.
+    for (table, record_id, note) in [
+        ("invoice", "7", true),
+        ("invoice", r#"{"id":7}"#, false),
+        ("line", r#"{"no":7,"tenant":"t7"}"#, false),
+    ] {
+        let before = lookup_index_scans(&db).await;
+        let (ops, stderr) = history(table, record_id);
+        assert_eq!(ops, ["UPDATE", "INSERT"], "{table} {record_id}");
+        assert_eq!(
+            stderr.contains(r#"note: matched record_id {"id":7}"#),
+            note,
+            "{stderr}"
+        );
+        // The server process of the command reports its statistics when it ends.
+        let mut used = false;
+        for _ in 0..100 {
+            used = lookup_index_scans(&db).await > before;
+            if used {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(used, "{table} {record_id} must use the lookup index");
+    }
+
+    // A key in one table only: the same id in another table is not returned.
+    assert_eq!(history("counter", "7").0, ["INSERT"]);
+
+    // Partial keys still match by containment, and text differs from numbers.
+    assert_eq!(history("line", r#"{"no":7}"#).0, ["UPDATE", "INSERT"]);
+    assert_eq!(history("line", r#"{"tenant":"t7"}"#).0.len(), 100);
+    assert!(history("invoice", r#""7""#).1.contains("no events matched"));
+
+    // Rows recorded under another key are still found, by value and by object.
+    assert_eq!(history("invoice", "9001").0, ["INSERT"]);
+    assert_eq!(history("invoice", r#"{"old_id":9001}"#).0, ["INSERT"]);
 }
 
 #[tokio::test]

@@ -35,8 +35,9 @@ Every filter executes in PostgreSQL against `{schema}.changes`.
 
 - **`--table <[schema.]table>`:** Accepts `<table>` (resolved to `public.<table>`) or `<schema>.<table>`. Rejects empty segments or extra dots with exit code `2`.
 - **`--record-id <value>`:** Requires `--table`. Parses `<value>` as JSON first, falling back to a JSON string.
-  - A JSON scalar (number, string, or boolean) matches single-key `record_id` objects with exact JSONB type equality (`1` differs from `"1"`).
-  - A non-empty JSON object matches composite or partial keys by JSONB containment (`record_id @> value::jsonb`).
+  - A JSON scalar (number, string, or boolean) stands for the key column that the installed triggers of the table record, with exact JSONB type equality (`1` differs from `"1"`): `1` means `record_id = '{"id":1}'` on a table with the key `id`. A note on stderr names the object. When nothing matches, or the table has no installed triggers or a composite key, it matches any single-key `record_id` object with that value.
+  - A JSON object with all key columns of the table matches by equality. When nothing matches, and for partial keys, it matches by JSONB containment (`record_id @> value::jsonb`).
+  - The equality forms use the lookup index; the others scan the partitions, so bound them with `--since` and `--until`. Rows recorded before a key column was renamed need the JSON object of that key.
   - JSON `null`, arrays, and empty objects fail with exit code `2`.
 - **`--actor <id>`:** Matches rows where `actor.id` equals `<id>` or `actor.onBehalfOf.id` equals `<id>`.
 - **`--tenant <id>`:** Matches rows where `actor.tenant` equals `<id>` or `actor.onBehalfOf.tenant` equals `<id>`. Rejects an empty string with exit code `2`.
