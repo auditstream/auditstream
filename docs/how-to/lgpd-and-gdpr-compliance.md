@@ -205,7 +205,7 @@ Run `auditstream verify` after TX2 to confirm `ok: no findings` (including zero 
 
 ### Why in-trigger crypto-shredding is not built
 
-- Generic database triggers do not know cross-table data-subject ownership graphs, cannot preserve Auditstream's `+5.1 µs/row` capture budget or JSONB `changed[]` diffing over per-subject ciphertexts, and would store keys inside the same database backup trust domain unless coupled to external network KMS calls inside every transaction.
+- Generic database triggers do not know cross-table data-subject ownership graphs, would make every captured row more expensive, cannot preserve JSONB `changed[]` diffing over per-subject ciphertexts, and would store keys inside the same database backup trust domain unless coupled to external network KMS calls inside every transaction.
 - **EDPB Guidelines 02/2025**, written for blockchains, say in substance that destroying encryption keys is **not** an automatic, unconditional GDPR Art. 17 erasure safe harbor.
 
 ### Pattern that works today: application-layer envelope encryption

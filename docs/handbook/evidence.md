@@ -8,8 +8,7 @@ Post-optimization v0.1.0 benchmark and stress suite run on 2026-11-24 after adop
 
 | Suite | Environment | Verified result |
 | --- | --- | --- |
-| Durable-disk single-row `UPDATE` | PostgreSQL 19.0, `fsync=on`, 16 clients | **`+3.2%` (`+5.1 µs/row`)** overhead |
-| Durable-disk single-row `INSERT` | PostgreSQL 19.0, `fsync=on`, 16 clients | **`−0.2%`** (within noise) |
+| Single-row `UPDATE` (0.2.0, 2026-11-29) | PostgreSQL 19.0 | −73 % throughput with the CPU as the limit, −7 % with `fsync=on` and 16 clients ([raw output](../../bench/results/0.2.0/README.md)). The earlier figure of +3.2 % came from one disk-bound run whose output was not kept |
 | Durable-disk 10,000-row bulk `INSERT` | PostgreSQL 19.0, `fsync=on`, 16 clients | **`60.5 ms` (`+3.8 µs/row`)** |
 | `tmpfs` bulk `INSERT` / `DELETE` | PostgreSQL 19.0, `tmpfs` | **`211k–213k rows/s`** (statement-level transition tables) |
 | `tmpfs` 10,000-row bulk `UPDATE` | PostgreSQL 19.0, `tmpfs` | **`~15k rows/s`** (`665 ms`, `+64.5 µs/row`; row-by-row by design so primary-key updates are not split) |

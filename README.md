@@ -89,14 +89,23 @@ OCCURRED_AT                  OP      TABLE           RECORD_ID  ACTOR        ACT
 Stop the container with `docker stop as-readme`.
 Follow the full walkthrough in [Record your first audit trail](docs/tutorials/first-audit-trail.md).
 
-## Verified performance
+## Measured performance
 
-Measured on 2026-11-24 against PostgreSQL 19.0 and PgBouncer 1.26.1 ([full benchmark evidence](https://auditstream.dev/docs/evidence)):
+Capture runs in the writing transaction, so its cost depends on what limits your writes. 0.2.0 on PostgreSQL 19.0, 2026-11-29 ([raw output](bench/results/0.2.0/README.md)):
 
-- **Durable disk (`fsync=on`, 16 clients):** single-row `UPDATE` **`+3.2% (+5.1 µs/row)`**, single-row `INSERT` **`−0.2%`**, 10k bulk `INSERT` **`60.5 ms (+3.8 µs/row)`**.
+| Single-row write | Without capture | With capture | Throughput |
+| --- | ---: | ---: | ---: |
+| `UPDATE`, limited by the CPU (`tmpfs`, 4 clients) | 188,715 tps | 50,897 tps | −73 % |
+| `INSERT`, limited by the CPU (`tmpfs`, 4 clients) | 200,873 tps | 57,265 tps | −71 % |
+| `UPDATE`, limited by the disk (`fsync=on`, 16 clients) | 6,591 tps | 6,152 tps | −7 % |
+
+With 10,000 rows per statement, capture adds about 4 µs per row to an `INSERT` and 24 µs per row to an `UPDATE`.
+
+Measured with 0.1.0 on 2026-11-24, PostgreSQL 19.0 and PgBouncer 1.26.1 ([benchmark evidence](https://auditstream.dev/docs/evidence); the raw output was not kept):
+
 - **`tmpfs` throughput:** bulk `INSERT`/`DELETE` **`211k–213k rows/s`** and excluded-column no-op **`208k tps`** (`0` rows written).
 - **PgBouncer 1.26.1:** **`2,407,659`** pooled transactions at 8× oversubscription with **`0` actor leaks** (`comment` **`1.8×–2.4×`** faster than `set_config`).
-- **500k-row CLI `export` & lookup:** **`29.3k events/s`** JSONL / **`28.8k events/s`** redacted (`−1.8%`) and **`0.101 ms`** partial hash lookup (**`157k`** concurrent QPS).
+- **500k rows, CLI `export`, and SQL lookup through the partial hash index** (the CLI `history` does not use it yet, [#206](https://github.com/auditstream/auditstream/issues/206)): **`29.3k events/s`** JSONL / **`28.8k events/s`** redacted (`−1.8%`) and **`0.101 ms`** partial hash lookup (**`157k`** concurrent QPS).
 
 ## Supported versions
 

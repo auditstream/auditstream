@@ -26,7 +26,7 @@ docs/                       handbook, decisions, user guide
 
 - **Names.** The binary package is `auditstream`, which also names the release tag, the npm package and the Homebrew formula. Folder name equals crate name.
 - **Publishing.** Every crate starts with `publish = false`; only binaries ship. `auditstream-core` is published once the event schema is stable.
-- **Boundaries are enforced, not just documented.** cargo-deny `bans` allows `sqlx` only inside `auditstream-pg` (and the same pattern for later SDKs such as aws-sdk or rmcp); `unreachable_pub` is on; each crate README has an "owns / must not depend on" section.
+- **Boundaries are enforced, not just documented.** cargo-deny `bans` allows `sqlx` only inside `auditstream-pg` (and the same pattern for later SDKs such as aws-sdk or rmcp); `unreachable_pub` is on; each library crate README has an "owns / must not depend on" section (the binary crate's README is what npm and the release archives show).
 - **Tests.** One integration test binary per crate at `tests/it/main.rs`. End-to-end CLI tests live in `crates/auditstream/tests`.
 
 ## Ports and data flow
