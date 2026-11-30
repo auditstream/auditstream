@@ -354,7 +354,7 @@ fn enforce_tls_policy(pg_opts: &PgConnectOptions, policy: TlsPolicy) -> Result<(
 /// The pool's sessions keep their own settings. Every `auditstream-pg` function that queries the
 /// pool does so in a transaction that pins `search_path` to [`PINNED_SEARCH_PATH`] with
 /// `SET LOCAL`, so the pin ends with the transaction and a transaction-mode pooler never hands
-/// it to another client.
+/// it to another client. For the same reason it uses no named prepared statements.
 ///
 /// # Errors
 ///
@@ -377,6 +377,10 @@ pub async fn connect_with_options(
     let sanitized = sanitize_database_url_for_sqlx(database_url);
     let pg_opts = PgConnectOptions::from_str(&sanitized).map_err(|_| ConnectError::InvalidUrl)?;
     enforce_tls_policy(&pg_opts, options.tls_policy)?;
+    // Named prepared statements outlive a transaction. A transaction-mode pooler that does not
+    // track them (Supabase Supavisor, PgBouncer with `max_prepared_statements = 0`) gives the
+    // session to another client, whose statement of the same name then fails.
+    let pg_opts = pg_opts.statement_cache_capacity(0);
 
     PgPoolOptions::new()
         .max_connections(DEFAULT_MAX_CONNECTIONS)

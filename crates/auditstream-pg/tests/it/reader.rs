@@ -2259,3 +2259,26 @@ async fn actions_stored_by_v0_1_0_log_event_are_read_and_exported_as_stored_acro
         "nothing is left after the last stored row"
     );
 }
+
+/// The sessions of [`auditstream_pg::connect`] keep no named prepared statements, which a
+/// transaction-mode pooler would hand to another client (#213).
+#[tokio::test]
+async fn sessions_keep_no_named_prepared_statements() {
+    let db = TestDb::new().await.expect("create TestDb");
+    let pool = auditstream_pg::connect(db.url()).await.expect("connect");
+    let mut conn = pool.acquire().await.expect("acquire");
+    for value in [1_i32, 2, 3] {
+        let echoed: i32 = sqlx::query_scalar("SELECT $1::int4")
+            .bind(value)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("query with a parameter");
+        assert_eq!(echoed, value);
+    }
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pg_catalog.pg_prepared_statements WHERE name <> ''")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("prepared statements of the session");
+    assert_eq!(names, Vec::<String>::new());
+}

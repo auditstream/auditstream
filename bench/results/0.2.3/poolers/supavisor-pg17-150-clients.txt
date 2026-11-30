@@ -1,0 +1,24 @@
+scaling factor: 1
+query mode: extended
+number of clients: 150
+number of threads: 50
+duration: 25 s
+number of transactions actually processed: 2289
+number of failed transactions: 0 (0.000%)
+SQL script 1: bench/poolers/bench_setcfg.sql
+ - weight: 1 (targets 50.0% of total)
+ - 1116 transactions (48.8% of total)
+ - number of transactions actually processed: 1116 (tps = 46.411750)
+ - number of failed transactions: 0 (0.000%)
+ - latency average = 1690.117 ms
+ - latency stddev = 259.765 ms
+SQL script 2: bench/poolers/bench_plain.sql
+ - weight: 1 (targets 50.0% of total)
+ - 1173 transactions (51.2% of total)
+ - number of transactions actually processed: 1173 (tps = 48.782243)
+ - number of failed transactions: 0 (0.000%)
+ - latency average = 1361.065 ms
+ - latency stddev = 255.588 ms
+
+At most 16 server sessions of app_user were seen during the run.
+Rows written: up_t set_config 1116, up_plain none 1173. Rows with a wrong actor: 0.
