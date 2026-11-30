@@ -301,6 +301,70 @@ fn unreachable_database_exits_3_and_redacts_password() {
 }
 
 #[tokio::test]
+async fn json_output_keeps_unicode_line_breaks_escaped_and_values_unchanged() {
+    let db = TestDb::new().await.expect("create TestDb");
+    install_history_schema(&db).await;
+    db.execute(
+        "INSERT INTO auditstream.changes (source, op, record_id, after, db_user, schema_version) \
+         VALUES ( \
+           'app', \
+           'odd.payload' || pg_catalog.chr(8232) || 'x', \
+           pg_catalog.jsonb_build_object('k' || pg_catalog.chr(133), 1), \
+           pg_catalog.jsonb_build_object( \
+             'd', 'a' || pg_catalog.chr(8232) || 'b' || pg_catalog.chr(8233) || pg_catalog.chr(133), \
+             'n', 12345678901234567890.123456789), \
+           'postgres', 1)",
+    )
+    .await
+    .expect("insert event");
+
+    let dir = tempdir().expect("tempdir");
+    for args in [
+        &["history", "--format", "json"][..],
+        &["export", "--format", "jsonl"][..],
+    ] {
+        // `export` waits for transactions of concurrent tests on the same server to finish.
+        let mut text = String::new();
+        for _ in 0..200 {
+            let out = auditstream_cmd()
+                .current_dir(dir.path())
+                .env("AUDITSTREAM_DATABASE_URL", db.url())
+                .args(args)
+                .output()
+                .expect("run command");
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            text = String::from_utf8(out.stdout).expect("utf8");
+            if !text.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            !text.contains(['\u{85}', '\u{2028}', '\u{2029}']),
+            "{args:?}: {text:?}"
+        );
+        assert_eq!(text.matches('\n').count(), 1, "{args:?}: {text:?}");
+
+        let event: serde_json::Value = serde_json::from_str(&text).expect("parse event");
+        assert_eq!(event["op"], "odd.payload\u{2028}x");
+        let stored = db
+            .query_strings("SELECT pg_catalog.concat(record_id, after) FROM auditstream.changes")
+            .await
+            .expect("read stored jsonb")
+            .remove(0);
+        let mut values = serde_json::Deserializer::from_str(&stored).into_iter();
+        for field in ["record_id", "after"] {
+            let expected: serde_json::Value = values.next().expect("value").expect("valid jsonb");
+            assert_eq!(event[field], expected, "{args:?} {field}");
+        }
+    }
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn history_filters_ordering_table_snapshot_and_json_schema() {
     let db = TestDb::new().await.expect("create TestDb");

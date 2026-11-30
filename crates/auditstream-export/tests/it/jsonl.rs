@@ -234,6 +234,12 @@ async fn compacts_pretty_printed_raw_values_into_single_line_preserving_numbers_
         "raw TAB must never appear in JSONL output: {output:?}"
     );
 
+    assert!(
+        !output.contains(UNICODE_LINE_BREAKS),
+        "raw Unicode line breaks must never appear in JSONL output: {output:?}"
+    );
+    assert!(output.contains(r#""unicode":"é 日 🚀 \u2028\u2029   spaces""#));
+
     let lines: Vec<&str> = output.split('\n').filter(|l| !l.is_empty()).collect();
     assert_eq!(lines.len(), events.len());
 
@@ -401,6 +407,14 @@ fn sink_config_round_trips_through_toml() {
     }
 }
 
+fn event_value(event: &Event) -> Value {
+    serde_json::to_value(event).expect("event as JSON value")
+}
+
+/// Characters, besides LF and CR, that readers such as Python's `str.splitlines()` split on and that
+/// JSON does not require to be escaped.
+const UNICODE_LINE_BREAKS: [char; 3] = ['\u{85}', '\u{2028}', '\u{2029}'];
+
 fn arb_tricky_text() -> impl Strategy<Value = String> {
     proptest::collection::vec(
         prop_oneof![
@@ -408,6 +422,7 @@ fn arb_tricky_text() -> impl Strategy<Value = String> {
             Just('\t'),
             Just('\n'),
             Just('\r'),
+            Just('\u{85}'),
             Just('\u{2028}'),
             Just('\u{2029}'),
             Just('"'),
@@ -454,13 +469,15 @@ proptest! {
             String::from_utf8(sink.into_inner()).expect("valid utf-8")
         });
 
+        prop_assert!(!output.contains(UNICODE_LINE_BREAKS));
         let line_count = output.bytes().filter(|&b| b == b'\n').count();
         prop_assert_eq!(line_count, events.len());
         let lines: Vec<&str> = output.split('\n').filter(|l| !l.is_empty()).collect();
         prop_assert_eq!(lines.len(), events.len());
         for (line, expected) in lines.iter().zip(events.iter()) {
             let parsed: Event = serde_json::from_str(line).expect("each line is valid Event JSON");
-            prop_assert_eq!(&parsed, expected);
+            // Escapes change the raw text, never the values.
+            prop_assert_eq!(event_value(&parsed), event_value(expected));
         }
     }
 
