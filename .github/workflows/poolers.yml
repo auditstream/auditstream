@@ -64,6 +64,28 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # Tracks no prepared statements, like Supabase Supavisor in transaction mode.
+      pgbouncer-unprepared:
+        image: edoburu/pgbouncer:v1.26.1-p0
+        env:
+          DB_HOST: postgres
+          DB_PORT: 5432
+          DB_USER: app_user
+          DB_PASSWORD: app
+          LISTEN_PORT: 6432
+          POOL_MODE: transaction
+          DEFAULT_POOL_SIZE: 4
+          MAX_PREPARED_STATEMENTS: 0
+          MAX_CLIENT_CONN: 200
+          AUTH_TYPE: scram-sha-256
+          IGNORE_STARTUP_PARAMETERS: extra_float_digits,options
+        ports:
+          - 6433:6432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 6432"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,5 +128,11 @@ jobs:
         env:
           ADMIN_URL: postgres://postgres:pg@127.0.0.1:5432/postgres
           APP_URL: postgres://app_user:app@127.0.0.1:6432/postgres
+          ROUNDS: "5"
+        run: bench/poolers/search_path.sh
+      - name: Run the CLI through a PgBouncer that tracks no prepared statements
+        env:
+          ADMIN_URL: postgres://postgres:pg@127.0.0.1:5432/postgres
+          APP_URL: postgres://app_user:app@127.0.0.1:6433/postgres
           ROUNDS: "5"
         run: bench/poolers/search_path.sh

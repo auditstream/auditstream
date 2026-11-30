@@ -1,0 +1,15 @@
+Tamper denials observed: 3 (expected 3)
+SQL suite T1-T9 PASSED (17/17 rows matched, 3/3 tamper attempts denied).
+supavisor | -M simple | comment | exit=0 tx=1272 failed=0 tps=135.485710 | audit rows: comment=1272 | 
+supavisor | -M simple | setcfg | exit=0 tx=336 failed=0 tps=34.725588 | audit rows: set_config=336 | 
+supavisor | -M extended | comment | exit=0 tx=1275 failed=0 tps=135.516319 | audit rows: comment=1275 | 
+supavisor | -M extended | setcfg | exit=0 tx=334 failed=0 tps=34.534714 | audit rows: set_config=334 | 
+supavisor | -M prepared | comment | exit=2 tx=189 failed=0 tps=20.207839 | audit rows: comment=189 | pgbench: error: ERROR:  prepared statement "P_0" already exists pgbench: error: ERROR:  prepared statement "P_0" already exists 
+FAIL: pgbench exited with 2 for -M prepared comment
+supavisor | -M prepared | setcfg | exit=2 tx=19 failed=0 tps=2.029169 | audit rows: set_config=19 | pgbench: error: ERROR:  prepared statement "P_0" already exists pgbench: error: ERROR:  prepared statement "P_0" already exists 
+FAIL: pgbench exited with 2 for -M prepared setcfg
+supavisor | leak test | exit=0 failed=0 | up_plain:none=276 up_t:set_config=265 | pass = up_plain all none, up_t all set_config
+Pooler benchmark suite failed with 2 failure(s).
+
+Control: pgbench -M prepared on a table without Auditstream (0 triggers), same pooler:
+pgbench: error: ERROR:  prepared statement "P_0" already exists
