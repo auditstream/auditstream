@@ -26,7 +26,7 @@ Every fixture JSON file conforms to [fixture.schema.json](fixture.schema.json) a
 
 ```json
 {
-  "spec": "0.1.0",
+  "spec": "0.2.0",
   "kind": "transport_encode | transport_decode | transport_precedence | transport_active_scope | capture",
   "cases": [
     {
@@ -39,7 +39,7 @@ Every fixture JSON file conforms to [fixture.schema.json](fixture.schema.json) a
 }
 ```
 
-- **`spec`:** Specification version (`"0.1.0"`).
+- **`spec`:** Specification version of the release the file is in (`"0.2.0"`).
 - **`cases[*].name`:** Stable, unique lowercase kebab-case identifier across its file. Implementations reference cases by `name` when reporting failures or skipping inapplicable cases.
 - **`cases[*].input` / `cases[*].expected`:** Structured input and expected output matching the fixture's `kind`.
 

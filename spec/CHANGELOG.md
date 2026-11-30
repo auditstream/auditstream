@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- The `spec` field of every conformance fixture, the fixture schema and the `$id` and description of every JSON schema name the version of the specification they belong to. The files released with 0.2.0 still name 0.1.0.
+
 ## [0.2.0] - 2026-11-29
 
 Tag: `spec-v0.2.0` (`auditstream-spec-0.2.0.tar.gz`).
