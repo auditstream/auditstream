@@ -8,7 +8,7 @@ No Node.js setup is required.
 
 ## Install the CLI
 
-Install the prebuilt `auditstream` v0.2.1 CLI through your preferred channel:
+Install the prebuilt `auditstream` v0.2.2 CLI through your preferred channel:
 
 ```sh
 # Shell (macOS / Linux)
@@ -21,7 +21,7 @@ brew install auditstream/tap/auditstream
 npm i -g auditstream
 
 # Docker
-docker run --rm ghcr.io/auditstream/auditstream:0.2.1 --help
+docker run --rm ghcr.io/auditstream/auditstream:0.2.2 --help
 ```
 
 On Windows (PowerShell):
@@ -42,27 +42,33 @@ cargo install --path crates/auditstream --locked
 docker run -d --rm --name as-guide -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:18
 ```
 
-Wait two seconds for PostgreSQL to accept connections, then export your connection string:
+Export two connection strings, one for installing and one for the application, and wait until PostgreSQL accepts connections:
 
 ```sh
 export AUDITSTREAM_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres"
+export APP_DATABASE_URL="postgres://app_user:app@127.0.0.1:5432/postgres"
+until psql "$AUDITSTREAM_DATABASE_URL" -c "SELECT 1" >/dev/null 2>&1; do sleep 1; done
 ```
 
-## 2. Create a sample table
+## 2. Create a sample table and the application role
 
 ```sh
-psql "$AUDITSTREAM_DATABASE_URL" -c "CREATE TABLE public.invoice (id int PRIMARY KEY, status text NOT NULL, password_hash text);"
+psql "$AUDITSTREAM_DATABASE_URL" -c "CREATE TABLE public.invoice (id int PRIMARY KEY, status text NOT NULL, password_hash text)"
+psql "$AUDITSTREAM_DATABASE_URL" -c "CREATE ROLE app_user LOGIN PASSWORD 'app'" -c "GRANT SELECT, INSERT, UPDATE ON public.invoice TO app_user"
 ```
+
+`app_user` is not a superuser and owns nothing. The owner of an audited table could disable its triggers, so the application never connects as the owner.
 
 ## 3. Generate the audit migration
 
 In an empty directory, run `auditstream init`:
 
 ```sh
-auditstream init --migrations sql --table public.invoice --exclude public.invoice.password_hash
+auditstream init --migrations sql --table public.invoice --exclude public.invoice.password_hash --app-role app_user
 ```
 
-`init` writes a SQL migration under `migrations/` and saves your table selection in `auditstream.toml`.
+`init` writes a SQL migration under `migrations/` and saves your tables and application roles in `auditstream.toml`.
+The migration lets `app_user` read the history and call `log_event()`, and nothing else.
 It never writes `database_url` into `auditstream.toml`.
 
 ## 4. Apply the migration and verify triggers
@@ -77,25 +83,35 @@ auditstream verify
 ## 5. Write a row with an actor comment
 
 Encode `{"type":"user","id":"usr_42"}` as unpadded base64url: `eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0`.
-Attach it as a trailing SQL comment on your write:
+Attach it as a trailing SQL comment on your write, as the application:
 
 ```sh
-psql "$AUDITSTREAM_DATABASE_URL" -c "INSERT INTO public.invoice (id, status, password_hash) VALUES (1, 'draft', 'secret') /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;"
+psql "$APP_DATABASE_URL" -c "INSERT INTO public.invoice (id, status, password_hash) VALUES (1, 'draft', 'secret') /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;"
 ```
 
 Update the row to record a diff:
 
 ```sh
-psql "$AUDITSTREAM_DATABASE_URL" -c "UPDATE public.invoice SET status = 'sent' WHERE id = 1 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;"
+psql "$APP_DATABASE_URL" -c "UPDATE public.invoice SET status = 'sent' WHERE id = 1 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/;"
 ```
 
 ## 6. Inspect the audit trail
 
 ```sh
-auditstream history --table public.invoice --record-id 1
+auditstream --database-url "$APP_DATABASE_URL" history --table public.invoice --record-id 1
 ```
 
 You see both the `UPDATE` (with `changed = status`) and `INSERT`, newest first, attributed to `user:usr_42` via `comment`.
+
+## 7. Try to change the history
+
+```sh
+psql "$APP_DATABASE_URL" -v VERBOSITY=sqlstate -c "UPDATE auditstream.changes SET actor = NULL"
+psql "$APP_DATABASE_URL" -v VERBOSITY=sqlstate -c "DELETE FROM auditstream.changes"
+```
+
+PostgreSQL answers `ERROR:  42501` (permission denied) to both.
+A superuser, the owner of the audited tables and the migration role can still change or bypass the history; `auditstream verify` fails when a role in `capture.app_roles` is one of these.
 
 ## Optional: inspect full JSON and clean up
 

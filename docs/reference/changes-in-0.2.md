@@ -39,3 +39,12 @@ Upgrade from 0.1.0 because of these. Pull requests carry the details.
 - `verify` of 0.2.0 requires two future monthly partitions, not three ([#208](https://github.com/auditstream/auditstream/issues/208)), and does not report a missing partition of the current month until a write lands in the default partition ([#216](https://github.com/auditstream/auditstream/issues/216)). Fixed in 0.2.1.
 - JSON Lines output of 0.2.0 keeps U+0085, U+2028 and U+2029 inside strings, which some readers treat as line breaks ([#229](https://github.com/auditstream/auditstream/issues/229)). 0.2.1 escapes them.
 - `history --record-id` of 0.2.0 scans a month's partition instead of using the lookup index ([#206](https://github.com/auditstream/auditstream/issues/206)). 0.2.1 uses it for a whole key.
+
+## After 0.2.0
+
+| Release | What can start to fail | What to do |
+| --- | --- | --- |
+| 0.2.1 | `verify` needs the partition of the current month and three future months, instead of two | Run `auditstream verify --fix` on a schedule |
+| 0.2.2 | `verify` reports an application role that is a superuser, has `CREATEROLE`, owns an audited table or belongs to the owner role | Connect the application as a role that is none of these, and list it in `capture.app_roles` |
+
+The generated SQL is the same in 0.2.0, 0.2.1 and 0.2.2, so upgrading the CLI needs no migration.
