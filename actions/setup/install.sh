@@ -13,7 +13,7 @@ if [[ "$version" == "$raw_version" ]]; then
 fi
 
 if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]]; then
-  echo "ERROR: version must be a pinned SemVer release (for example '0.2.0' or 'auditstream-v0.2.0'); got '${raw_version}'" >&2
+  echo "ERROR: version must be a pinned SemVer release (for example '0.2.1' or 'auditstream-v0.2.1'); got '${raw_version}'" >&2
   exit 1
 fi
 

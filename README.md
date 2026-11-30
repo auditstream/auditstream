@@ -14,7 +14,7 @@ Adapters attach the actor to each query, generated triggers record changes in `a
 
 **[auditstream.dev](https://auditstream.dev)** · **[Documentation](https://auditstream.dev/docs/)** · **[Quickstart](https://auditstream.dev/docs/getting-started/)** · **[TypeScript SDK](https://auditstream.dev/docs/typescript/)** · **[Benchmarks](https://auditstream.dev/docs/evidence/)**
 
-**Status:** CLI v0.2.0 · Spec v0.2.0 (pre-1.0; breaking changes bump minor). See [Version policy](docs/handbook/releases.md#version-policy).
+**Status:** CLI v0.2.1 · Spec v0.2.0 (pre-1.0; breaking changes bump minor). See [Version policy](docs/handbook/releases.md#version-policy).
 
 ## How it works
 
@@ -43,7 +43,7 @@ brew install auditstream/tap/auditstream
 npm i -g auditstream
 
 # Docker
-docker run --rm ghcr.io/auditstream/auditstream:0.2.0 --help
+docker run --rm ghcr.io/auditstream/auditstream:0.2.1 --help
 ```
 
 - **PowerShell (Windows):** `powershell -ExecutionPolicy Bypass -c "irm https://github.com/auditstream/auditstream/releases/latest/download/auditstream-installer.ps1 | iex"`
