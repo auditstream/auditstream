@@ -3,6 +3,13 @@
 All notable changes to Auditstream are documented in this file.
 
 
+## [0.2.4] - 2026-11-30
+
+### Bug Fixes
+- **(pg)** use no named prepared statements in CLI sessions ([#268](https://github.com/auditstream/auditstream/pull/268))
+
+
+
 ## [0.2.3] - 2026-11-30
 
 ### Bug Fixes
