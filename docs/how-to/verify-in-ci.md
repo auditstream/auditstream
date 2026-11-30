@@ -31,6 +31,26 @@ auditstream verify --fix
 ```
 
 Use `--fix` in scheduled maintenance jobs with a role authorized to create partitions under the database's owner role.
+Auditstream runs no daemon, so this job is required: `init` creates the current month and the next three, and nothing else creates the rest.
+Run it at least once a month, for example from cron:
+
+```text
+0 6 * * 1 AUDITSTREAM_DATABASE_URL="..." auditstream verify --fix
+```
+
+### Move rows out of `changes_default`
+
+If the job did not run, events of a month without a partition are stored in `changes_default`. Nothing is lost, but PostgreSQL cannot create that partition while its rows are there, and `verify` exits `1`.
+
+`auditstream verify --fix` prints the SQL that moves the rows, for the role that ran it. Review it, then run it as the same role:
+
+```sh
+auditstream verify --fix --format json | jq -r '.repair_sql // empty' > repair.sql
+psql "$AUDITSTREAM_DATABASE_URL" -v ON_ERROR_STOP=1 -f repair.sql
+auditstream verify --fix
+```
+
+The script is one transaction. It locks `auditstream.changes`, so captured writes wait until it commits, and it gives up after 5 seconds if it cannot get the lock. Event ids, transaction ids and times stay the same, so export cursors stay valid.
 
 ## Least-privilege verification role
 

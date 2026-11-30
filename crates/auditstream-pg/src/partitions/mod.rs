@@ -38,6 +38,9 @@ const SQLSTATE_LOCK_NOT_AVAILABLE: &str = "55P03";
 /// SQLSTATE for `check_violation` (raised when `DEFAULT` holds rows overlapping a new partition).
 const SQLSTATE_CHECK_VIOLATION: &str = "23514";
 
+/// SQLSTATE for `insufficient_privilege`.
+const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
+
 /// Calendar year and month in UTC (`month` is `1..=12`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct YearMonth {
@@ -338,17 +341,7 @@ pub async fn ensure_ahead_with_options(
         .execute(&mut *tx)
         .await?;
 
-    // Partitions belong to whoever owns the parent: the database's owner role after an upgrade,
-    // or the v0.1 shared role on an installation not yet upgraded.
-    let owner: String = sqlx::query_scalar(
-        "SELECT pg_catalog.pg_get_userbyid(c.relowner)::text \
-           FROM pg_catalog.pg_class c \
-           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-          WHERE n.nspname = $1 AND c.relname = 'changes' AND c.relkind IN ('r', 'p')",
-    )
-    .bind(&options.schema)
-    .fetch_one(&mut *tx)
-    .await?;
+    let owner = fetch_history_owner(&mut tx, &options.schema).await?;
     let grant_mode = ensure_owner_membership(&mut tx, &owner).await?;
     let saved_role = enter_owner_role(&mut tx, &owner).await?;
 
@@ -398,6 +391,157 @@ pub async fn ensure_ahead_with_options(
         created,
         skipped,
     })
+}
+
+/// Owner of `{schema}.changes` and of its partitions: the database's owner role after an upgrade,
+/// or the v0.1 shared role on an installation not yet upgraded.
+async fn fetch_history_owner(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT pg_catalog.pg_get_userbyid(c.relowner)::text \
+           FROM pg_catalog.pg_class c \
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+          WHERE n.nspname = $1 AND c.relname = 'changes' AND c.relkind IN ('r', 'p')",
+    )
+    .bind(schema)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+/// SQL that moves the rows of `{schema}.changes_default` into monthly partitions, for the role of
+/// `pool`. `None` when there are no such rows or the role may not act as the owner role. Nothing is
+/// changed.
+///
+/// PostgreSQL cannot create the partition of a month while `changes_default` holds its rows, so the
+/// script detaches `changes_default`, creates the partitions, moves the rows and attaches it again,
+/// in one transaction that keeps captured writes waiting and stops after [`DEFAULT_LOCK_TIMEOUT`]
+/// if it cannot lock the table. Event ids, transaction ids and times do not change.
+///
+/// # Errors
+///
+/// [`PartitionError::Database`] if the history cannot be read.
+pub async fn default_repair_sql(
+    pool: &PgPool,
+    schema: &str,
+) -> Result<Option<String>, PartitionError> {
+    match read_default_repair(pool, schema).await {
+        Err(err) if is_sqlstate(&err, SQLSTATE_INSUFFICIENT_PRIVILEGE) => Ok(None),
+        other => Ok(other?),
+    }
+}
+
+async fn read_default_repair(pool: &PgPool, schema: &str) -> Result<Option<String>, sqlx::Error> {
+    let mut tx = crate::begin_pinned(pool).await?;
+    // Needs no privilege on the history: the role that runs `--fix` may not read it.
+    let default_written: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM pg_catalog.pg_inherits i \
+             JOIN pg_catalog.pg_class p ON p.oid = i.inhparent AND p.relname = 'changes' \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.relnamespace AND n.nspname = $1 \
+             JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid AND c.relname = 'changes_default' \
+                                       AND c.relnamespace = n.oid AND c.relkind = 'r' \
+            WHERE pg_catalog.pg_relation_size(c.oid) > 0)",
+    )
+    .bind(schema)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !default_written {
+        return Ok(None);
+    }
+
+    // The owner role reads the rows; the transaction is rolled back, with the membership.
+    let owner = fetch_history_owner(&mut tx, schema).await?;
+    let user: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&mut *tx)
+        .await?;
+    let grant_mode = ensure_owner_membership(&mut tx, &owner).await?;
+    enter_owner_role(&mut tx, &owner).await?;
+    let schema_q = quote_ident(schema);
+    let months: Vec<(i32, i32)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT DISTINCT EXTRACT(YEAR FROM occurred_at AT TIME ZONE 'UTC')::int, \
+                EXTRACT(MONTH FROM occurred_at AT TIME ZONE 'UTC')::int \
+           FROM ONLY {schema_q}.changes_default ORDER BY 1, 2"
+    )))
+    .fetch_all(&mut *tx)
+    .await?;
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_catalog.pg_attribute a \
+           JOIN pg_catalog.pg_class c ON c.oid = a.attrelid AND c.relname = 'changes' \
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.nspname = $1 \
+          WHERE a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+    )
+    .bind(schema)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+
+    let months: Vec<YearMonth> = months
+        .into_iter()
+        .filter_map(|(year, month)| YearMonth::new(year, u8::try_from(month).ok()?))
+        .collect();
+    if months.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(render_default_repair(
+        schema,
+        &owner,
+        &user,
+        &grant_mode,
+        &months,
+        &columns,
+    )))
+}
+
+fn render_default_repair(
+    schema: &str,
+    owner: &str,
+    user: &str,
+    grant_mode: &OwnerGrantMode,
+    months: &[YearMonth],
+    columns: &[String],
+) -> String {
+    let schema_q = quote_ident(schema);
+    let columns_q: Vec<String> = columns.iter().map(|column| quote_ident(column)).collect();
+    let columns_q = columns_q.join(", ");
+    let mut statements = vec![
+        "BEGIN".to_owned(),
+        format!(
+            "SET LOCAL lock_timeout = {}",
+            quote_literal(DEFAULT_LOCK_TIMEOUT)
+        ),
+    ];
+    statements.extend(grant_mode.grant_sql(owner, user));
+    statements.push(format!("SET LOCAL ROLE {}", quote_ident(owner)));
+    statements.push(format!(
+        "LOCK TABLE {schema_q}.changes IN ACCESS EXCLUSIVE MODE"
+    ));
+    statements.push(format!(
+        "ALTER TABLE {schema_q}.changes DETACH PARTITION {schema_q}.changes_default"
+    ));
+    for month in months {
+        let partition = format!("{schema_q}.{}", quote_ident(&month.partition_name()));
+        let (start, end) = month.utc_bounds();
+        let (start, end) = (quote_literal(&start), quote_literal(&end));
+        statements.push(format!(
+            "CREATE TABLE {partition} PARTITION OF {schema_q}.changes FOR VALUES FROM ({start}) TO ({end})"
+        ));
+        statements.push(format!(
+            "WITH moved AS (DELETE FROM {schema_q}.changes_default \
+             WHERE occurred_at >= {start} AND occurred_at < {end} RETURNING *) \
+             INSERT INTO {partition} ({columns_q}) OVERRIDING SYSTEM VALUE SELECT {columns_q} FROM moved"
+        ));
+    }
+    statements.push(format!(
+        "ALTER TABLE {schema_q}.changes ATTACH PARTITION {schema_q}.changes_default DEFAULT"
+    ));
+    statements.push("SET LOCAL ROLE NONE".to_owned());
+    statements.extend(grant_mode.revoke_sql(owner, user));
+    statements.push("COMMIT".to_owned());
+    let mut sql = statements.join(";\n");
+    sql.push_str(";\n");
+    sql
 }
 
 async fn create_partition_with_savepoint(
@@ -983,6 +1127,42 @@ enum OwnerGrantMode {
     SetOption(String),
 }
 
+impl OwnerGrantMode {
+    /// Statement that lets `user` act as `owner`, as [`ensure_owner_membership`] runs it.
+    fn grant_sql(&self, owner: &str, user: &str) -> Option<String> {
+        let (owner_q, user_q) = (quote_ident(owner), quote_ident(user));
+        match self {
+            Self::None => None,
+            Self::SelfRow(Some(grantor)) => Some(format!(
+                "GRANT {owner_q} TO {user_q} WITH INHERIT FALSE, SET TRUE GRANTED BY {}",
+                quote_ident(grantor)
+            )),
+            Self::SelfRow(None) => Some(format!("GRANT {owner_q} TO {user_q}")),
+            Self::SetOption(grantor) => Some(format!(
+                "GRANT {owner_q} TO {user_q} WITH SET TRUE GRANTED BY {}",
+                quote_ident(grantor)
+            )),
+        }
+    }
+
+    /// Statement that takes back what [`Self::grant_sql`] granted.
+    fn revoke_sql(&self, owner: &str, user: &str) -> Option<String> {
+        let (owner_q, user_q) = (quote_ident(owner), quote_ident(user));
+        match self {
+            Self::None => None,
+            Self::SelfRow(Some(grantor)) => Some(format!(
+                "REVOKE {owner_q} FROM {user_q} GRANTED BY {}",
+                quote_ident(grantor)
+            )),
+            Self::SelfRow(None) => Some(format!("REVOKE {owner_q} FROM {user_q}")),
+            Self::SetOption(grantor) => Some(format!(
+                "REVOKE SET OPTION FOR {owner_q} FROM {user_q} GRANTED BY {}",
+                quote_ident(grantor)
+            )),
+        }
+    }
+}
+
 async fn ensure_owner_membership(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner: &str,
@@ -991,7 +1171,6 @@ async fn ensure_owner_membership(
         sqlx::query_scalar("SELECT pg_catalog.current_setting('server_version_num')::int")
             .fetch_one(&mut **tx)
             .await?;
-    let owner_q = quote_ident(owner);
 
     if server_version_num >= 160_000 {
         let has_set: bool =
@@ -1050,19 +1229,15 @@ async fn ensure_owner_membership(
         let current_user_name: String = sqlx::query_scalar("SELECT current_user::text")
             .fetch_one(&mut **tx)
             .await?;
-        let user_q = quote_ident(&current_user_name);
-        let grantor_q = quote_ident(&grantor_name);
-        if !has_grantor_row {
-            let sql = format!(
-                "GRANT {owner_q} TO {user_q} WITH INHERIT FALSE, SET TRUE GRANTED BY {grantor_q}"
-            );
+        let mode = if has_grantor_row {
+            OwnerGrantMode::SetOption(grantor_name)
+        } else {
+            OwnerGrantMode::SelfRow(Some(grantor_name))
+        };
+        if let Some(sql) = mode.grant_sql(owner, &current_user_name) {
             sqlx::query(AssertSqlSafe(sql)).execute(&mut **tx).await?;
-            return Ok(OwnerGrantMode::SelfRow(Some(grantor_name)));
         }
-
-        let sql = format!("GRANT {owner_q} TO {user_q} WITH SET TRUE GRANTED BY {grantor_q}");
-        sqlx::query(AssertSqlSafe(sql)).execute(&mut **tx).await?;
-        return Ok(OwnerGrantMode::SetOption(grantor_name));
+        return Ok(mode);
     }
 
     let has_member: bool =
@@ -1074,10 +1249,11 @@ async fn ensure_owner_membership(
         let current_user_name: String = sqlx::query_scalar("SELECT current_user::text")
             .fetch_one(&mut **tx)
             .await?;
-        let user_q = quote_ident(&current_user_name);
-        let sql = format!("GRANT {owner_q} TO {user_q}");
-        sqlx::query(AssertSqlSafe(sql)).execute(&mut **tx).await?;
-        return Ok(OwnerGrantMode::SelfRow(None));
+        let mode = OwnerGrantMode::SelfRow(None);
+        if let Some(sql) = mode.grant_sql(owner, &current_user_name) {
+            sqlx::query(AssertSqlSafe(sql)).execute(&mut **tx).await?;
+        }
+        return Ok(mode);
     }
 
     Ok(OwnerGrantMode::None)
@@ -1094,21 +1270,9 @@ async fn revoke_owner_membership(
     let current_user_name: String = sqlx::query_scalar("SELECT current_user::text")
         .fetch_one(&mut **tx)
         .await?;
-    let owner_q = quote_ident(owner);
-    let user_q = quote_ident(&current_user_name);
-    let sql = match mode {
-        OwnerGrantMode::None => return Ok(()),
-        OwnerGrantMode::SelfRow(Some(grantor)) => {
-            let grantor_q = quote_ident(&grantor);
-            format!("REVOKE {owner_q} FROM {user_q} GRANTED BY {grantor_q}")
-        }
-        OwnerGrantMode::SelfRow(None) => format!("REVOKE {owner_q} FROM {user_q}"),
-        OwnerGrantMode::SetOption(grantor) => {
-            let grantor_q = quote_ident(&grantor);
-            format!("REVOKE SET OPTION FOR {owner_q} FROM {user_q} GRANTED BY {grantor_q}")
-        }
-    };
-    sqlx::query(AssertSqlSafe(sql)).execute(&mut **tx).await?;
+    if let Some(sql) = mode.revoke_sql(owner, &current_user_name) {
+        sqlx::query(AssertSqlSafe(sql)).execute(&mut **tx).await?;
+    }
     Ok(())
 }
 

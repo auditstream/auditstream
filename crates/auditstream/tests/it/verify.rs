@@ -338,6 +338,7 @@ async fn fewer_than_three_months_ahead_fails_and_verify_fix_creates_partitions_a
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn missing_current_month_fails_before_any_row_lands_in_default_and_fix_names_blocked_months()
 {
     let db = TestDb::new().await.expect("create TestDb");
@@ -442,10 +443,31 @@ async fn missing_current_month_fails_before_any_row_lands_in_default_and_fix_nam
     assert!(kinds.contains(&"insufficient_partitions"), "{kinds:?}");
     assert!(kinds.contains(&"default_partition_rows"), "{kinds:?}");
 
-    // 4. A normal run without --fix has no blocked partitions.
+    let repair = report["repair_sql"]
+        .as_str()
+        .expect("repair SQL")
+        .to_owned();
+    assert!(
+        stderr.contains("run as the same role") && stderr.contains(&repair),
+        "{stderr}"
+    );
+
+    // 4. A normal run without --fix has no blocked partitions and no repair SQL.
     let out = verify(&["--format", "json"]);
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
     assert_eq!(report["blocked_partitions"], serde_json::json!([]));
+    assert_eq!(report["repair_sql"], serde_json::Value::Null);
+
+    // 5. Running the printed SQL makes verify pass, and --fix has nothing left to print (#214).
+    db.execute_batch(&repair).await.expect("run the repair SQL");
+    let out = verify(&["--fix", "--fail-on", "warning", "--format", "json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    assert_eq!(report["repair_sql"], serde_json::Value::Null);
 }
 
 #[tokio::test]

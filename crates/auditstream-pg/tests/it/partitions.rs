@@ -749,3 +749,124 @@ async fn partition_bot_with_admin_only_never_gains_permanent_inherit_on_ensure_a
     }
     let _ = admin.close().await;
 }
+
+/// The SQL of [`partitions::default_repair_sql`] moves rows of several months, as a superuser and
+/// as a migration role without SUPERUSER, and leaves the installation clean (#214).
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn default_repair_sql_moves_rows_of_every_month_as_superuser_and_as_migrator() {
+    use auditstream_pg::triggers::TableTriggerSpec;
+    use auditstream_pg::{migrations, verify};
+
+    let guard = TestDb::cluster_lock().await.expect("cluster lock");
+    for superuser in [true, false] {
+        let db = if superuser {
+            TestDb::new().await
+        } else {
+            TestDb::non_superuser().await
+        }
+        .expect("create TestDb");
+        let owner = ddl::default_owner_role(db.database_name());
+        let (server, _) = db.admin_url().rsplit_once('/').expect("admin URL");
+        let admin_url = format!("{server}/{}", db.database_name());
+        let mut admin = PgConnection::connect(&admin_url)
+            .await
+            .expect("superuser connection");
+        let specs = [TableTriggerSpec::new(
+            "public",
+            "note",
+            vec!["id".to_owned()],
+            Vec::new(),
+        )];
+        db.execute_batch("CREATE TABLE public.note (id int PRIMARY KEY, body text)")
+            .await
+            .expect("create table");
+        let stmts =
+            migrations::install_statements(&DdlOptions::new(DEFAULT_SCHEMA, vec![]), &specs)
+                .expect("install statements");
+        db.execute_statements(&stmts).await.expect("install");
+        assert_eq!(
+            partitions::default_repair_sql(db.pool(), DEFAULT_SCHEMA)
+                .await
+                .expect("no rows in DEFAULT"),
+            None
+        );
+
+        // Two months without a partition, one in the past and the current one.
+        let current = YearMonth::from_utc_datetime(time::OffsetDateTime::now_utc());
+        let owner_q = quote_ident(&owner);
+        admin
+            .execute(AssertSqlSafe(format!(
+                "DROP TABLE auditstream.{}; \
+                 INSERT INTO public.note VALUES (1, 'a'), (2, 'b'); \
+                 SET ROLE {owner_q}; \
+                 INSERT INTO auditstream.changes (event_id, occurred_at, xact_id, schema_name, table_name, op, record_id) \
+                   VALUES (gen_random_uuid(), '2025-01-31 23:59:59+00', pg_current_xact_id(), 'public', 'note', 'DELETE', '{{\"id\": 9}}'); \
+                 RESET ROLE;",
+                quote_ident(&current.partition_name())
+            )))
+            .await
+            .expect("rows in DEFAULT");
+        let snapshot = "SELECT string_agg(id || ' ' || xact_id || ' ' || occurred_at || ' ' || event_id, ',' ORDER BY id) \
+                          FROM auditstream.changes";
+        let before: String = sqlx::query_scalar(snapshot)
+            .fetch_one(&mut admin)
+            .await
+            .expect("history before");
+
+        let sql = partitions::default_repair_sql(db.pool(), DEFAULT_SCHEMA)
+            .await
+            .expect("repair SQL")
+            .expect("rows in DEFAULT");
+        assert_eq!(sql.contains("GRANT "), !superuser, "{sql}");
+        assert!(sql.contains("changes_2025_01"), "{sql}");
+        let mut runner = PgConnection::connect(db.url()).await.expect("connect");
+        runner
+            .execute(AssertSqlSafe(sql.clone()))
+            .await
+            .unwrap_or_else(|err| panic!("{err}\n{sql}"));
+
+        let after: String = sqlx::query_scalar(snapshot)
+            .fetch_one(&mut admin)
+            .await
+            .expect("history after");
+        assert_eq!(before, after, "no event changed");
+        let placed: Vec<String> = sqlx::query_scalar(
+            "SELECT tableoid::regclass::text || ' ' || count(*) FROM auditstream.changes GROUP BY tableoid ORDER BY 1",
+        )
+        .fetch_all(&mut admin)
+        .await
+        .expect("rows by partition");
+        assert_eq!(
+            placed,
+            [
+                "auditstream.changes_2025_01 1".to_owned(),
+                format!("auditstream.{} 2", current.partition_name()),
+            ]
+        );
+        // The migration role may not read the history, so the superuser verifies.
+        let admin_pool = auditstream_pg::connect(&admin_url).await.expect("connect");
+        let report = verify::check_with_options(
+            &admin_pool,
+            &verify::VerifyOptions::new(DEFAULT_SCHEMA, specs.to_vec()),
+        )
+        .await
+        .expect("verify");
+        assert!(report.is_clean(), "{:?}", report.findings);
+
+        // New writes land in the month again, with increasing ids.
+        db.execute("INSERT INTO public.note VALUES (3, 'c')")
+            .await
+            .expect("write after the repair");
+        let in_default: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM auditstream.changes_default")
+                .fetch_one(&mut admin)
+                .await
+                .expect("count DEFAULT");
+        assert_eq!(in_default, 0);
+        admin_pool.close().await;
+        admin.close().await.expect("close");
+        runner.close().await.expect("close");
+    }
+    drop(guard);
+}
