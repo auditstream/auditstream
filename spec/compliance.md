@@ -2,18 +2,20 @@
 
 *(Informative)* Tracks which specification features each implementation currently supports and verifies against conformance tests.
 
+The adapter columns describe the `main` branch of `auditstream-js`; releases after 0.3.0 target specification `0.2.0`.
+
 Each implementation column header declares the specification version it targets (see [spec/README.md](README.md#declaring-a-spec-version)).
 
 ## Matrix
 
-| Feature | engine SQL (`0.2.0`) | engine Rust (`0.2.0`) | `@auditstream/node` (`0.1.1`) | `@auditstream/prisma` (`0.1.1`) | `@auditstream/drizzle` (`0.1.1`) |
+| Feature | engine SQL (`0.2.0`) | engine Rust (`0.2.0`) | `@auditstream/node` (`0.2.0`) | `@auditstream/prisma` (`0.2.0`) | `@auditstream/drizzle` (`0.2.0`) |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | actor schema | `+` | `+` | `+` | `+` | `+` |
 | comment encode | `N/A` | `+` | `+` | `+` | `+` |
 | comment decode | `+` | `+` | `+` | `N/A` | `N/A` |
 | set_config transport | `+` | `+` | `+` | `+` | `N/A` |
 | precedence | `+` | `+` | `N/A` | `N/A` | `N/A` |
-| active-scope tags | `N/A` | `N/A` | `-` | `-` | `-` |
+| active-scope tags | `N/A` | `N/A` | `+` | `+` | `+` |
 | log_event | `+` | `+` | `+` | `N/A` | `N/A` |
 | capture triggers | `+` | `+` | `N/A` | `N/A` | `N/A` |
 | per-database owner role | `+` | `+` | `N/A` | `N/A` | `N/A` |
@@ -25,11 +27,10 @@ Each implementation column header declares the specification version it targets 
 - **engine SQL (`0.2.0`)**: Generated DDL, `auditstream.log_event()`, `auditstream.resolve_actor()`, and `auditstream.capture()` verified against `spec/conformance/transport/decode.json`, `precedence.json`, `capture/kit-t1-t9.json`, and `capture/edge-tables.json` on PostgreSQL 15–19 (`crates/auditstream-pg/tests/it/triggers.rs`).
 - **engine Rust (`0.2.0`)**: Codec, event model, and JSONL/CSV sinks verified against `spec/conformance/transport/` and `spec/schemas/event.schema.json` (`crates/auditstream-core`, `crates/auditstream-export`, and `crates/auditstream`).
 - **Per-database owner role**: generated SQL (derived or configured owner role, refusal of an owner role that serves another database or that other roles can act as, and the hand-over from a previous owner role) and `auditstream verify` (trusted migration roles) verified on PostgreSQL 15–19 (`crates/auditstream-pg/tests/it/owner_role.rs` and `crates/auditstream/tests/it/multi_database.rs`). Adapters never create or use the owner role.
-- **`@auditstream/node` (`0.1.1`)**: Actor validation, codec (`encodeScope`/`decodeScope`/`setConfigValue`), `audit.log()`, and `parseExportRecord()` verified against the pinned `spec-v0.1.1` fixtures (`packages/node/test/conformance.test.ts`). Transport precedence is resolved inside PostgreSQL triggers rather than in the adapter.
-- **`@auditstream/prisma` (`0.1.1`)**: Prisma 7 SQL comments plugin (`auditstream()`) and transaction-local `set_config` fallback (`auditTransaction()`) delegate actor validation and encoding to `@auditstream/node` and are verified end-to-end against PostgreSQL 15–19.
-- **`@auditstream/drizzle` (`0.1.1`)**: Driver wrappers (`wrapPgPool`, `wrapPostgresJs`, `wrapNeonHttp`) and Drizzle 1.x `auditComment()` delegate actor validation and encoding to `@auditstream/node` and are verified end-to-end against PostgreSQL 15–19. Users needing `set_config` with Drizzle call `setConfigValue()` from `@auditstream/node` directly.
-
-- **Active-scope tags**: Added for spec `0.2.0` (`spec/conformance/transport/active-scope.json`). The `@auditstream/node` driver wrappers (re-exported by `@auditstream/drizzle`) rewrite statement text; the `@auditstream/prisma` plugin only appends. Marked `-` until an implementation declares spec `0.2.0` and passes the fixture.
+- **`@auditstream/node` (`0.2.0`)**: Actor validation, codec (`encodeScope`/`decodeScope`/`setConfigValue`), `audit.log()`, and `parseExportRecord()` verified against the pinned `spec-v0.2.0` fixtures (`packages/node/test/conformance.test.ts`). The action rules of `audit.log()` are compared with `log_event()` of engine 0.2.0 on PostgreSQL 15–19 (`packages/node/test/integration/log-engine.test.ts`). Transport precedence is resolved inside PostgreSQL triggers rather than in the adapter.
+- **`@auditstream/prisma` (`0.2.0`)**: Prisma 7 SQL comments plugin (`auditstream()`) and transaction-local `set_config` fallback (`auditTransaction()`) delegate actor validation and encoding to `@auditstream/node` and are verified end-to-end against PostgreSQL 15–19.
+- **`@auditstream/drizzle` (`0.2.0`)**: Driver wrappers (`wrapPgPool`, `wrapPostgresJs`, `wrapNeonHttp`) and Drizzle 1.x `auditComment()` delegate actor validation and encoding to `@auditstream/node` and are verified end-to-end against PostgreSQL 15–19. Users needing `set_config` with Drizzle call `setConfigValue()` from `@auditstream/node` directly.
+- **Active-scope tags**: `spec/conformance/transport/active-scope.json` runs through the `@auditstream/node` driver wrappers, which rewrite statement text (`packages/node/test/active-scope.test.ts`), and through the `@auditstream/prisma` plugin, which only appends (`packages/prisma/test/active-scope.test.ts`). `@auditstream/drizzle` re-exports the same wrappers; a test checks that they are the same functions.
 
 ## Legend
 
