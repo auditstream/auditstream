@@ -669,8 +669,11 @@ pub(crate) struct CaptureConfig {
     /// Excluded columns (`schema.table.column`).
     pub(crate) exclude: Vec<String>,
     /// Application PostgreSQL roles: migrations grant them `USAGE`, `SELECT` on `changes` and
-    /// `EXECUTE` on `log_event()`; `verify` checks them for Row-Level Security bypasses.
+    /// `EXECUTE` on `log_event()`; `verify` checks that they cannot bypass the history.
     pub(crate) app_roles: Vec<String>,
+    /// Configured application roles that `verify --app-role` leaves out of the checks. They keep
+    /// the privileges the migration granted them.
+    pub(crate) unchecked_app_roles: Vec<String>,
     /// Read-only PostgreSQL roles: migrations grant them `USAGE` and `SELECT` on `changes` only.
     pub(crate) reader_roles: Vec<String>,
     /// Owner role of the history schema; `None` derives one per database.
@@ -788,6 +791,7 @@ impl Config {
             tables: file.capture.tables,
             exclude: file.capture.exclude,
             app_roles: file.capture.app_roles,
+            unchecked_app_roles: Vec::new(),
             reader_roles: file.capture.reader_roles,
             owner_role: file.capture.owner_role,
             migrator_roles: file.capture.migrator_roles,
@@ -852,7 +856,11 @@ fn apply_command_overrides(
         Command::Init(args) => apply_init_overrides(args, capture, migrations),
         Command::Export(args) => apply_export_overrides(args, export),
         Command::Verify(args) if !args.app_role.is_empty() => {
-            capture.app_roles.clone_from(&args.app_role);
+            let configured = std::mem::replace(&mut capture.app_roles, args.app_role.clone());
+            capture.unchecked_app_roles = configured
+                .into_iter()
+                .filter(|role| !args.app_role.contains(role))
+                .collect();
         }
         Command::Verify(_) | Command::Status(_) | Command::History(_) => {}
     }
@@ -868,6 +876,12 @@ fn apply_init_overrides(
     }
     if !args.exclude.is_empty() {
         capture.exclude.clone_from(&args.exclude);
+    }
+    // Never replaces the configured roles: the migration revokes the privileges of unlisted ones.
+    for role in &args.app_role {
+        if !capture.app_roles.contains(role) {
+            capture.app_roles.push(role.clone());
+        }
     }
     if let Some(format) = args.migrations {
         migrations.format = Some(format);
@@ -1033,6 +1047,7 @@ batch_size = 250
             overridden.capture.app_roles,
             vec!["override_a", "override_b"]
         );
+        assert_eq!(overridden.capture.unchecked_app_roles, vec!["app_user"]);
 
         for bad_role in ["", "app\0user"] {
             let cli_bad_role =

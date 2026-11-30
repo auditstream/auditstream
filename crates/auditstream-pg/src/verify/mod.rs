@@ -222,10 +222,12 @@ pub struct VerifyOptions {
     pub tables: Vec<TableTriggerSpec>,
     /// Configured application PostgreSQL roles (`capture.app_roles`): the roles besides the owner
     /// role and [`READER_ROLES`] that may hold privileges on the audit schema, `changes` and
-    /// `log_event()`, and that are checked for Row-Level Security bypasses (`SUPERUSER`,
-    /// `BYPASSRLS`, or membership in the owner role) when RLS is enabled on
-    /// `{audit_schema}.changes`.
+    /// `log_event()`. They must not be able to change the history or stop its capture, and are
+    /// checked for Row-Level Security bypasses (`SUPERUSER`, `BYPASSRLS`, or membership in the
+    /// owner role) when RLS is enabled on `{audit_schema}.changes`.
     pub app_roles: Vec<String>,
+    /// Application roles that keep the privileges of `app_roles` and are not checked themselves.
+    pub unchecked_app_roles: Vec<String>,
     /// Configured read-only PostgreSQL roles (`capture.reader_roles`): they may hold `USAGE` on
     /// the audit schema and `SELECT` on `changes`, nothing on `log_event()`, and are checked for
     /// Row-Level Security bypasses like `app_roles`.
@@ -252,6 +254,7 @@ impl VerifyOptions {
             audit_schema: audit_schema.into(),
             tables,
             app_roles: Vec::new(),
+            unchecked_app_roles: Vec::new(),
             reader_roles: Vec::new(),
             owner_role: None,
             migrator_roles: None,
@@ -279,6 +282,14 @@ impl VerifyOptions {
     #[must_use]
     pub fn with_app_roles(mut self, app_roles: Vec<String>) -> Self {
         self.app_roles = app_roles;
+        self
+    }
+
+    /// Configures application roles that may hold the same privileges as `app_roles` and are not
+    /// checked themselves.
+    #[must_use]
+    pub fn with_unchecked_app_roles(mut self, roles: Vec<String>) -> Self {
+        self.unchecked_app_roles = roles;
         self
     }
 
@@ -485,7 +496,13 @@ async fn run_checks(
     )
     .await?;
     check_session_replication_role_acl(tx, &mut findings).await?;
-    let allowed_roles = allowed_reader_roles(&options.app_roles, &options.reader_roles);
+    let granted_app_roles: Vec<String> = options
+        .app_roles
+        .iter()
+        .chain(&options.unchecked_app_roles)
+        .cloned()
+        .collect();
+    let allowed_roles = allowed_reader_roles(&granted_app_roles, &options.reader_roles);
     check_schema_security(
         tx,
         &options.audit_schema,
@@ -500,6 +517,14 @@ async fn run_checks(
         &options.audit_schema,
         &options.app_roles,
         &options.reader_roles,
+        &mut findings,
+    )
+    .await?;
+    check_app_role_isolation(
+        tx,
+        owner_role,
+        &options.app_roles,
+        &options.tables,
         &mut findings,
     )
     .await?;
@@ -543,7 +568,7 @@ async fn run_checks(
             tx,
             &options.audit_schema,
             owner_role,
-            &options.app_roles,
+            &granted_app_roles,
             spec,
             &mut findings,
         )
@@ -2856,6 +2881,94 @@ async fn check_app_role_privileges(
                 row.missing.join(", ")
             ),
         });
+    }
+    Ok(())
+}
+
+#[derive(Debug, FromRow)]
+struct AppRoleIsolationRow {
+    role_name: String,
+    superuser: bool,
+    createrole: bool,
+    in_owner_role: bool,
+    owned_tables: Vec<String>,
+}
+
+/// Reports application roles that can change the history or stop its capture: superusers, roles
+/// with `CREATEROLE`, owners of audited tables (who can disable the triggers) and members of the
+/// owner role, directly or through a role they belong to.
+async fn check_app_role_isolation(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_role: &str,
+    app_roles: &[String],
+    tables: &[TableTriggerSpec],
+    findings: &mut Vec<Finding>,
+) -> Result<(), sqlx::Error> {
+    if app_roles.is_empty() {
+        return Ok(());
+    }
+    let schemas: Vec<&str> = tables.iter().map(|spec| spec.schema.as_str()).collect();
+    let names: Vec<&str> = tables.iter().map(|spec| spec.table.as_str()).collect();
+    // `MEMBER` covers INHERIT, SET and ADMIN memberships, also indirect ones. It is true for every
+    // role when the role is a superuser, so the other columns exclude superusers.
+    let rows: Vec<AppRoleIsolationRow> = sqlx::query_as(
+        "SELECT r.rolname::text AS role_name, \
+                EXISTS (SELECT 1 FROM pg_catalog.pg_roles g \
+                         WHERE g.rolsuper AND pg_catalog.pg_has_role(r.oid, g.oid, 'MEMBER')) AS superuser, \
+                NOT r.rolsuper AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles g \
+                         WHERE g.rolcreaterole AND NOT g.rolsuper \
+                           AND pg_catalog.pg_has_role(r.oid, g.oid, 'MEMBER')) AS createrole, \
+                NOT r.rolsuper AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles o \
+                         WHERE o.rolname = $2 \
+                           AND pg_catalog.pg_has_role(r.oid, o.oid, 'MEMBER')) AS in_owner_role, \
+                CASE WHEN r.rolsuper THEN ARRAY[]::text[] ELSE ARRAY( \
+                  SELECT pg_catalog.format('%I.%I', n.nspname, c.relname) \
+                    FROM ROWS FROM (pg_catalog.unnest($3::text[]), pg_catalog.unnest($4::text[])) AS t(nspname, relname) \
+                    JOIN pg_catalog.pg_namespace n ON n.nspname = t.nspname::pg_catalog.name \
+                    JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.relname::pg_catalog.name \
+                   WHERE pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') \
+                   ORDER BY 1) END AS owned_tables \
+           FROM pg_catalog.pg_roles r \
+          WHERE r.rolname = ANY ($1::text[]::pg_catalog.name[]) \
+          ORDER BY 1",
+    )
+    .bind(app_roles)
+    .bind(owner_role)
+    .bind(schemas)
+    .bind(names)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for row in rows {
+        let mut reasons = Vec::new();
+        if row.superuser {
+            reasons.push("is a superuser or a member of one".to_owned());
+        }
+        if row.createrole {
+            reasons.push("has CREATEROLE or is a member of a role with it".to_owned());
+        }
+        if row.in_owner_role {
+            reasons.push(format!("is a member of the owner role `{owner_role}`"));
+        }
+        if !row.owned_tables.is_empty() {
+            reasons.push(format!(
+                "owns, or is a member of the owner of, {}",
+                row.owned_tables.join(", ")
+            ));
+        }
+        if !reasons.is_empty() {
+            findings.push(Finding {
+                kind: FindingKind::UnsafePrivileges,
+                severity: Severity::Error,
+                table: None,
+                object: row.role_name.clone(),
+                detail: format!(
+                    "app role `{}` can change the history or stop its capture: it {}",
+                    row.role_name,
+                    reasons.join(" and ")
+                ),
+            });
+        }
     }
     Ok(())
 }

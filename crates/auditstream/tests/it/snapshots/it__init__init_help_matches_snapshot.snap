@@ -30,6 +30,14 @@ Options:
       --exclude <SCHEMA.TABLE.COLUMN>
           Column to exclude from row images (`schema.table.column`), repeatable
 
+      --app-role <ROLE>
+          Application PostgreSQL role that may read the history and call `log_event()` (repeatable, added to `capture.app_roles`)
+
+      --schema <SCHEMA>
+          Audit schema name (defaults to `auditstream`)
+          
+          [env: AUDITSTREAM_SCHEMA=]
+
       --migrations <MIGRATIONS>
           Migration format to generate (`prisma`, `drizzle`, or `sql`)
 
@@ -38,22 +46,17 @@ Options:
           - drizzle: Drizzle SQL migration directory
           - sql:     Plain SQL migration files
 
-      --schema <SCHEMA>
-          Audit schema name (defaults to `auditstream`)
-          
-          [env: AUDITSTREAM_SCHEMA=]
+  -v, --verbose...
+          Increase log verbosity (`-v` info, `-vv` debug)
 
       --out <DIR>
           Output directory for generated migration files (defaults per format)
 
-  -v, --verbose...
-          Increase log verbosity (`-v` info, `-vv` debug)
+  -q, --quiet
+          Silence warnings and info logs (errors only)
 
       --dry-run
           Print generated migration SQL to stdout without writing any files or updating config
-
-  -q, --quiet
-          Silence warnings and info logs (errors only)
 
       --log-format <LOG_FORMAT>
           Format for stderr log messages

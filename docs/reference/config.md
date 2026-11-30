@@ -25,7 +25,7 @@ Values resolve in strict order (first non-empty source wins; empty environment v
 | `schema` | string (`[A-Za-z_][A-Za-z0-9_]*`, max 63 bytes, not `pg_*` or `information_schema`) | `auditstream` | `--schema` | `AUDITSTREAM_SCHEMA` |
 | `capture.tables` | list of `schema.table` | `[]` | `init --table` | none |
 | `capture.exclude` | list of `schema.table.column` (non-primary-key columns only) | `[]` | `init --exclude` | none |
-| `capture.app_roles` | list of PostgreSQL role names | `[]` | `verify --app-role` (`verify` and `status` only) | none |
+| `capture.app_roles` | list of PostgreSQL role names | `[]` | `init --app-role` (adds), `verify --app-role` (replaces the checked roles) | none |
 | `capture.reader_roles` | list of PostgreSQL role names | `[]` | none | none |
 | `capture.owner_role` | role name (`[a-z_][a-z0-9_]*`, max 63 bytes, not `pg_*`, `public`, or `none`) | derived from the database name (`auditstream_owner_<name>_<hash>`) | none | none |
 | `capture.migrator_roles` | list of PostgreSQL role names | the database owner | none | none |

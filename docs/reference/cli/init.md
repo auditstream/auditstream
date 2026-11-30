@@ -19,10 +19,11 @@ auditstream [GLOBAL OPTIONS] init [OPTIONS]
 | `--migrations` | `prisma`, `drizzle`, or `sql` | `migrations.format` in config, or autodetected from workspace | Target migration format |
 | `--table` | `<[schema.]table>` | `capture.tables` in config | Table to audit (repeatable; unqualified names default to `public`) |
 | `--exclude` | `<schema.table.column>` | `capture.exclude` in config | Column omitted from `before` and `after` images (repeatable) |
+| `--app-role` | PostgreSQL role name | none | Application role that may read the history and call `log_event()` (repeatable). It is added to `capture.app_roles` and written to `auditstream.toml`; it never removes a configured role, because the migration revokes the privileges of unlisted ones |
 | `--out` | `<dir>` | Format default (below) | Output directory for generated migration files |
 | `--dry-run` | — | off | Print generated SQL on stdout without writing any files or changing config |
 
-Flags override the corresponding keys in `auditstream.toml`.
+Flags other than `--app-role` override the corresponding keys in `auditstream.toml`.
 Unqualified CLI `--table <name>` values resolve to `public.<name>` and are written normalized as `public.<name>` in `auditstream.toml`.
 They never resolve through the database's or the role's `search_path`: the CLI runs every query in a transaction that sets `search_path = pg_catalog, pg_temp` for that transaction only.
 Tables read from `auditstream.toml` (`capture.tables`) and `--exclude` entries require explicit schema qualification.

@@ -51,7 +51,7 @@ Options:
           [env: AUDITSTREAM_SCHEMA=]
 
       --app-role <ROLE>
-          Application PostgreSQL role checked for RLS bypasses when RLS is enabled on `changes` (repeatable)
+          Application PostgreSQL role to check instead of those in `capture.app_roles` (repeatable)
 
   -v, --verbose...
           Increase log verbosity (`-v` info, `-vv` debug)

@@ -60,6 +60,10 @@ pub(crate) struct Args {
     #[arg(long, value_name = "SCHEMA.TABLE.COLUMN")]
     pub(crate) exclude: Vec<String>,
 
+    /// Application PostgreSQL role that may read the history and call `log_event()` (repeatable, added to `capture.app_roles`).
+    #[arg(long, value_name = "ROLE")]
+    pub(crate) app_role: Vec<String>,
+
     /// Migration format to generate (`prisma`, `drizzle`, or `sql`).
     #[arg(long, value_enum)]
     pub(crate) migrations: Option<MigrationFormat>,
@@ -214,6 +218,7 @@ fn write_migrations_and_config(
                 &config.file_path,
                 &selection.canonical_tables,
                 &selection.canonical_excludes,
+                &config.capture.app_roles,
                 format,
                 out_dir,
             )?;
@@ -468,6 +473,7 @@ fn update_config_file(
     path: &Path,
     tables: &[String],
     exclude: &[String],
+    app_roles: &[String],
     format: MigrationFormat,
     dir: &Path,
 ) -> anyhow::Result<()> {
@@ -476,6 +482,15 @@ fn update_config_file(
     let capture = ensure_table(&mut doc, "capture");
     capture["tables"] = value(string_array(tables));
     capture["exclude"] = value(string_array(exclude));
+    // Keeps the formatting and comments of a list that does not change.
+    let configured: Vec<&str> = capture
+        .get("app_roles")
+        .and_then(Item::as_array)
+        .map(|roles| roles.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if configured != app_roles {
+        capture["app_roles"] = value(string_array(app_roles));
+    }
 
     let migrations = ensure_table(&mut doc, "migrations");
     migrations["format"] = value(format_name(format));
@@ -679,6 +694,7 @@ mod tests {
             &cfg_path,
             &["public.invoice".to_owned()],
             &[],
+            &[],
             MigrationFormat::Sql,
             Path::new("migrations"),
         )
@@ -707,6 +723,7 @@ mod tests {
         update_config_file(
             &fresh_path,
             &["public.invoice".to_owned()],
+            &[],
             &[],
             MigrationFormat::Sql,
             Path::new("migrations"),
@@ -737,6 +754,7 @@ mod tests {
             &sym_live,
             &["public.invoice".to_owned()],
             &[],
+            &[],
             MigrationFormat::Sql,
             Path::new("migrations"),
         )
@@ -748,6 +766,7 @@ mod tests {
         let err = update_config_file(
             &sym_dangling,
             &["public.invoice".to_owned()],
+            &[],
             &[],
             MigrationFormat::Sql,
             Path::new("migrations"),
@@ -773,6 +792,7 @@ mod tests {
         let err = update_config_file(
             &broken_path,
             &["public.invoice".to_owned()],
+            &[],
             &[],
             MigrationFormat::Sql,
             Path::new("migrations"),

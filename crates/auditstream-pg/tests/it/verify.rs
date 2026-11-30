@@ -2401,3 +2401,107 @@ async fn rls_safety_checks_detect_forced_missing_select_hidden_default_and_bypas
     app_pool.close().await;
     exp_pool.close().await;
 }
+
+/// Application roles that can change the history or stop its capture are errors (#212).
+#[tokio::test]
+async fn app_roles_that_can_tamper_are_reported() {
+    use auditstream_pg::ddl::quote_ident;
+
+    let mut db = TestDb::new().await.expect("create TestDb");
+    create_invoice_table(&db).await;
+    let specs = vec![invoice_spec(vec!["password_hash"])];
+    let app = format!("ap_app_{}", db.database_name());
+    let group = format!("ap_group_{}", db.database_name());
+    let (app_q, group_q) = (quote_ident(&app), quote_ident(&group));
+    db.track_role(&app);
+    db.track_role(&group);
+
+    let guard = TestDb::cluster_lock().await.expect("cluster lock");
+    db.execute_batch(&format!("CREATE ROLE {app_q}; CREATE ROLE {group_q};"))
+        .await
+        .expect("create roles");
+    let stmts =
+        migrations::install_statements(&DdlOptions::new(DEFAULT_SCHEMA, vec![app.clone()]), &specs)
+            .expect("compose install statements");
+    db.execute_statements(&stmts).await.expect("install");
+    drop(guard);
+    let pool = auditstream_pg::connect(db.url()).await.expect("connect");
+    let owner: String = sqlx::query_scalar(
+        "SELECT pg_catalog.pg_get_userbyid(nspowner)::text FROM pg_catalog.pg_namespace \
+          WHERE nspname = 'auditstream'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("owner role");
+    let owner_q = quote_ident(&owner);
+    let options = verify::VerifyOptions::new(DEFAULT_SCHEMA, specs.clone())
+        .with_app_roles(vec![app.clone(), "no_such_role".to_owned()]);
+
+    let clean = verify::check_with_options(&pool, &options)
+        .await
+        .expect("verify");
+    assert!(clean.is_clean(), "{:?}", clean.findings);
+
+    for (setup, expected) in [
+        (
+            format!("ALTER ROLE {app_q} SUPERUSER"),
+            "is a superuser or a member of one".to_owned(),
+        ),
+        (
+            format!("ALTER ROLE {group_q} SUPERUSER; GRANT {group_q} TO {app_q}"),
+            "is a superuser or a member of one".to_owned(),
+        ),
+        (
+            format!("ALTER ROLE {app_q} CREATEROLE"),
+            "has CREATEROLE or is a member of a role with it".to_owned(),
+        ),
+        (
+            format!("ALTER ROLE {group_q} CREATEROLE; GRANT {group_q} TO {app_q}"),
+            "has CREATEROLE or is a member of a role with it".to_owned(),
+        ),
+        (
+            format!("ALTER TABLE public.invoice OWNER TO {app_q}"),
+            "owns, or is a member of the owner of, public.invoice".to_owned(),
+        ),
+        (
+            format!("ALTER TABLE public.invoice OWNER TO {group_q}; GRANT {group_q} TO {app_q}"),
+            "owns, or is a member of the owner of, public.invoice".to_owned(),
+        ),
+        (
+            format!("GRANT {owner_q} TO {app_q}"),
+            format!("is a member of the owner role `{owner}`"),
+        ),
+        (
+            format!("GRANT {owner_q} TO {app_q} WITH ADMIN OPTION"),
+            format!("is a member of the owner role `{owner}`"),
+        ),
+        (
+            format!("GRANT {owner_q} TO {group_q}; GRANT {group_q} TO {app_q}"),
+            format!("is a member of the owner role `{owner}`"),
+        ),
+    ] {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::raw_sql(AssertSqlSafe(setup.clone()))
+            .execute(&mut *tx)
+            .await
+            .expect("apply the risky privilege");
+        let report = verify::check_in_transaction(&mut tx, &options)
+            .await
+            .expect("verify");
+        let details: Vec<&str> = report
+            .errors()
+            .filter(|f| f.kind == FindingKind::UnsafePrivileges && f.object == app)
+            .map(|f| f.detail.as_str())
+            .collect();
+        assert_eq!(
+            details,
+            [format!(
+                "app role `{app}` can change the history or stop its capture: it {expected}"
+            )],
+            "after {setup}"
+        );
+        tx.rollback().await.expect("roll back");
+    }
+
+    pool.close().await;
+}
