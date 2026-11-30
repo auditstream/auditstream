@@ -447,31 +447,91 @@ jobs:
           psql "$AUDITSTREAM_DATABASE_URL" -v ON_ERROR_STOP=1 -c \
             "ALTER TABLE public.invoice ENABLE TRIGGER auditstream_update;"
           auditstream verify --format json | jq -e '.ok == true and (.findings | length) == 0' >/dev/null
-      - name: Verify docker-compose.yml quickstart end to end
+      - name: Verify docker-compose.yml quickstart with the released image
         id: quickstart
         env:
           AUDITSTREAM_PG_PORT: "55432"
-        run: |
-          set -euo pipefail
-          out_log="$(mktemp)"
-          trap 'rm -rf "$out_log"' EXIT
-          docker compose up --abort-on-container-exit --exit-code-from quickstart --no-color | tee "$out_log"
-
-          grep -Fq "ok: no findings" "$out_log"
-          events="$(sed -n 's/^.*quickstart-1[[:space:]]*| //p' "$out_log" | grep '^{' || true)"
-          test "$(printf '%s\n' "$events" | wc -l | tr -d '[:space:]')" -eq 2
-          printf '%s\n' "$events" | jq -se '
-            length == 2
-            and any(.[]; .op == "INSERT" and .actor.type == "user" and .actor.id == "usr_42" and .actor_source == "comment")
-            and any(.[]; .op == "UPDATE" and .actor.type == "ai_agent" and .actor.id == "billing-agent" and .actor.onBehalfOf.id == "usr_42" and .actor_source == "comment")
-          ' >/dev/null
-          if printf '%s\n' "$events" | grep -Eq 'password_hash|hash_initial|hash_rotated'; then
-            echo "FAIL: excluded password_hash leaked into quickstart history output" >&2
-            exit 1
-          fi
+        run: bash .github/scripts/check-quickstart.sh
       - name: Tear down docker-compose.yml quickstart
         if: always() && (steps.quickstart.outcome == 'success' || steps.quickstart.outcome == 'failure' || steps.quickstart.outcome == 'cancelled')
         run: docker compose down -v
+
+  image:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the musl binary with the release profile
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          cargo build --profile dist --locked --target x86_64-unknown-linux-musl -p auditstream
+      - name: Build the container image and run the CLI in it
+        run: |
+          set -euo pipefail
+          mkdir -p dist-bin/amd64
+          cp target/x86_64-unknown-linux-musl/dist/auditstream dist-bin/amd64/auditstream
+          docker build --build-arg TARGETARCH=amd64 -t auditstream:ci .
+          expected="auditstream $(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "auditstream") | .version')"
+          test "$(docker run --rm auditstream:ci --version)" = "$expected"
+          test "$(docker image inspect auditstream:ci --format '{{.Config.User}}')" = "nonroot:nonroot"
+      - name: Verify docker-compose.yml quickstart with the image of this commit
+        id: quickstart
+        env:
+          AUDITSTREAM_IMAGE: auditstream:ci
+          AUDITSTREAM_PG_PORT: "55432"
+        run: bash .github/scripts/check-quickstart.sh
+      - name: Tear down docker-compose.yml quickstart
+        if: always() && (steps.quickstart.outcome == 'success' || steps.quickstart.outcome == 'failure' || steps.quickstart.outcome == 'cancelled')
+        run: docker compose down -v
+
+  windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest
+      - name: Build and run the CLI
+        run: |
+          set -euo pipefail
+          cargo build --locked -p auditstream
+          ./target/debug/auditstream.exe --version
+          ./target/debug/auditstream.exe export --help >/dev/null
+      - name: Run Postgres-independent crate tests
+        run: cargo nextest run --locked --profile ci -p auditstream-core -p auditstream-export
 
   ci-ok:
     if: always()
@@ -486,6 +546,8 @@ jobs:
       - msrv
       - deny
       - setup-action
+      - image
+      - windows
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

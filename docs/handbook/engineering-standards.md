@@ -34,11 +34,12 @@ Each repository has one command that runs every quality gate locally, the same g
 
 | Workflow | Runs |
 | --- | --- |
-| `ci.yml` | Format first, then lint, tests, docs, MSRV and dependency checks in parallel, on every pull request |
+| `ci.yml` | Format, lint, tests, docs, MSRV, dependency checks, the container image and a Windows build, on every pull request |
 | `pr-title.yml` | Conventional Commits check on the pull request title |
 | `labels.yml` | Syncs labels from `.github/labels.yml` |
 | `audit.yml` | Daily advisory scan |
 | `nightly.yml` | Benchmarks and the ORM `latest` and `rc` matrix |
+| `release-builds.yml` (engine) | Every release artifact, on the release pull request and on changes to the build |
 | `release-plz.yml`, `release.yml` (engine) | Release pull request, tag, binaries |
 | `release.yml` (auditstream-js) | Changesets release pull request and npm publish |
 

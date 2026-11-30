@@ -1,0 +1,139 @@
+# Builds every release artifact with dist before the tag exists, on the pull
+# requests that can break it: the release pull request and changes to the build.
+# It reads the matrix of dist, publishes nothing and holds no write permission.
+name: Release builds
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "Dockerfile"
+      - "dist-workspace.toml"
+      - "rust-toolchain.toml"
+      - ".github/scripts/install-dist.sh"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/release-builds.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dist
+        run: bash .github/scripts/install-dist.sh x86_64-unknown-linux-gnu
+      - name: Read the build matrix
+        id: plan
+        run: |
+          set -euo pipefail
+          dist plan --output-format=json > plan.json
+          jq -e '.ci.github.artifacts_matrix.include | length == 7' plan.json
+          echo "matrix=$(jq -c '.ci.github.artifacts_matrix' plan.json)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.targets[0] }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      DIST_ARGS: ${{ matrix.dist_args }}
+      HOST: ${{ matrix.host }}
+      TARGET: ${{ matrix.targets[0] }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dist
+        run: bash .github/scripts/install-dist.sh "$HOST"
+      - name: Install musl-tools
+        if: endsWith(matrix.targets[0], '-musl')
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+      - name: Build the artifacts
+        run: |
+          set -euo pipefail
+          read -ra args <<< "$DIST_ARGS"
+          dist build --print=linkage "${args[@]}"
+      - name: Run the binary
+        if: matrix.targets[0] != 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          bin="$(find target -type f \( -name auditstream -o -name auditstream.exe \) -path "*${TARGET}/dist/*" | head -n 1)"
+          "$bin" --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: artifacts-build-local-${{ matrix.targets[0] }}
+          path: |
+            target/distrib/auditstream-*.tar.xz
+            target/distrib/auditstream-*.zip
+            target/distrib/auditstream-*.sha256
+          retention-days: 1
+          if-no-files-found: error
+
+  global:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dist
+        run: bash .github/scripts/install-dist.sh x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: artifacts-build-local-*
+          path: target/distrib/
+          merge-multiple: true
+      - name: Build the installers, the npm package and the formula
+        run: |
+          set -euo pipefail
+          dist build --artifacts=global
+          for f in auditstream-installer.sh auditstream-installer.ps1 auditstream-npm-package.tar.gz auditstream.rb; do
+            test -s "target/distrib/$f"
+          done
+
+  # The only job that needs an Apple silicon runner. Nothing waits for it.
+  run-on-apple-silicon:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: artifacts-build-local-aarch64-apple-darwin
+      - name: Run the binary built on Intel
+        run: |
+          set -euo pipefail
+          tar -xJf auditstream-aarch64-apple-darwin.tar.xz
+          bin=auditstream-aarch64-apple-darwin/auditstream
+          test "$(lipo -archs "$bin")" = arm64
+          codesign --verify "$bin"
+          "$bin" --version
