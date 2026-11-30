@@ -432,7 +432,9 @@ async fn pagination_ack_monotonicity_precision_filters_and_lookup_work_as_select
     let mut reader = PgEventSource::with_default_schema(reader_pool.clone(), Cursor::new(0, 0));
     let mut batches = 0usize;
     let mut all_events = Vec::new();
-    let mut saved_after_first_batch: Option<Cursor> = None;
+    // Cursor of the first batch and its number of events: one or two, because transactions of
+    // concurrent tests on the same server hold back the snapshot window.
+    let mut first_batch: Option<(Cursor, usize)> = None;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while all_events.len() < 5 && Instant::now() < deadline {
@@ -440,8 +442,8 @@ async fn pagination_ack_monotonicity_precision_filters_and_lookup_work_as_select
             assert!(batch.events.len() <= 2);
             let cursor = batch.cursor.expect("batch has cursor");
             reader.ack(&cursor).await.expect("ack");
-            if saved_after_first_batch.is_none() {
-                saved_after_first_batch = Some(cursor);
+            if first_batch.is_none() {
+                first_batch = Some((cursor, batch.events.len()));
             }
             batches += 1;
             all_events.extend(batch.events);
@@ -458,7 +460,7 @@ async fn pagination_ack_monotonicity_precision_filters_and_lookup_work_as_select
 
     // Verify ack never moves backwards!
     let highest_acked = reader.acked_cursor();
-    let earlier = saved_after_first_batch.expect("first batch cursor");
+    let (earlier, first_len) = first_batch.expect("first batch cursor");
     assert!(highest_acked > earlier);
     reader.ack(&earlier).await.expect("ack earlier is no-op");
     assert_eq!(
@@ -467,13 +469,18 @@ async fn pagination_ack_monotonicity_precision_filters_and_lookup_work_as_select
         "ack must never move cursor backwards"
     );
 
-    // Verify restarting from `earlier` resumes strictly after the first 2 events (yielding remaining 3)!
+    // Verify restarting from `earlier` resumes strictly after the first batch, with the same events.
     let mut resumed = PgEventSource::with_default_schema(reader_pool.clone(), earlier);
-    let resumed_events = drain_until(&mut resumed, 10, 3, Duration::from_secs(5)).await;
-    assert_eq!(resumed_events.len(), 3);
-    assert_eq!(resumed_events[0].event_id, all_events[2].event_id);
-    assert_eq!(resumed_events[1].event_id, all_events[3].event_id);
-    assert_eq!(resumed_events[2].event_id, all_events[4].event_id);
+    let remaining = &all_events[first_len..];
+    let resumed_events =
+        drain_until(&mut resumed, 10, remaining.len(), Duration::from_secs(5)).await;
+    assert_eq!(
+        resumed_events
+            .iter()
+            .map(|ev| ev.event_id)
+            .collect::<Vec<_>>(),
+        remaining.iter().map(|ev| ev.event_id).collect::<Vec<_>>(),
+    );
 
     // Verify exact field mapping & 29-digit numeric precision preserved verbatim!
     let first = &all_events[0];
