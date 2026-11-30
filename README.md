@@ -48,7 +48,7 @@ docker run --rm ghcr.io/auditstream/auditstream:0.2.2 --help
 
 - **PowerShell (Windows):** `powershell -ExecutionPolicy Bypass -c "irm https://github.com/auditstream/auditstream/releases/latest/download/auditstream-installer.ps1 | iex"`
 - **From source (Cargo):** `cargo install --path crates/auditstream --locked`
-- **Verify releases:** archives and container images publish [SLSA build attestations](https://github.com/auditstream/auditstream/attestations) (`gh attestation verify <artifact> -R auditstream/auditstream`).
+- **Verify releases:** archives and container images publish [SLSA build attestations](https://github.com/auditstream/auditstream/attestations) (`gh attestation verify <artifact> -R auditstream/auditstream`); so do the installers, the npm package and the Homebrew formula from 0.2.3 on. The shell installer and Homebrew check the SHA-256 of the archive they download; the npm package and the PowerShell installer do from 0.2.3 on.
 
 ## Quick start
 

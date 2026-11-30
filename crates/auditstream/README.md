@@ -12,10 +12,10 @@ npm i -g auditstream
 
 Shell, PowerShell, Homebrew and container installs are in the [repository README](https://github.com/auditstream/auditstream#install).
 
-The npm package downloads the binary of its own version from the GitHub release, during the installation or on the first run, and does not check its checksum ([#227](https://github.com/auditstream/auditstream/issues/227)). To check the provenance of a binary, download the archive from the [release](https://github.com/auditstream/auditstream/releases) and run:
+The npm package downloads the binary of its own version from the GitHub release, during the installation or on the first run, and checks it against the SHA-256 in the package. npm shows the provenance of the package itself; `npm audit signatures` checks it. To check the provenance of any release file, download it from the [release](https://github.com/auditstream/auditstream/releases) and run:
 
 ```sh
-gh attestation verify <archive> -R auditstream/auditstream
+gh attestation verify <file> -R auditstream/auditstream
 ```
 
 ## Use

@@ -182,7 +182,9 @@ jobs:
       - build-local-artifacts
     runs-on: "ubuntu-22.04"
     permissions:
+      "attestations": "write"
       "contents": "read"
+      "id-token": "write"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       BUILD_MANIFEST_NAME: target/distrib/global-dist-manifest.json
@@ -209,6 +211,7 @@ jobs:
         run: |
           dist build ${{ needs.plan.outputs.tag-flag }} --output-format=json "--artifacts=global" > dist-manifest.json
           echo "dist ran successfully"
+          node .github/scripts/harden-installers.mjs target/distrib dist-manifest.json
 
           # Parse out what we just built and upload it to scratch storage
           echo "paths<<EOF" >> "$GITHUB_OUTPUT"
@@ -216,6 +219,15 @@ jobs:
           echo "EOF" >> "$GITHUB_OUTPUT"
 
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
+      - name: Attest
+        if: ${{ needs.plan.outputs.publishing == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/auditstream-v') }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            target/distrib/auditstream-npm-package.tar.gz
+            target/distrib/auditstream-installer.sh
+            target/distrib/auditstream-installer.ps1
+            target/distrib/auditstream.rb
       - name: "Upload artifacts"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
