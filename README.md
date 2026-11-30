@@ -89,6 +89,16 @@ OCCURRED_AT                  OP      TABLE           RECORD_ID  ACTOR        ACT
 Stop the container with `docker stop as-readme`.
 Follow the full walkthrough in [Record your first audit trail](docs/tutorials/first-audit-trail.md).
 
+### Keep the monthly partitions ahead
+
+Auditstream runs no daemon. `init` creates the partitions of the current month and the next three; a scheduled job must create the following ones. Run it at least once a month, from cron or [from CI](docs/how-to/verify-in-ci.md#maintain-monthly-partitions-automatically):
+
+```text
+0 6 * * 1 AUDITSTREAM_DATABASE_URL="..." auditstream verify --fix
+```
+
+Without it nothing is lost: later events are stored in `changes_default`, `verify` fails, and `verify --fix` prints the SQL that moves them.
+
 ## Measured performance
 
 Capture runs in the writing transaction, so its cost depends on what limits your writes. 0.2.0 on PostgreSQL 19.0, 2026-11-29 ([raw output](bench/results/0.2.0/README.md)):

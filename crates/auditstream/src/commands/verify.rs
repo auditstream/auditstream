@@ -74,6 +74,7 @@ struct VerifyJsonReport {
     months_covered_ahead: u32,
     created_partitions: Vec<String>,
     blocked_partitions: Vec<String>,
+    repair_sql: Option<String>,
     findings: Vec<VerifyFinding>,
 }
 
@@ -98,6 +99,8 @@ pub(crate) fn run(args: &Args, config: &Config) -> anyhow::Result<()> {
 struct FixedPartitions {
     created: Vec<String>,
     blocked: Vec<String>,
+    /// SQL that moves the rows of `changes_default` into monthly partitions.
+    repair_sql: Option<String>,
 }
 
 async fn ensure_partitions_if_requested(
@@ -153,9 +156,25 @@ async fn ensure_partitions_if_requested(
             ),
         );
     }
+    let repair_sql = partitions::default_repair_sql(pool, &config.schema)
+        .await
+        .map_err(|err| anyhow!("failed to read changes_default: {err}"))
+        .exit_code(Exit::Database)?;
+    if let Some(sql) = &repair_sql {
+        let shown: Vec<String> = sql.lines().map(sanitize_terminal).collect();
+        logging::emit_note(
+            config.log_format,
+            config.quiet,
+            &format!(
+                "fix: to move the rows of changes_default into monthly partitions, run as the same role (captured writes wait while it runs):\n\n{}\n",
+                shown.join("\n")
+            ),
+        );
+    }
     Ok(FixedPartitions {
         created: created_partitions,
         blocked,
+        repair_sql,
     })
 }
 
@@ -279,6 +298,7 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
         months_covered_ahead: history_stats.months_covered_ahead,
         created_partitions: fixed.created,
         blocked_partitions: fixed.blocked,
+        repair_sql: fixed.repair_sql,
         findings,
     };
 
@@ -436,7 +456,7 @@ fn kind_and_hint(finding: &Finding) -> (&'static str, String) {
         ),
         FindingKind::DefaultPartitionRows => (
             "default_partition_rows",
-            "Move rows out of changes_default into monthly partitions, then run `auditstream verify --fix`."
+            "Run `auditstream verify --fix`: it prints the SQL that moves the rows into monthly partitions."
                 .to_owned(),
         ),
         FindingKind::InvalidExclusion => (
@@ -692,6 +712,7 @@ mod tests {
             months_covered_ahead: 3,
             created_partitions: Vec::new(),
             blocked_partitions: Vec::new(),
+            repair_sql: None,
             findings: findings.to_vec(),
         });
         assert!(
@@ -808,6 +829,7 @@ mod tests {
             months_covered_ahead: 3,
             created_partitions: Vec::new(),
             blocked_partitions: Vec::new(),
+            repair_sql: None,
             findings: vec![VerifyFinding {
                 severity: "error",
                 kind: "disabled",

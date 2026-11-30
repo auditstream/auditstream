@@ -8,6 +8,7 @@ expression: "String::from_utf8_lossy(&json_out.stdout).into_owned()"
   "months_covered_ahead": 3,
   "created_partitions": [],
   "blocked_partitions": [],
+  "repair_sql": null,
   "findings": [
     {
       "severity": "error",
