@@ -35,7 +35,7 @@ body:
       label: Environment
       description: Auditstream version, PostgreSQL version, OS, and pooler/provider if applicable.
       placeholder: |
-        - Auditstream: 0.2.0
+        - Auditstream: 0.2.1
         - PostgreSQL: 16.15
         - OS: Linux x86_64
         - Pooler/provider: PgBouncer 1.26 (transaction mode)

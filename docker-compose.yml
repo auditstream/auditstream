@@ -28,12 +28,12 @@ services:
     build:
       context: .
       dockerfile_inline: |
-        ARG AUDITSTREAM_IMAGE=ghcr.io/auditstream/auditstream:0.2.0
+        ARG AUDITSTREAM_IMAGE=ghcr.io/auditstream/auditstream:0.2.1
         FROM $${AUDITSTREAM_IMAGE} AS cli
         FROM postgres:18-alpine
         COPY --from=cli /usr/local/bin/auditstream /usr/local/bin/auditstream
       args:
-        AUDITSTREAM_IMAGE: ${AUDITSTREAM_IMAGE:-ghcr.io/auditstream/auditstream:0.2.0}
+        AUDITSTREAM_IMAGE: ${AUDITSTREAM_IMAGE:-ghcr.io/auditstream/auditstream:0.2.1}
     user: postgres
     depends_on:
       postgres:
