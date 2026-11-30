@@ -20,7 +20,7 @@ fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 archive="cargo-dist-${host}.${ext}"
-curl --proto '=https' --tlsv1.2 -LsSf --retry 3 -o "$work/$archive" \
+curl --proto '=https' --tlsv1.2 -LsSf --retry 5 --retry-delay 5 --retry-all-errors -o "$work/$archive" \
   "https://github.com/axodotdev/cargo-dist/releases/download/v${version}/${archive}"
 if command -v sha256sum >/dev/null; then
   actual="$(sha256sum < "$work/$archive" | cut -d' ' -f1)"
