@@ -10,6 +10,8 @@ use proptest::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::spec_version::declared_version;
+
 fn conformance_transport_dir() -> PathBuf {
     std::env::var_os("CARGO_MANIFEST_DIR")
         .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from)
@@ -98,7 +100,7 @@ fn passes_every_conformance_transport_encode_fixture() {
     let path = conformance_transport_dir().join("encode.json");
     let raw = fs::read_to_string(&path).expect("read transport/encode.json");
     let file: EncodeFixtureFile = serde_json::from_str(&raw).expect("parse encode.json");
-    assert_eq!(file.spec, "0.1.0");
+    assert_eq!(file.spec, declared_version());
     assert!(file.cases.len() >= 10);
 
     for case in file.cases {
@@ -150,7 +152,7 @@ fn passes_every_conformance_transport_decode_fixture() {
     let path = conformance_transport_dir().join("decode.json");
     let raw = fs::read_to_string(&path).expect("read transport/decode.json");
     let file: DecodeFixtureFile = serde_json::from_str(&raw).expect("parse decode.json");
-    assert_eq!(file.spec, "0.1.0");
+    assert_eq!(file.spec, declared_version());
     assert!(file.cases.len() >= 10);
 
     for case in file.cases {
@@ -181,7 +183,7 @@ fn passes_every_conformance_transport_precedence_fixture() {
     let path = conformance_transport_dir().join("precedence.json");
     let raw = fs::read_to_string(&path).expect("read transport/precedence.json");
     let file: PrecedenceFixtureFile = serde_json::from_str(&raw).expect("parse precedence.json");
-    assert_eq!(file.spec, "0.1.0");
+    assert_eq!(file.spec, declared_version());
     assert!(file.cases.len() >= 5);
 
     for case in file.cases {

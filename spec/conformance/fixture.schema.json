@@ -1,15 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://auditstream.dev/schemas/spec/0.1.0/fixture.schema.json",
+  "$id": "https://auditstream.dev/schemas/spec/0.2.0/fixture.schema.json",
   "title": "Auditstream Conformance Fixture File",
-  "description": "Validates every Auditstream 0.1.0 conformance fixture file under spec/conformance/.",
+  "description": "Validates every Auditstream 0.2.0 conformance fixture file under spec/conformance/.",
   "type": "object",
   "required": ["spec", "kind", "cases"],
   "additionalProperties": false,
   "properties": {
     "spec": {
       "type": "string",
-      "const": "0.1.0"
+      "const": "0.2.0"
     },
     "kind": {
       "type": "string",

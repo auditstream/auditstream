@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://auditstream.dev/schemas/spec/0.1.0/actor.schema.json",
+  "$id": "https://auditstream.dev/schemas/spec/0.2.0/actor.schema.json",
   "title": "Auditstream Actor and Context Payload",
-  "description": "Actor and optional context payload defined by Auditstream Specification 0.1.0.",
+  "description": "Actor and optional context payload defined by Auditstream Specification 0.2.0.",
   "type": "object",
   "required": ["type", "id"],
   "additionalProperties": true,
