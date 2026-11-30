@@ -55,13 +55,13 @@ fail() {
 }
 
 p="$(install good)"
-[ ! -e "$p/failed" ] || { cat "$p/npm.log" >&2; fail "npm install of the real archive failed"; }
-[ "$("$p/node_modules/.bin/auditstream" --version)" = "auditstream $version" ] || fail "npm: wrong version"
+[[ ! -e "$p/failed" ]] || { cat "$p/npm.log" >&2; fail "npm install of the real archive failed"; }
+[[ "$("$p/node_modules/.bin/auditstream" --version)" = "auditstream $version" ]] || fail "npm: wrong version"
 p="$(install good --ignore-scripts)"
-[ "$("$p/node_modules/.bin/auditstream" --version)" = "auditstream $version" ] || fail "npm --ignore-scripts: wrong version"
+[[ "$("$p/node_modules/.bin/auditstream" --version)" = "auditstream $version" ]] || fail "npm --ignore-scripts: wrong version"
 
 p="$(install bad)"
-[ -e "$p/failed" ] || fail "npm installed a replaced archive"
+[[ -e "$p/failed" ]] || fail "npm installed a replaced archive"
 grep -q "SHA-256 mismatch for $archive" "$p/npm.log" || { cat "$p/npm.log" >&2; fail "npm: no mismatch reported"; }
 p="$(install bad --ignore-scripts)"
 for attempt in 1 2; do
@@ -79,12 +79,12 @@ export HOME="$work/home" CARGO_HOME="$work/home/.cargo" AUDITSTREAM_NO_MODIFY_PA
 mkdir -p "$HOME"
 AUDITSTREAM_DOWNLOAD_URL="http://127.0.0.1:${port}/good" sh "$distrib/auditstream-installer.sh" > "$work/sh.log" 2>&1 \
   || { cat "$work/sh.log" >&2; fail "shell installer of the real archive failed"; }
-[ "$("$CARGO_HOME/bin/auditstream" --version)" = "auditstream $version" ] || fail "shell: wrong version"
+[[ "$("$CARGO_HOME/bin/auditstream" --version)" = "auditstream $version" ]] || fail "shell: wrong version"
 rm -rf "$HOME/.cargo"
 if AUDITSTREAM_DOWNLOAD_URL="http://127.0.0.1:${port}/bad" sh "$distrib/auditstream-installer.sh" > "$work/sh.log" 2>&1; then
   fail "shell installer accepted a replaced archive"
 fi
-[ ! -e "$CARGO_HOME/bin/auditstream" ] || fail "shell installer installed a replaced archive"
+[[ ! -e "$CARGO_HOME/bin/auditstream" ]] || fail "shell installer installed a replaced archive"
 
 (cd "$distrib" && sha256sum --check --quiet --ignore-missing sha256.sum) || fail "sha256.sum does not match"
 echo "npm and shell installers: the real archives install, replaced ones are refused."

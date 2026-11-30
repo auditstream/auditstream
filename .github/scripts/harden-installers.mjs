@@ -16,6 +16,8 @@ const [distrib, manifestPath] = process.argv.slice(2);
 if (distrib === undefined || manifestPath === undefined) {
   throw new Error("usage: harden-installers.mjs <distrib directory> <dist-manifest.json>");
 }
+// GNU tar of the ubuntu runner, by path so that PATH cannot replace it.
+const TAR = "/usr/bin/tar";
 const NPM_TARBALL = "auditstream-npm-package.tar.gz";
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
 
@@ -42,7 +44,7 @@ function replaceOnce(text, search, replacement, what) {
 const unpacked = mkdtempSync(join(tmpdir(), "auditstream-npm-"));
 try {
   const tarball = join(distrib, NPM_TARBALL);
-  execFileSync("tar", ["-xzf", tarball, "-C", unpacked]);
+  execFileSync(TAR, ["-xzf", tarball, "-C", unpacked]);
 
   const packageJson = join(unpacked, "package", "package.json");
   const pkg = JSON.parse(readFileSync(packageJson, "utf8"));
@@ -87,7 +89,7 @@ try {
   );
   writeFileSync(installer, js);
 
-  execFileSync("tar", [
+  execFileSync(TAR, [
     "--sort=name",
     "--owner=0",
     "--group=0",
