@@ -216,7 +216,7 @@ If your architecture already uses **application-layer envelope encryption** (for
 - `changed[]` still detects modifications to encrypted columns.
 - Encryption keys stay strictly outside PostgreSQL and its backups.
 
-Treat application-layer envelope encryption as **defense-in-depth** alongside [minimization](#practical-v01x-minimization-playbook) and [bounded partition retention](#bounded-retention-and-monthly-partition-disposal) — not as a standalone replacement for keeping direct PII off immutable logs (EDPB Guidelines 02/2025).
+Treat application-layer envelope encryption as **defense-in-depth** alongside [minimization](#practical-v02x-minimization-playbook) and [bounded partition retention](#bounded-retention-and-monthly-partition-disposal) — not as a standalone replacement for keeping direct PII off immutable logs (EDPB Guidelines 02/2025).
 
 ## Emergency break-glass DBA runbook (accidental PII misconfiguration only)
 
