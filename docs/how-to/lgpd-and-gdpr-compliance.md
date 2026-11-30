@@ -1,34 +1,41 @@
 # Minimize PII and Enforce Retention Under LGPD and GDPR
 
-This guide provides a practical engineering blueprint for operating Auditstream under Brazil's **LGPD** (Lei nº 13.709/2018), the **EU GDPR** (Regulation (EU) 2016/679), and the **UK GDPR** on Auditstream, together with the roadmap.
+This guide lists what Brazil's **LGPD** (Lei nº 13.709/2018), the **EU GDPR** (Regulation (EU) 2016/679) and the **UK GDPR** say about the data an audit trail keeps, and shows how to keep personal data out of Auditstream, how long to keep the history, and what can be erased.
 
-> **Not legal advice:** This document maps Auditstream's technical controls to statutory articles and regulatory guidance so engineers, DPOs, and auditors share an accurate baseline. Confirm retention periods, legal bases, and sector rules with your Data Protection Officer or legal counsel. The "Engineering implication" columns and the sections on erasure are engineering readings that no lawyer has reviewed. Sources were last checked on 2026-11-27.
+> **Not legal advice:** No lawyer has reviewed this guide. It quotes or summarizes the sources and describes what Auditstream does; it does not say which legal basis, retention period or erasure duty applies to you. Ask your Data Protection Officer or legal counsel. Sources were last checked on 2026-11-27, and the LGPD and Marco Civil articles and EDPB Guidelines 02/2025 again on 2026-11-30.
 
-## Legal-basis map
+## What Auditstream does
 
-Audit logs are not governed by consent-only erasure rules, nor are they exempt from data minimization. Every compliant deployment combines a valid legal basis with strict **minimization at capture** and **bounded retention**.
+| Topic | Behavior |
+| --- | --- |
+| **What it records** | For every audited row: `before` and `after` without the columns in `capture.exclude`, the `changed` columns, the actor and the optional context. A `DELETE` stores the whole remaining row in `before`. |
+| **Retention** | It keeps every event until you remove the monthly partition. Nothing expires automatically in `v0.2.x`. |
+| **Erasure** | It has no command that erases one person from the history. Backups, WAL archives and exports are outside its control. |
 
-### LGPD (Lei nº 13.709/2018)
+## Legal references
 
-| Provision | Role for audit logs | Engineering implication |
-| --- | --- | --- |
-| **Art. 7º, II** | Compliance with a legal or regulatory obligation (where applicable: **Marco Civil da Internet, Lei nº 12.965/2014, Art. 15** — 6-month minimum application-access log retention for for-profit legal-entity internet application providers; **BACEN CMN Resolution 4.893/2021** and **BCB Resolution 85/2021**, as amended by CMN 5.274/2025 and BCB 538/2025, for BACEN-regulated financial and payment institutions) | Where a statutory or sector mandate applies, retaining the audit metadata it covers is not optional. The Marco Civil sets a minimum period; the BACEN resolutions do not set one for audit logs: each institution defines its retention per type of processing. |
-| **Art. 7º, VI** | Regular exercise of rights in judicial, administrative, or arbitral proceedings | Supports bounded audit retention for dispute, chargeback, and incident defense. |
-| **Art. 7º, IX** | Legitimate interest (security, fraud prevention, and accountability) | Requires a balancing test and strict minimization of logged attributes; **cannot** justify logging sensitive personal data (*dados pessoais sensíveis*, governed by Art. 11). |
-| **Art. 16, I** | Retention after termination of processing when needed to fulfill a legal or regulatory obligation | Retention must remain **bounded** to the applicable statutory or regulatory window, not indefinite. |
-| **Art. 18, VI** | Right to elimination of personal data processed **with the data subject's consent** (Art. 7º, I) | Does **not** override statutory audit logs held under Art. 7º, II / Art. 16, I — do not conflate consent-based deletion with security log obligations. |
-| **Art. 6º, III (*Necessidade*) & Art. 18, IV** | Minimization and right to anonymization, blocking, or elimination of **unnecessary or excessive** data | **The real LGPD liability for audit trails:** duplicating direct PII (`cpf`, `email`, `phone`, home address) into an append-only history table is excessive even when retaining security metadata is legally mandated. |
+### LGPD and Brazilian sector rules
 
-### EU/UK GDPR and European regulatory guidance
+| Source | What it says |
+| --- | --- |
+| **[LGPD](https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2018/lei/l13709.htm) Art. 6º, III** | Necessity: processing is limited to the minimum needed for its purposes, with data that is pertinent, proportional and not excessive. |
+| **LGPD Art. 7º, II, VI and IX** | Among the legal bases: a legal or regulatory obligation (II), the regular exercise of rights in judicial, administrative or arbitral proceedings (VI), and legitimate interests (IX). For legitimate interests, Art. 10 § 1º allows only the data strictly necessary for the intended purpose. Art. 11 governs sensitive personal data. |
+| **LGPD Art. 16, I** | Data may be kept after processing ends to comply with a legal or regulatory obligation. |
+| **LGPD Art. 18, IV and VI** | The data subject may request the anonymization, blocking or elimination of unnecessary or excessive data (IV), and the elimination of data processed with consent, except in the cases of Art. 16 (VI). |
+| **[Marco Civil da Internet](https://www.planalto.gov.br/ccivil_03/_ato2011-2014/2014/lei/l12965.htm) (Lei nº 12.965/2014), Art. 15** | Internet application providers that are legal entities acting for profit keep application access logs (date, time and IP address) for 6 months. |
+| **[CMN Resolution 4.893/2021](https://www.bcb.gov.br/estabilidadefinanceira/exibenormativo?tipo=Resolu%C3%A7%C3%A3o%20CMN&numero=4893)** and **[BCB Resolution 85/2021](https://www.bcb.gov.br/estabilidadefinanceira/exibenormativo?tipo=Resolu%C3%A7%C3%A3o%20BCB&numero=85)**, as amended by CMN 5.274/2025 and BCB 538/2025 | Cybersecurity rules for the financial and payment institutions that BACEN regulates. They do not set a minimum retention period for audit logs; each institution defines its retention per type of processing. |
 
-| Source | Guidance for audit logs | Engineering implication |
-| --- | --- | --- |
-| **GDPR Art. 6(1)(c) & (f)** | Lawful bases for audit logging: compliance with a legal obligation (**6(1)(c)**) or legitimate interests (**6(1)(f)**, subject to a balancing test and Art. 21 right to object) | Must always be paired with **Art. 5(1)(c)** (*data minimisation*) and **Art. 5(1)(e)** (*storage limitation*). |
-| **GDPR Art. 17(3)(b) & (e)** | Erasure exemptions for compliance with a legal obligation under Union/Member State (or UK domestic) law and for establishment, exercise, or defense of legal claims | Narrow exemptions that cover minimized security metadata — not excessive copies of direct PII stored in audit rows. |
-| **[EDPB Guidelines 01/2025](https://www.edpb.europa.eu/our-work-tools/documents/public-consultations/2025/guidelines-012025-pseudonymisation_en)** (*Pseudonymisation*, consultation draft of January 2025) and **[CJEU C-413/23 P](https://curia.europa.eu/juris/liste.jsf?num=C-413/23)** (*EDPS v SRB*, September 2025) | The draft treats pseudonymous data as personal data whenever remaining attributes or auxiliary information allow singling out an individual; the judgment narrows this to whoever can reasonably re-identify the person | Orphaned opaque IDs (such as `usr_42`) are **not automatically anonymous** after deleting a user profile — minimization must still be paired with **bounded retention**. |
-| **EDPB Guidelines 02/2025** (*Blockchain technologies*, v2.0 adopted July 2026) | Recommends keeping direct personal data off immutable logs; warns that key destruction (**crypto-shredding**) is **not** an automatic, unconditional Art. 17 safe harbor | Keep direct PII out of `auditstream.changes` at capture time rather than relying on post-hoc log rewriting or key destruction. |
-| **[CNIL Délibération 2021-122](https://www.cnil.fr/fr/la-cnil-publie-une-recommandation-relative-aux-mesures-de-journalisation)** (non-binding recommendation) | Recommends a rolling **6 to 12 month** log retention ceiling unless sector law, litigation, or specific risk justifies a longer period | Matches monthly `auditstream.changes_YYYY_MM` partition expiration cleanly. |
-| **[UK ICO, right to erasure](https://ico.org.uk/for-organisations/uk-gdpr-guidance-and-resources/individual-rights/individual-rights/right-to-erasure/)** (page under review after the Data (Use and Access) Act 2025) | Backup data that cannot be erased at once must be put "beyond use": not used for any other purpose, and kept only until it is replaced on an established schedule. The four-safeguard test often quoted comes from the 2012 guidance under the Data Protection Act 1998 | Active `auditstream.changes` relies on minimization plus a lawful basis or erasure exemption; treat **PostgreSQL backups, WAL/PITR timelines, and segregated WORM archives** as beyond-use stores guarded against resurrecting deleted PII on restore until scheduled expiration. |
+### EU and UK GDPR, and European guidance
+
+| Source | What it says |
+| --- | --- |
+| **[GDPR](https://eur-lex.europa.eu/eli/reg/2016/679/oj) Art. 5(1)(c) and (e)** | Data minimisation and storage limitation. |
+| **GDPR Art. 6(1)(c) and (f)** | Among the lawful bases: compliance with a legal obligation, and legitimate interests. Art. 21 gives a right to object to the latter. |
+| **GDPR Art. 17(3)(b) and (e)** | Exceptions to erasure for compliance with a legal obligation and for the establishment, exercise or defence of legal claims. |
+| **[EDPB Guidelines 01/2025](https://www.edpb.europa.eu/our-work-tools/documents/public-consultations/2025/guidelines-012025-pseudonymisation_en)** (*Pseudonymisation*, consultation draft of January 2025) and **[CJEU C-413/23 P](https://curia.europa.eu/juris/liste.jsf?num=C-413/23)** (*EDPS v SRB*, September 2025) | The draft treats pseudonymous data as personal data whenever remaining attributes or auxiliary information allow singling out an individual; the judgment narrows this to whoever can reasonably re-identify the person. |
+| **[EDPB Guidelines 02/2025](https://www.edpb.europa.eu/our-work-tools/documents/public-consultations/2025/guidelines-022025-processing-personal-data_en)** (*Blockchain technologies*, v2.0 adopted on 7 July 2026) | Written for blockchains. Recommendation 2 is to store additional personal data off the chain. Paragraph 51 says that after the decryption key is deleted the data stays unintelligible "at least until the algorithm is broken" or decryption techniques advance enough. |
+| **[CNIL Délibération 2021-122](https://www.cnil.fr/fr/la-cnil-publie-une-recommandation-relative-aux-mesures-de-journalisation)** (non-binding recommendation) | Recommends keeping logs on a rolling 6 to 12 months unless sector law, litigation or a specific risk justifies longer. |
+| **[UK ICO, right to erasure](https://ico.org.uk/for-organisations/uk-gdpr-guidance-and-resources/individual-rights/individual-rights/right-to-erasure/)** (page under review after the Data (Use and Access) Act 2025) | Backup data that cannot be erased at once must be put "beyond use": not used for any other purpose, and kept only until it is replaced on an established schedule. The four-safeguard test often quoted comes from the 2012 guidance under the Data Protection Act 1998. |
 
 ## Practical `v0.2.x` minimization playbook
 
@@ -108,7 +115,7 @@ Operational caveats for Pattern B on `v0.2.x`:
 
 `auditstream.changes` is range-partitioned by UTC month (`auditstream.changes_YYYY_MM`), so expiring old audit history is an `O(1)` metadata drop with zero `DELETE` bloat or vacuum storms.
 
-Size your retention window between your applicable mandatory/contractual **floors** (for example 6 completed prior months under Marco Civil Art. 15 where applicable, or 12 months total — with at least the most recent 3 months immediately available for analysis and months 4–12 optionally in off-host WORM storage — under PCI-DSS v4.0.1 Req 10.5.1) and applicable storage-limitation **ceilings** (for example CNIL Délibération 2021-122's rolling 6–12 month recommendation unless sector law or specific risk justifies longer). Always retain the **current UTC month plus `N` full prior UTC months** so retention floors are never clipped mid-month.
+Choose the retention window with your counsel. It sits between the **floors** that apply to you (for example 6 completed prior months where Marco Civil Art. 15 applies, or 12 months total — with at least the most recent 3 months immediately available for analysis and months 4–12 optionally in off-host WORM storage — under [PCI DSS](https://www.pcisecuritystandards.org/document_library/) v4.0.1 Req. 10.5.1, a standard and not law) and the **ceilings** (for example CNIL Délibération 2021-122's rolling 6–12 month recommendation unless sector law or specific risk justifies longer). Always retain the **current UTC month plus `N` full prior UTC months** so retention floors are never clipped mid-month.
 
 ### Pre-drop checklist (`v0.2.x`)
 
@@ -199,14 +206,14 @@ Run `auditstream verify` after TX2 to confirm `ok: no findings` (including zero 
 
 ### Why Auditstream does not ship an `auditstream erase` CLI command
 
-- **Works against log protection controls:** the standards PCI DSS v4.0.1 (Req. 10.3.2) and ISO/IEC 27001:2022 (A.8.15), which are not law, ask for audit logs to be protected from alteration. A CLI tool that changes `auditstream.changes` would work against that.
+- **Removes the append-only property:** application roles cannot change `auditstream.changes`. A CLI command that rewrites it would remove that property for whoever can run it. The standards [PCI DSS](https://www.pcisecuritystandards.org/document_library/) v4.0.1 (Req. 10.3.2) and [ISO/IEC 27001:2022](https://www.iso.org/standard/27001) (A.8.15), which are not law, ask for audit logs to be protected from alteration.
 - **Gives a false DSAR erasure guarantee:** Running row-level `DELETE` or `UPDATE` on `auditstream.changes` does not erase plaintext from PostgreSQL MVCC dead tuples (until `VACUUM` / page reuse), WAL archives and PITR timelines, database snapshots and backups, external SIEMs, or WORM object-storage exports ([#112](https://github.com/auditstream/auditstream/issues/112)).
 - **No universal subject index and cursor fragility:** Per [ADR-0008](../decisions/0008-history-lookup-index.md), `auditstream.changes` intentionally indexes `record_id` rather than arbitrary cross-table subject graphs, and deleting rows can invalidate an active export cursor's saved `anchor` row (exiting `3` on the next export).
 
 ### Why in-trigger crypto-shredding is not built
 
 - Generic database triggers do not know cross-table data-subject ownership graphs, would make every captured row more expensive, cannot preserve JSONB `changed[]` diffing over per-subject ciphertexts, and would store keys inside the same database backup trust domain unless coupled to external network KMS calls inside every transaction.
-- **EDPB Guidelines 02/2025**, written for blockchains, say in substance that destroying encryption keys is **not** an automatic, unconditional GDPR Art. 17 erasure safe harbor.
+- Deleting a key leaves the ciphertext in the history. The [EDPB Guidelines 02/2025](#eu-and-uk-gdpr-and-european-guidance), written for blockchains, describe how long that keeps the data unintelligible.
 
 ### Pattern that works today: application-layer envelope encryption
 
@@ -216,7 +223,7 @@ If your architecture already uses **application-layer envelope encryption** (for
 - `changed[]` still detects modifications to encrypted columns.
 - Encryption keys stay strictly outside PostgreSQL and its backups.
 
-Treat application-layer envelope encryption as **defense-in-depth** alongside [minimization](#practical-v02x-minimization-playbook) and [bounded partition retention](#bounded-retention-and-monthly-partition-disposal) — not as a standalone replacement for keeping direct PII off immutable logs (EDPB Guidelines 02/2025).
+Treat application-layer envelope encryption as **defense-in-depth** alongside [minimization](#practical-v02x-minimization-playbook) and [bounded partition retention](#bounded-retention-and-monthly-partition-disposal) — it does not replace keeping direct PII out of the history.
 
 ## Emergency break-glass DBA runbook (accidental PII misconfiguration only)
 
