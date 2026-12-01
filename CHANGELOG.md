@@ -3,6 +3,16 @@
 All notable changes to Auditstream are documented in this file.
 
 
+## [0.2.5] - 2026-12-01
+
+### Bug Fixes
+- **(pg)** export a large transaction without sorting the remaining rows for each batch ([#282](https://github.com/auditstream/auditstream/pull/282))
+
+### Documentation
+- write PostgreSQL in full ([#274](https://github.com/auditstream/auditstream/pull/274))
+
+
+
 ## [0.2.4] - 2026-11-30
 
 ### Bug Fixes
