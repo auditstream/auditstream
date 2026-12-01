@@ -90,7 +90,7 @@ jobs:
           git worktree add --detach "$BASE" "$tag"
           (cd "$BASE" && cargo xtask bench "${options[@]}" --json-out "$BASE/bench-report.json")
           status=0
-          cargo xtask bench "${options[@]}" --compare "$BASE/bench-report.json" --max-regression-pct 20 \
+          cargo xtask bench "${options[@]}" --compare "$BASE/bench-report.json" --max-regression-pct 10 \
             --markdown-out bench-report.md --json-out bench-report.json || status=$?
           if [ -f bench-report.md ]; then cat bench-report.md >> "$GITHUB_STEP_SUMMARY"; fi
           exit "$status"

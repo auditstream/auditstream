@@ -21,7 +21,7 @@ DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres \
   cargo xtask bench --markdown-out bench-report.md --json-out bench-report.json
 ```
 
-The scheduled nightly workflow (`.github/workflows/nightly.yml`) runs the suite twice on the same runner, first on the latest release and then on `main`, with `--duration 15 --samples 3 --warmup-secs 2 --bulk-runs 5 --export-rows 25000 --history-runs 50`, and fails when a metric of `main` is more than 20 % worse.
+The scheduled nightly workflow (`.github/workflows/nightly.yml`) runs the suite twice on the same runner, first on the latest release and then on `main`, with `--duration 15 --samples 3 --warmup-secs 2 --bulk-runs 5 --export-rows 25000 --history-runs 50`, and fails when a metric of `main` is more than 10 % worse.
 
 ## Baseline regression comparison
 
