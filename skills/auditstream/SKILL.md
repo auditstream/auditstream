@@ -11,7 +11,7 @@ Auditstream is an open-source database audit trail engine, built for humans and 
 
 - **Exact CLI flags:** run `auditstream --help` or `auditstream <cmd> --help` (`init`, `status`, `verify`, `history`, `export`). Do not memorize flags from stale examples.
 - **Documentation & exit codes:** `https://auditstream.dev/docs` (CLI exit codes at `https://auditstream.dev/docs/cli/`; LLM index: `https://auditstream.dev/llms.txt`).
-- **Supported versions:** Engine CLI `0.2.x`, Spec `0.2.0`, TypeScript SDK `@auditstream/*` `0.5.x`, PostgreSQL `15`–`19`, Node.js `22.12+`, `@prisma/client` `7.1+` (`7.x`; Prisma 6 is unsupported), Drizzle `0.45` and `1.x`.
+- **Supported versions:** Engine CLI `0.2.x`, Spec `0.2.0`, TypeScript SDK `@auditstream/*` `0.6.x`, PostgreSQL `15`–`19`, Node.js `22.12+`, `@prisma/client` `7.1+` (`7.x`; Prisma 6 is unsupported), Drizzle `0.45` and `1.x`.
 
 ## 1. Before generating migrations (`auditstream init`)
 
@@ -27,7 +27,7 @@ Auditstream is an open-source database audit trail engine, built for humans and 
 - **Hard 512-byte UTF-8 budget:** compact serialized JSON for `actor` plus `context` must not exceed `512` bytes, and keys/strings must contain no NUL (`U+0000`) or lone UTF-16 surrogates. The TypeScript SDK throws (`PAYLOAD_TOO_LARGE`, `INVALID_ACTOR`, `INVALID_CONTEXT`) before SQL runs; malformed payloads reaching PostgreSQL triggers never abort the write and instead record `actor = NULL, actor_source = 'invalid'`.
 - **`onBehalfOf` depth limit:** strictly one level deep (`onBehalfOf` inside `onBehalfOf` is invalid).
 - **Server-side trust boundary:** always resolve `actor.id`, `onBehalfOf`, and `tenant` from a verified session, signed cookie, or validated JWT — never from unverified client headers or LLM tool `arguments`.
-- **Validate client correlation IDs:** bound `context.requestId` (for example `/^[A-Za-z0-9._-]{1,64}$/`) before passing it to `audit.as()` so oversized headers cannot trigger `PAYLOAD_TOO_LARGE`.
+- **Validate client correlation IDs:** pass client values through `safeRequestId(value)` from `@auditstream/node`, which returns `undefined` for invalid or oversized ones, before using them as `context.requestId`, so headers cannot trigger `INVALID_CONTEXT` or `PAYLOAD_TOO_LARGE`.
 
 ## 3. Transport, connection poolers, and `AsyncLocalStorage`
 
@@ -46,10 +46,10 @@ Auditstream is an open-source database audit trail engine, built for humans and 
 - **Always `await` queries inside `audit.as()`:** fire-and-forget queries or lazy Prisma/Drizzle queries awaited after `audit.as()` resolves run outside the `AsyncLocalStorage` scope.
 - **AI agents and async streams:** wrap mutating tool handlers (Vercel AI SDK, LangGraph, write-side MCP servers) directly at the leaf tool handler (`execute` / tool callback) with `audit.as({ type: "ai_agent", id, onBehalfOf, tenant }, ..., { context: { requestId, source } })`. Keep prompts and tool I/O in your LLM observability store and correlate via `requestId`.
 
-## 4. TypeScript SDK and adapter rules (`@auditstream/*` `0.2.x`)
+## 4. TypeScript SDK and adapter rules (`@auditstream/*` `0.6.x`)
 
 - **Core (`@auditstream/node`, ESM-only):** install `@auditstream/node` explicitly alongside any ORM adapter so all packages share one `AsyncLocalStorage`. Provides `audit.as()`, `audit.current()`, `audit.log()`, `audit.history()`, and `audit.query()` (`audit.query()` requires a bounding filter — `recordId`, `since`, or `until` — unless `unbounded: true` is passed). On Cloudflare Workers, enable the `nodejs_als` flag or compatibility date `2026-08-04` or later.
-- **Express (`@auditstream/node/express`) and Hono (`@auditstream/node/hono`):** both export `auditstream({ actor, context })`; mount both *after* authentication populates the verified user. Type the resolvers (`auditstream<AuthedRequest>` or `<Request, AuthLocals>` in Express, `auditstream<AppEnv>` in Hono); to deny a request, throw.
+- **Express (`@auditstream/node/express`) and Hono (`@auditstream/node/hono`):** both export `auditstream({ actor, context, required })`; mount both *after* authentication populates the verified user. Set `required: true` on protected routes, so a request with no actor is denied (`INVALID_ACTOR`) instead of recording `actor = NULL`. Type the resolvers (`auditstream<AuthedRequest>` or `<Request, AuthLocals>` in Express, `auditstream<AppEnv>` in Hono); to deny a request, throw.
 - **Prisma (`@auditstream/prisma`, `@prisma/client` `7.1+` in `7.x`):**
   - Register `comments: [auditstream()]` on `new PrismaClient({ adapter, comments: [auditstream()] })`.
   - Never configure `PrismaPg`'s `statementNameGenerator` alongside SQL comments.
@@ -60,7 +60,7 @@ Auditstream is an open-source database audit trail engine, built for humans and 
   - Never use stateless Neon HTTP for DDL migrations.
 - **Next.js 16 (`@auditstream/node/next`):**
   - `AsyncLocalStorage` does not cross Next.js 16 `proxy` (formerly `middleware`). If `proxy` forwards identity in a header, it must strip or overwrite that header on every incoming request.
-  - Wrap Route Handlers with `withAudit()` and Server Actions with `auditAction()`.
+  - Configure the actor once with `createWithAudit()` and `createAuditAction()` and wrap Route Handlers and Server Actions with the results, or pass the options on each call to `withAudit()` and `auditAction()`. Never resolve the actor from Server Action arguments. A denied request answers `500` in a Route Handler unless the error is caught.
 
 ## 5. Security, Row-Level Security (RLS), and BFF rules
 

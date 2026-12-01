@@ -35,7 +35,7 @@ const inputSchema = z.object({
 Enforce two runtime guards before calling `audit.as()`:
 
 - **Fail closed on missing auth:** reject missing, non-string, or whitespace-only identity values before touching the database.
-- **Bound `requestId`:** validate correlation IDs (for example `/^[A-Za-z0-9._-]{1,64}$/`) or generate a server UUID so oversized values cannot trigger `PAYLOAD_TOO_LARGE`.
+- **Bound `requestId`:** validate correlation IDs with `safeRequestId()` (`@auditstream/node` 0.6.0 or newer) or generate a server UUID so oversized values cannot trigger `PAYLOAD_TOO_LARGE`.
 
 Put `tenant` on the top-level `actor` object rather than repeating it inside `onBehalfOf`.
 That saves bytes inside the 512-byte budget and matches `actor->>'tenant'` in application-event RLS policies.
@@ -53,7 +53,7 @@ Nothing about the actor enters `inputSchema`.
 
 ```ts
 import { randomUUID } from "node:crypto";
-import { audit } from "@auditstream/node";
+import { audit, safeRequestId } from "@auditstream/node";
 import { tool } from "ai";
 import { z } from "zod";
 import { prisma } from "./db.js"; // PrismaClient configured with comments: [auditstream()]
@@ -65,8 +65,6 @@ export interface VerifiedAgentSession {
   readonly requestId?: string;
 }
 
-const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
-
 function requireNonEmptyId(value: unknown, field: string): string {
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new Error(`Unauthorized: missing verified ${field}`);
@@ -74,17 +72,11 @@ function requireNonEmptyId(value: unknown, field: string): string {
   return value.trim();
 }
 
-function resolveRequestId(value: unknown): string {
-  return typeof value === "string" && REQUEST_ID_RE.test(value)
-    ? value
-    : `ai_${randomUUID()}`;
-}
-
 export function createBillingTools(session: VerifiedAgentSession) {
   const agentId = requireNonEmptyId(session.agentId, "agentId");
   const userId = requireNonEmptyId(session.userId, "userId");
   const tenantId = requireNonEmptyId(session.tenantId, "tenantId");
-  const requestId = resolveRequestId(session.requestId);
+  const requestId = safeRequestId(session.requestId) ?? `ai_${randomUUID()}`;
 
   return {
     updateInvoiceStatus: tool({
@@ -132,15 +124,13 @@ Extract validated local `const` strings before entering `audit.as()` so TypeScri
 
 ```ts
 import { randomUUID } from "node:crypto";
-import { audit } from "@auditstream/node";
+import { audit, safeRequestId } from "@auditstream/node";
 import { tool, type ToolRunnableConfig } from "@langchain/core/tools";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 // Drizzle wired with wrapPgPool, wrapPostgresJs, or wrapNeonHttp
 // (Drizzle 1.x setups without a driver wrapper must chain .comment(auditComment())).
 import { db, invoice } from "./db.js";
-
-const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 function readString(obj: Record<string, unknown>, key: string): string | undefined {
   const val = obj[key];
@@ -158,10 +148,7 @@ export const updateInvoiceStatusTool = tool(
       throw new Error("Unauthorized: missing verified server identity in LangGraph config");
     }
 
-    const rawReqId = readString(raw, "requestId");
-    const requestId = rawReqId && REQUEST_ID_RE.test(rawReqId)
-      ? rawReqId
-      : `lg_${randomUUID()}`;
+    const requestId = safeRequestId(readString(raw, "requestId")) ?? `lg_${randomUUID()}`;
 
     return await audit.as(
       {
