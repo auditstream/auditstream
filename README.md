@@ -14,7 +14,7 @@ Adapters attach the actor to each query, generated triggers record changes in `a
 
 **[auditstream.dev](https://auditstream.dev)** · **[Documentation](https://auditstream.dev/docs/)** · **[Quickstart](https://auditstream.dev/docs/getting-started/)** · **[TypeScript SDK](https://auditstream.dev/docs/typescript/)** · **[Benchmarks](https://auditstream.dev/docs/evidence/)**
 
-**Status:** CLI v0.2.4 · Spec v0.2.1 (pre-1.0; breaking changes bump minor). See [Version policy](docs/handbook/releases.md#version-policy).
+**Status:** CLI v0.2.5 · Spec v0.2.1 (pre-1.0; breaking changes bump minor). See [Version policy](docs/handbook/releases.md#version-policy).
 
 ## How it works
 
@@ -43,7 +43,7 @@ brew install auditstream/tap/auditstream
 npm i -g auditstream
 
 # Docker
-docker run --rm ghcr.io/auditstream/auditstream:0.2.4 --help
+docker run --rm ghcr.io/auditstream/auditstream:0.2.5 --help
 ```
 
 - **PowerShell (Windows):** `powershell -ExecutionPolicy Bypass -c "irm https://github.com/auditstream/auditstream/releases/latest/download/auditstream-installer.ps1 | iex"`
@@ -187,7 +187,7 @@ Auditstream is licensed under the [MIT License](LICENSE).
 [badge-coverage]: https://img.shields.io/sonar/coverage/auditstream_auditstream?server=https%3A%2F%2Fsonarcloud.io&style=flat
 [url-sonar]: https://sonarcloud.io/project/overview?id=auditstream_auditstream
 [badge-unsafe]: https://img.shields.io/badge/unsafe-forbidden-brightgreen?style=flat
-[url-unsafe]: https://github.com/auditstream/auditstream/blob/main/Cargo.toml#L41-L42
+[url-unsafe]: https://github.com/auditstream/auditstream/blob/auditstream-v0.2.5/Cargo.toml#L44-L45
 [badge-release]: https://img.shields.io/github/v/release/auditstream/auditstream?filter=auditstream-*&style=flat&label=release
 [url-release]: https://github.com/auditstream/auditstream/releases/latest
 [badge-license]: https://img.shields.io/github/license/auditstream/auditstream?style=flat

@@ -47,4 +47,4 @@ Upgrade from 0.1.0 because of these. Pull requests carry the details.
 | 0.2.1 | `verify` needs the partition of the current month and three future months, instead of two | Run `auditstream verify --fix` on a schedule |
 | 0.2.2 | `verify` reports an application role that is a superuser, has `CREATEROLE`, owns an audited table or belongs to the owner role | Connect the application as a role that is none of these, and list it in `capture.app_roles` |
 
-The generated SQL is the same from 0.2.0 to 0.2.4, so upgrading the CLI needs no migration.
+The generated SQL is the same from 0.2.0 to 0.2.5, so upgrading the CLI needs no migration.
