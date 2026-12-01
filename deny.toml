@@ -3,6 +3,8 @@ all-features = false
 
 [advisories]
 version = 2
+# The default checks only workspace crates, so it would miss a dependency of the shipped binary.
+unmaintained = "all"
 ignore = [
   { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar is unmaintained via testcontainers 0.28 in unpublished auditstream-testkit; remove once testcontainers migrates" },
 ]

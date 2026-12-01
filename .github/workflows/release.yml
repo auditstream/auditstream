@@ -123,13 +123,6 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
-      - name: Install Rust non-interactively if not already installed
-        if: ${{ matrix.container }}
-        run: |
-          if ! command -v cargo > /dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-          fi
       - name: Install dist
         shell: bash
         env:
@@ -150,11 +143,19 @@ jobs:
           # Actually do builds and make zips and whatnot
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
           echo "dist ran successfully"
-      - name: Attest
+      - id: attest
+        name: Attest
         if: ${{ needs.plan.outputs.publishing == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/auditstream-v') }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: "target/distrib/*${{ join(matrix.targets, ', ') }}*"
+      - name: Add the attestation to the release files
+        if: ${{ needs.plan.outputs.publishing == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/auditstream-v') }}
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          TARGETS: ${{ join(matrix.targets, '_') }}
+        run: cp "$BUNDLE" "target/distrib/auditstream-$TARGETS.intoto.jsonl"
       - id: cargo-dist
         name: Post-build
         # We force bash here just because github makes it really hard to get values up
@@ -175,6 +176,7 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+            target/distrib/auditstream-${{ join(matrix.targets, '_') }}.intoto.jsonl
 
   # Build and package all the platform-agnostic(ish) things
   build-global-artifacts:
@@ -220,7 +222,8 @@ jobs:
           echo "EOF" >> "$GITHUB_OUTPUT"
 
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
-      - name: Attest
+      - id: attest
+        name: Attest
         if: ${{ needs.plan.outputs.publishing == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/auditstream-v') }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
@@ -229,6 +232,11 @@ jobs:
             target/distrib/auditstream-installer.sh
             target/distrib/auditstream-installer.ps1
             target/distrib/auditstream.rb
+      - name: Add the attestation to the release files
+        if: ${{ needs.plan.outputs.publishing == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/auditstream-v') }}
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" target/distrib/auditstream-installers.intoto.jsonl
       - name: "Upload artifacts"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -236,6 +244,7 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+            target/distrib/auditstream-installers.intoto.jsonl
   # Determines if we should publish/announce
   host:
     needs:
