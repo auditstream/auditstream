@@ -219,6 +219,8 @@ pub(super) fn build_setup_schema_sql() -> Result<String, String> {
         TableTriggerSpec::new("public", "bench_ins_cap", vec!["id".to_owned()], vec![]),
         TableTriggerSpec::new("public", "bench_bulk_cap", vec!["id".to_owned()], vec![]),
         TableTriggerSpec::new("public", "bench_bulk_up_cap", vec!["id".to_owned()], vec![]),
+        // The table of the seeded events: `history --record-id` needs its key to use the index.
+        TableTriggerSpec::new("public", "invoice", vec!["id".to_owned()], vec![]),
     ];
     migrations::render_install_sql(&DdlOptions::new(DEFAULT_SCHEMA, vec![]), &tables)
         .map_err(|err| format!("failed to render benchmark schema SQL: {err}"))
@@ -235,6 +237,7 @@ pub(super) fn build_seed_tables_sql() -> String {
         CREATE TABLE public.bench_bulk_cap (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v int NOT NULL);\n\
         CREATE TABLE public.bench_bulk_up_plain (id int PRIMARY KEY, v int NOT NULL DEFAULT 0);\n\
         CREATE TABLE public.bench_bulk_up_cap (id int PRIMARY KEY, v int NOT NULL DEFAULT 0);\n\
+        CREATE TABLE public.invoice (id int PRIMARY KEY);\n\
         INSERT INTO public.bench_up_plain (id, v) SELECT g, 0 FROM generate_series(1, {BULK_ROWS}) AS g;\n\
         INSERT INTO public.bench_up_cap (id, v) SELECT g, 0 FROM generate_series(1, {BULK_ROWS}) AS g;\n\
         INSERT INTO public.bench_bulk_up_plain (id, v) SELECT g, 0 FROM generate_series(1, {BULK_ROWS}) AS g;\n\
