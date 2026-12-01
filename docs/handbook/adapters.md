@@ -1,6 +1,6 @@
 # Adapters (TypeScript)
 
-The auditstream-js repository publishes three ESM-only packages, released together. `@auditstream/node` owns the actor context; the ORM packages only hand that actor to Postgres.
+The auditstream-js repository publishes three ESM-only packages, released together. `@auditstream/node` owns the actor context; the ORM packages only hand that actor to PostgreSQL.
 
 | Package | Does | Peer dependencies |
 | --- | --- | --- |

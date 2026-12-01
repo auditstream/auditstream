@@ -23,7 +23,7 @@ Options:
           Table to audit (`[schema.]table`, defaults to `public`), repeatable
 
       --database-url <URL>
-          Postgres connection URL (also reads `DATABASE_URL` as fallback)
+          PostgreSQL connection URL (also reads `DATABASE_URL` as fallback)
           
           [env: AUDITSTREAM_DATABASE_URL]
 

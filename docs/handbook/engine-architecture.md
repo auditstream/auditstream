@@ -20,7 +20,7 @@ docs/                       handbook, decisions, user guide
 | Crate | Owns | May depend on | Must not depend on |
 | --- | --- | --- | --- |
 | `auditstream-core` | Domain types, port traits, actor transport codec, diff and redaction | serde, thiserror | tokio, sqlx, any I/O crate |
-| `auditstream-pg` | Everything that speaks to Postgres | core, sqlx, tokio, tracing | export, the binary |
+| `auditstream-pg` | Everything that speaks to PostgreSQL | core, sqlx, tokio, tracing | export, the binary |
 | `auditstream-export` | Sinks: JSON Lines and CSV first | core, tokio, libc (Unix) | sqlx, pg |
 | `auditstream` (binary) | Commands, config, logging, exit codes | all crates above, clap, anyhow | Business logic of its own |
 
@@ -54,7 +54,7 @@ pub trait Sink: Send {
 | Concern | Choice | Note |
 | --- | --- | --- |
 | Async runtime | tokio 1.54 |  |
-| Postgres | sqlx 0.9, runtime API (`query_as` with `FromRow`) | No `query!` macros: most SQL is generated DDL, the audit schema name is configurable, and a committed `.sqlx` cache would conflict across parallel branches |
+| PostgreSQL | sqlx 0.9, runtime API (`query_as` with `FromRow`) | No `query!` macros: most SQL is generated DDL, the audit schema name is configurable, and a committed `.sqlx` cache would conflict across parallel branches |
 | CLI | clap 4 derive API with the `env` feature |  |
 | Config | `auditstream.toml` plus environment variables, read with serde and `toml` | Move to config-rs only if layering grows |
 | Errors | thiserror in libraries, one `#[non_exhaustive]` enum per crate; anyhow in the binary | miette is not used: no release since April 2025 |

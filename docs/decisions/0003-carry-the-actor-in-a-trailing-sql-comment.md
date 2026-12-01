@@ -8,7 +8,7 @@ decision-makers: Auditstream maintainers
 
 ## Context and Problem Statement
 
-Adapters need to tell Postgres which actor performed each write without writing audit rows themselves, across ORMs and connection poolers such as PgBouncer, Supavisor, the Neon pooler and RDS Proxy.
+Adapters need to tell PostgreSQL which actor performed each write without writing audit rows themselves, across ORMs and connection poolers such as PgBouncer, Supavisor, the Neon pooler and RDS Proxy.
 
 ## Considered Options
 

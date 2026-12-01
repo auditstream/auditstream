@@ -8,7 +8,7 @@ The contract is the normative `spec/` folder in the engine repository, versioned
 | --- | --- |
 | `spec/README.md` | Scope, RFC 2119 wording, versioning rules |
 | `spec/actor.md` and `schemas/actor.schema.json` | The actor and context objects |
-| `spec/transport.md` | How the actor reaches Postgres: comment key, `set_config` key, precedence, size limit |
+| `spec/transport.md` | How the actor reaches PostgreSQL: comment key, `set_config` key, precedence, size limit |
 | `spec/history-table.md` | Table, columns, functions and the guarantees of the generated SQL |
 | `spec/export.md` and `schemas/event.schema.json` | The record written by `export` in JSON Lines and CSV |
 | `spec/conformance/` | Language-neutral fixtures every implementation must pass |

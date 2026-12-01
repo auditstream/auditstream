@@ -436,7 +436,7 @@ async fn changed_selection_writes_new_migration_and_applying_both_captures_only_
         "first migration file must stay byte-identical"
     );
 
-    // Apply both migrations in order on live Postgres.
+    // Apply both migrations in order on live PostgreSQL.
     apply_generated_migration(&db, "sql", &mig1_path).await;
     apply_generated_migration(&db, "sql", &mig2_path).await;
 

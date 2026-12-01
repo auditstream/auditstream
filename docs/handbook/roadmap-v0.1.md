@@ -53,7 +53,7 @@ Engine and JS foundations unblock everything after them. Wave 3 is the widest: c
 | --- | --- | --- | --- |
 | W1 | 1 | Contract v0.1 (6), Engine foundations (5), JS foundations (4) | Spec 0.1.0 tagged with fixtures; both repositories build green in CI |
 | W2 | 1 to 2 | Core types (4), @auditstream/node (5) | Codec passes conformance in Rust and TypeScript |
-| W3 | 2 to 4 | Capture (10), Export (3), Prisma adapter (3), Drizzle adapter (5) | Every capture scenario passes on Postgres 15 to 19; both adapters pass their integration suites |
+| W3 | 2 to 4 | Capture (10), Export (3), Prisma adapter (3), Drizzle adapter (5) | Every capture scenario passes on PostgreSQL 15 to 19; both adapters pass their integration suites |
 | W4 | 4 | CLI (6), Examples (3) | `init`, `history` and `export` work end to end on the example apps |
 | W5 | 5 | Distribution and docs (5) | A tagged release installs with npm, Homebrew and the shell script |
 

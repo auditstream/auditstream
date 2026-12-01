@@ -17,6 +17,6 @@ AI tools are welcome. A named human is accountable for everything an agent produ
 
 | File | Holds |
 | --- | --- |
-| `AGENTS.md` at the repository root | Commands to build, test and lint; repository map; boundaries such as generated files and lockfiles; how to run the Postgres tests; commit and pull request rules; definition of done |
+| `AGENTS.md` at the repository root | Commands to build, test and lint; repository map; boundaries such as generated files and lockfiles; how to run the PostgreSQL tests; commit and pull request rules; definition of done |
 | `spec/AGENTS.md`, per-crate or per-package `AGENTS.md` | Rules that differ in that folder; the nearest file wins |
 | `CLAUDE.md` | Not committed. When a CLAUDE.md or a personal CLAUDE.local.md exists, Claude Code stops reading AGENTS.md by default, so a personal file must start with `@AGENTS.md` |

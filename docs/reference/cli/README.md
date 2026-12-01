@@ -13,8 +13,8 @@ auditstream [GLOBAL OPTIONS] <COMMAND> [COMMAND OPTIONS]
 | Flag | Environment | Default | Description |
 | --- | --- | --- | --- |
 | `--config <PATH>` | `AUDITSTREAM_CONFIG` | `./auditstream.toml` (if present) | Path to TOML configuration file |
-| `--database-url <URL>` | `AUDITSTREAM_DATABASE_URL`, then `DATABASE_URL` | none | Postgres connection URL (hidden in `--help` and redacted in logs) |
-| `--schema <SCHEMA>` | `AUDITSTREAM_SCHEMA` | `auditstream` | Postgres schema holding Auditstream tables and functions |
+| `--database-url <URL>` | `AUDITSTREAM_DATABASE_URL`, then `DATABASE_URL` | none | PostgreSQL connection URL (hidden in `--help` and redacted in logs) |
+| `--schema <SCHEMA>` | `AUDITSTREAM_SCHEMA` | `auditstream` | PostgreSQL schema holding Auditstream tables and functions |
 | `-v`, `--verbose` | `AUDITSTREAM_LOG` | `warn` | Increase stderr log verbosity (`-v` info, `-vv` debug) |
 | `-q`, `--quiet` | `AUDITSTREAM_LOG` | off | Emit error logs only |
 | `--log-format <text\|json>` | `AUDITSTREAM_LOG_FORMAT` | `text` | Format stderr logs and fatal error lines as plain text or single-line JSON |

@@ -131,7 +131,7 @@ async fn non_superuser_role_and_usage_grant_workflow() -> Result<(), Box<dyn std
     assert!(rolcanlogin, "role must have LOGIN");
     assert_eq!(db_owner, role_name, "database must be owned by the role");
 
-    // Managed Postgres (and PostgreSQL 15..19): creating a role does not grant
+    // Managed PostgreSQL (and PostgreSQL 15..19): creating a role does not grant
     // USAGE on it until the creator grants the role to itself.
     let child_role = format!("auditstream_owner_test_{}", Uuid::new_v4().simple());
     conn.execute(AssertSqlSafe(format!(

@@ -9,7 +9,7 @@
 | `0` | Success | Command succeeded (including `--help`, `--version` and closed stdout pipe `BrokenPipe`) |
 | `1` | Check failed | Verification or health check found problems meeting `--fail-on` (for example `auditstream verify` drift, unsafe privileges, invalid ownership, history tampering, invalid column exclusions, missing `changes_default`/indexes, or rows in `DEFAULT` partition) |
 | `2` | Usage or config error | Invalid CLI arguments (clap), missing `--config` file, unknown config key or invalid config value type |
-| `3` | Database error | Postgres connection, permission, query or migration failure |
+| `3` | Database error | PostgreSQL connection, permission, query or migration failure |
 | `4` | Output or cursor error | Failure reading or writing an output file, migration directory or cursor file |
 | `5` | Internal error | Unexpected internal failure or fail-closed redaction error on a non-object or malformed event payload |
 | `101` | Panic | Uncaught Rust panic (standard Rust runtime exit status) |

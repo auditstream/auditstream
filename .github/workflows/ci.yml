@@ -127,14 +127,14 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest
-      - name: Run Postgres-independent crate tests
+      - name: Run PostgreSQL-independent crate tests
         run: >-
           cargo nextest run
           --workspace
           --locked
           --profile ci
           -E 'package(auditstream-core) | package(auditstream-export) | package(xtask)'
-      - name: Build nextest archive for Postgres test matrix
+      - name: Build nextest archive for PostgreSQL test matrix
         run: >-
           cargo nextest archive
           --workspace
@@ -201,7 +201,7 @@ jobs:
             sudo apt-get install -y -qq postgresql-client
           fi
           env GITHUB_PATH="" bash actions/setup/install.sh
-      - name: Run Postgres-dependent tests from archive
+      - name: Run PostgreSQL-dependent tests from archive
         env:
           AUDITSTREAM_TEST_V0_1_0_BIN: ${{ steps.v010.outputs.binary-path }}
         run: >-
@@ -530,7 +530,7 @@ jobs:
           cargo build --locked -p auditstream
           ./target/debug/auditstream.exe --version
           ./target/debug/auditstream.exe export --help >/dev/null
-      - name: Run Postgres-independent crate tests
+      - name: Run PostgreSQL-independent crate tests
         run: cargo nextest run --locked --profile ci -p auditstream-core -p auditstream-export
 
   ci-ok:

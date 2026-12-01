@@ -6,7 +6,7 @@
 #      exactly 3 "permission denied" lines + exact sorted capture.sql diff.
 #   4. Runs pgbench (16 clients across simple/extended/prepared + leak test).
 #
-# Required env: ADMIN_URL (direct admin Postgres URL), APP_URL (app_user URL through pooler).
+# Required env: ADMIN_URL (direct admin PostgreSQL URL), APP_URL (app_user URL through pooler).
 # Optional env: APP_PW (defaults to password parsed from APP_URL, or "app"),
 #               POOLER_LABEL (default "pgbouncer"), BENCH_CLIENTS (default 16), BENCH_SECONDS (default 5).
 set -euo pipefail
@@ -14,7 +14,7 @@ set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$DIR/../.." && pwd)
 
-: "${ADMIN_URL:?ADMIN_URL must be set (direct Postgres admin URL)}"
+: "${ADMIN_URL:?ADMIN_URL must be set (direct PostgreSQL admin URL)}"
 : "${APP_URL:?APP_URL must be set (app_user URL through the pooler)}"
 
 if [ -z "${APP_PW:-}" ]; then

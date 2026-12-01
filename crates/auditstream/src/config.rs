@@ -14,7 +14,7 @@ use crate::cli::{Cli, Command, LogFormat};
 use crate::commands::export::Format;
 use crate::exit::{Exit, ExitCodeExt};
 
-/// Default Postgres schema name for Auditstream objects.
+/// Default PostgreSQL schema name for Auditstream objects.
 pub(crate) const DEFAULT_SCHEMA: &str = "auditstream";
 
 /// Default number of rows read per export batch.
@@ -649,7 +649,7 @@ pub(crate) struct Config {
     pub(crate) quiet: bool,
     /// Configured stderr log format (`text` or `json`).
     pub(crate) log_format: LogFormat,
-    /// Postgres connection URL (password redacted in debug/logs).
+    /// PostgreSQL connection URL (password redacted in debug/logs).
     pub(crate) database_url: Option<RedactedUrl>,
     /// Audit schema name.
     pub(crate) schema: String,

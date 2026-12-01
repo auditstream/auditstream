@@ -92,7 +92,7 @@ pub enum Error {
 /// An isolated PostgreSQL test database that drops itself on [`Drop`].
 ///
 /// Construct with [`TestDb::new`] for superuser/default access or
-/// [`TestDb::non_superuser`] for a managed-Postgres-style
+/// [`TestDb::non_superuser`] for a managed-PostgreSQL-style
 /// `LOGIN CREATEROLE NOSUPERUSER` role.
 #[derive(Debug)]
 pub struct TestDb {

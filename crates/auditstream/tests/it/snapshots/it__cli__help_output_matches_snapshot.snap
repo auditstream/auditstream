@@ -27,7 +27,7 @@ Options:
           [env: AUDITSTREAM_CONFIG=]
 
       --database-url <URL>
-          Postgres connection URL (also reads `DATABASE_URL` as fallback)
+          PostgreSQL connection URL (also reads `DATABASE_URL` as fallback)
           
           [env: AUDITSTREAM_DATABASE_URL]
 

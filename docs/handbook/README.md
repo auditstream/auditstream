@@ -8,7 +8,7 @@ Every load-bearing claim was re-checked on 2026-11-24, by experiment on PostgreS
 
 ## At a glance
 
-**The Rust engine captures and exports; adapters only tell Postgres who acted.** Solid borders ship in v0.1. Dashed borders come later.
+**The Rust engine captures and exports; adapters only tell PostgreSQL who acted.** Solid borders ship in v0.1. Dashed borders come later.
 
 ```mermaid
 flowchart LR
@@ -17,7 +17,7 @@ flowchart LR
     adapter["Adapter: @auditstream/prisma<br/>appends the actor as a SQL comment"]
     other["Other languages<br/>Python, Go, Ruby: same contract"]
   end
-  subgraph pg["Postgres (your database)"]
+  subgraph pg["PostgreSQL (your database)"]
     tables["Your tables<br/>INSERT, UPDATE, DELETE, TRUNCATE"]
     triggers["Generated triggers<br/>record before, after and the actor"]
     changes["auditstream.changes<br/>one row per change, in your database"]
@@ -76,7 +76,7 @@ Research for this handbook ran in November 2026; versions and dates come from th
 - [sqlcommenter specification](https://google.github.io/sqlcommenter/spec/)
 - [PostgreSQL: trigger functions in PL/pgSQL](https://www.postgresql.org/docs/current/plpgsql-trigger.html), [CREATE TRIGGER](https://www.postgresql.org/docs/current/sql-createtrigger.html), [table partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html), [system information functions](https://www.postgresql.org/docs/current/functions-info.html), [lexical structure](https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-SYNTAX-COMMENTS), [pg\_stat\_statements](https://www.postgresql.org/docs/current/pgstatstatements.html)
 - [PgBouncer features](https://www.pgbouncer.org/features.html) and [RDS Proxy pinning](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html)
-- [Logical streaming replication protocol](https://www.postgresql.org/docs/current/protocol-logical-replication.html), [REPLICA IDENTITY](https://www.postgresql.org/docs/current/sql-altertable.html#SQL-ALTERTABLE-REPLICA-IDENTITY), [max\_slot\_wal\_keep\_size](https://www.postgresql.org/docs/current/runtime-config-replication.html#GUC-MAX-SLOT-WAL-KEEP-SIZE) and [Postgres LISTEN/NOTIFY does not scale (Recall.ai)](https://recall.ai/blog/postgres-listen-notify-does-not-scale)
+- [Logical streaming replication protocol](https://www.postgresql.org/docs/current/protocol-logical-replication.html), [REPLICA IDENTITY](https://www.postgresql.org/docs/current/sql-altertable.html#SQL-ALTERTABLE-REPLICA-IDENTITY), [max\_slot\_wal\_keep\_size](https://www.postgresql.org/docs/current/runtime-config-replication.html#GUC-MAX-SLOT-WAL-KEEP-SIZE) and [why LISTEN/NOTIFY does not scale (Recall.ai)](https://recall.ai/blog/postgres-listen-notify-does-not-scale)
 - [Node.js: AsyncLocalStorage troubleshooting](https://nodejs.org/api/async_context.html#troubleshooting-context-loss) and [Next.js proxy](https://nextjs.org/docs/app/api-reference/file-conventions/proxy)
 - Prior art: [2ndQuadrant audit-trigger](https://github.com/2ndQuadrant/audit-trigger), [supa\_audit](https://github.com/supabase/supa_audit), [bemi-prisma](https://github.com/BemiHQ/bemi-prisma)
 
