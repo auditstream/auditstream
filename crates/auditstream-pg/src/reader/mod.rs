@@ -184,6 +184,18 @@ async fn begin_read_committed_pinned(
     Ok(tx)
 }
 
+/// Makes the planner read the history in the order of the `(xact_id, id)` index for the rest of the
+/// transaction open on `conn`.
+///
+/// The planner takes the selectivity of `(xact_id, id) > ($1, $2)` from `xact_id` alone. When many
+/// rows share the cursor's transaction (a bulk statement), or were written after the last `ANALYZE`,
+/// it expects about one row and sorts every remaining row for each batch.
+async fn read_in_index_order(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    conn.execute("SET LOCAL enable_sort = off")
+        .await
+        .map(|_| ())
+}
+
 /// Runs an optional catalog probe inside a savepoint, so an expected error (which the caller
 /// classifies) rolls back only the probe and not the surrounding transaction.
 async fn optional_probe<T>(
@@ -1129,6 +1141,12 @@ impl PgEventSource {
             crate::rls::ensure_export_rls_safe_on_conn(&mut tx, &self.audit_schema).await?;
         }
 
+        // A filter can make another plan better, such as the BRIN index for a time range.
+        if !self.has_active_filter() {
+            read_in_index_order(&mut tx)
+                .await
+                .map_err(|err| SourceError::backend("failed to configure the export batch", err))?;
+        }
         let mut rows = self.fetch_batch_rows(&mut tx, xmin, limit_i64).await?;
         let has_more = rows.len() > max;
         rows.truncate(max);
@@ -1181,6 +1199,9 @@ impl PgEventSource {
             event_id: String,
         }
 
+        read_in_index_order(conn)
+            .await
+            .map_err(|err| SourceError::backend("failed to probe history window", err))?;
         let sql = latest_row_in_window_sql(&self.audit_schema);
         let row: Option<AnchorRow> = sqlx::query_as(AssertSqlSafe(sql))
             .bind(after.xact_id.to_string())
