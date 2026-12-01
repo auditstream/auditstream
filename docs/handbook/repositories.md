@@ -7,8 +7,9 @@ The auditstream organization holds one repository per deliverable, and the engin
 | [`auditstream/auditstream`](https://github.com/auditstream/auditstream) | Rust engine and CLI, the contract in `spec/`, architecture docs, ADRs and the shared contribution standards | Binaries through dist: npm `auditstream`, Homebrew, shell installer, `ghcr.io/auditstream/auditstream`. Crates go to crates.io once the event schema is stable | Live, public |
 | [`auditstream/auditstream-js`](https://github.com/auditstream/auditstream-js) | TypeScript adapters | npm `@auditstream/node`, `@auditstream/prisma`, `@auditstream/drizzle` | Live, public |
 | [`auditstream/site`](https://github.com/auditstream/site) | Documentation and marketing site (`auditstream.dev`) | `https://auditstream.dev` | Live, public |
+| [`auditstream/auditstream-lab`](https://github.com/auditstream/auditstream-lab) | Integrated tests of the CLI and the adapters, published or built locally, against PostgreSQL and PgBouncer | None | Live, public |
 | [`auditstream/homebrew-tap`](https://github.com/auditstream/homebrew-tap) | Homebrew formula written by the release pipeline | Homebrew tap `auditstream/tap` | Live, public |
-| [`auditstream/.github`](https://github.com/auditstream/.github) | Organization profile and reusable workflows; each repository ships its own community files | None | Live, public |
+| [`auditstream/.github`](https://github.com/auditstream/.github) | Organization profile and reusable workflows, and the community files of the repositories that ship none | None | Live, public |
 | `auditstream-python`, `-go`, `-ruby` | Language adapters | PyPI `auditstream`, Go module | Planned (when users ask) |
 
 Ownership rules:
