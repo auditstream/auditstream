@@ -83,24 +83,35 @@ curl_args=(
   --silent
   --show-error
   --location
-  --retry 3
-  --retry-delay 2
   --connect-timeout 15
   --max-time 120
 )
+
+# GitHub answers some downloads with a status that curl --retry does not retry, such as 618.
+download() {
+  local attempt
+  for attempt in 1 2 3 4; do
+    if curl "${curl_args[@]}" --output "$1" "$2"; then
+      return 0
+    fi
+    [[ "$attempt" -eq 4 ]] || sleep "$((attempt * 2))"
+  done
+  echo "ERROR: could not download $2" >&2
+  return 1
+}
 
 tag="auditstream-v${version}"
 asset="auditstream-${target}.${ext}"
 base_url="https://github.com/auditstream/auditstream/releases/download/${tag}"
 archive_path="${tmp_dir}/${asset}"
 
-curl "${curl_args[@]}" --output "$archive_path" "${base_url}/${asset}"
+download "$archive_path" "${base_url}/${asset}"
 
 if [[ -n "$pinned_sha256" ]]; then
   expected_sha256="$pinned_sha256"
 else
   checksum_path="${tmp_dir}/${asset}.sha256"
-  curl "${curl_args[@]}" --output "$checksum_path" "${base_url}/${asset}.sha256"
+  download "$checksum_path" "${base_url}/${asset}.sha256"
   checksum_line="$(tr -d '\r' < "$checksum_path" | sed '/^[[:space:]]*$/d')"
   line_count="$(printf '%s\n' "$checksum_line" | wc -l | tr -d '[:space:]')"
   if [[ "$line_count" -ne 1 ]] || [[ ! "$checksum_line" =~ ^([0-9a-fA-F]{64})[[:space:]]+\*?([^[:space:]]+)$ ]]; then

@@ -27,11 +27,11 @@ if command -v sha256sum >/dev/null; then
 else
   actual="$(shasum -a 256 < "$work/$archive" | cut -d' ' -f1)"
 fi
-if [ "$actual" != "$sha" ]; then
+if [[ "$actual" != "$sha" ]]; then
   echo "install-dist.sh: SHA-256 mismatch for ${archive}: ${actual}" >&2
   exit 1
 fi
-if [ "$ext" = zip ]; then
+if [[ "$ext" = zip ]]; then
   unzip -q "$work/$archive" -d "$work/out"
 else
   mkdir "$work/out"
