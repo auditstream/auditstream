@@ -4,6 +4,13 @@ Generate a Prisma migration for your audited tables, apply it with Prisma Migrat
 
 ## 1. Apply your existing Prisma schema
 
+This guide uses Prisma 7.
+Name the version when you install its CLI, because npm otherwise installs a pre-release of Prisma 8, which has no `prisma migrate deploy`:
+
+```sh
+npm install --save-dev prisma@7
+```
+
 Ensure your target tables already exist in PostgreSQL so `auditstream init` can introspect primary keys and columns:
 
 ```sh
