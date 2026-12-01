@@ -56,7 +56,7 @@ import { randomUUID } from "node:crypto";
 import { audit, safeRequestId } from "@auditstream/node";
 import { tool } from "ai";
 import { z } from "zod";
-import { prisma } from "./db.js"; // PrismaClient configured with comments: [auditstream()]
+import { prisma } from "./db.js"; // wrapPrisma(new PrismaClient({ adapter, comments: [auditstream()] }))
 
 export interface VerifiedAgentSession {
   readonly agentId: string;   // e.g. "agt_billing"
@@ -213,7 +213,7 @@ import { randomUUID } from "node:crypto";
 import { audit } from "@auditstream/node";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { prisma } from "./db.js"; // PrismaClient configured with comments: [auditstream()]
+import { prisma } from "./db.js"; // wrapPrisma(new PrismaClient({ adapter, comments: [auditstream()] }))
 
 export function createBillingMcpServer(): McpServer {
   const server = new McpServer({

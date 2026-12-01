@@ -40,6 +40,7 @@ Each release line is versioned independently during `0.x` so engine fixes, TypeS
 
 | Engine CLI (`auditstream`) | Specification (`spec-v*`) | TypeScript SDK (`@auditstream/*`) | History `schema_version` | PostgreSQL |
 | --- | --- | --- | :---: | --- |
+| `0.2.x` | `0.2.0` | `0.7.x` | `1` | `15` – `19` |
 | `0.2.x` | `0.2.0` | `0.6.x` | `1` | `15` – `19` |
 | `0.2.x` | `0.2.0` | `0.5.x` | `1` | `15` – `19` |
 | `0.2.x` | `0.2.0` | `0.4.x` | `1` | `15` – `19` |
