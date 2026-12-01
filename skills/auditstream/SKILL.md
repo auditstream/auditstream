@@ -11,7 +11,7 @@ Auditstream is an open-source database audit trail engine, built for humans and 
 
 - **Exact CLI flags:** run `auditstream --help` or `auditstream <cmd> --help` (`init`, `status`, `verify`, `history`, `export`). Do not memorize flags from stale examples.
 - **Documentation & exit codes:** `https://auditstream.dev/docs` (CLI exit codes at `https://auditstream.dev/docs/cli/`; LLM index: `https://auditstream.dev/llms.txt`).
-- **Supported versions:** Engine CLI `0.2.x`, Spec `0.2.0`, TypeScript SDK `@auditstream/*` `0.6.x`, PostgreSQL `15`–`19`, Node.js `22.12+`, `@prisma/client` `7.1+` (`7.x`; Prisma 6 is unsupported), Drizzle `0.45` and `1.x`.
+- **Supported versions:** Engine CLI `0.2.x`, Spec `0.2.0`, TypeScript SDK `@auditstream/*` `0.7.x`, PostgreSQL `15`–`19`, Node.js `22.12+`, `@prisma/client` `7.1+` (`7.x`; Prisma 6 is unsupported), Drizzle `0.45` and `1.x`.
 
 ## 1. Before generating migrations (`auditstream init`)
 
@@ -46,12 +46,12 @@ Auditstream is an open-source database audit trail engine, built for humans and 
 - **Always `await` queries inside `audit.as()`:** fire-and-forget queries or lazy Prisma/Drizzle queries awaited after `audit.as()` resolves run outside the `AsyncLocalStorage` scope.
 - **AI agents and async streams:** wrap mutating tool handlers (Vercel AI SDK, LangGraph, write-side MCP servers) directly at the leaf tool handler (`execute` / tool callback) with `audit.as({ type: "ai_agent", id, onBehalfOf, tenant }, ..., { context: { requestId, source } })`. Keep prompts and tool I/O in your LLM observability store and correlate via `requestId`.
 
-## 4. TypeScript SDK and adapter rules (`@auditstream/*` `0.6.x`)
+## 4. TypeScript SDK and adapter rules (`@auditstream/*` `0.7.x`)
 
 - **Core (`@auditstream/node`, ESM-only):** install `@auditstream/node` explicitly alongside any ORM adapter so all packages share one `AsyncLocalStorage`. Provides `audit.as()`, `audit.current()`, `audit.log()`, `audit.history()`, and `audit.query()` (`audit.query()` requires a bounding filter — `recordId`, `since`, or `until` — unless `unbounded: true` is passed). On Cloudflare Workers, enable the `nodejs_als` flag or compatibility date `2026-08-04` or later.
 - **Express (`@auditstream/node/express`) and Hono (`@auditstream/node/hono`):** both export `auditstream({ actor, context, required })`; mount both *after* authentication populates the verified user. Set `required: true` on protected routes, so a request with no actor is denied (`INVALID_ACTOR`) instead of recording `actor = NULL`. Type the resolvers (`auditstream<AuthedRequest>` or `<Request, AuthLocals>` in Express, `auditstream<AppEnv>` in Hono); to deny a request, throw.
 - **Prisma (`@auditstream/prisma`, `@prisma/client` `7.1+` in `7.x`):**
-  - Register `comments: [auditstream()]` on `new PrismaClient({ adapter, comments: [auditstream()] })`.
+  - Register the plugin and wrap the client: `wrapPrisma(new PrismaClient({ adapter, comments: [auditstream()] }))`. Without `wrapPrisma()` the plugin throws inside an `audit.as()` scope, because Prisma sends the queries of concurrent transactions in the async context of one of them.
   - Never configure `PrismaPg`'s `statementNameGenerator` alongside SQL comments.
   - Under **Prisma Accelerate** (or proxies that strip SQL comments), use `auditTransaction(prisma, async (tx) => ...)` instead of SQL comments.
 - **Drizzle (`@auditstream/drizzle`, `0.45` and `1.x`):**
