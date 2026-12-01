@@ -558,7 +558,7 @@ async fn alter_default_privileges_cannot_grant_writes_on_changes_or_child_partit
         let mut conn = PgConnection::connect(db.url())
             .await
             .expect("migrator connect");
-        // Simulate a common managed-Postgres setup where the migration role automatically
+        // Simulate a common managed-PostgreSQL setup where the migration role automatically
         // grants ALL ON TABLES, SEQUENCES, and FUNCTIONS to the application role and PUBLIC.
         for grant_sql in [
             format!(

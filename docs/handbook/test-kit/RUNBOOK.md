@@ -1,6 +1,6 @@
 # Auditstream: pooler and serverless driver tests
 
-You are helping me check how Auditstream's audit capture behaves behind managed Postgres poolers and serverless drivers. Auditstream records every row change with a Postgres trigger and reads the actor (who made the change) either from a SQL comment at the end of each statement (`/*auditstream='<base64url JSON>'*/`, read with `current_query()`) or from `set_config('auditstream.actor', <json>, true)` inside a transaction. This was already proven on PostgreSQL 15 to 19 and behind PgBouncer 1.26 in transaction mode. What is still unproven is whether the comment and the `set_config` value arrive intact through Neon (serverless HTTP and WebSocket drivers, and the Neon pooler) and through Supabase's Supavisor.
+You are helping me check how Auditstream's audit capture behaves behind managed PostgreSQL poolers and serverless drivers. Auditstream records every row change with a PostgreSQL trigger and reads the actor (who made the change) either from a SQL comment at the end of each statement (`/*auditstream='<base64url JSON>'*/`, read with `current_query()`) or from `set_config('auditstream.actor', <json>, true)` inside a transaction. This was already proven on PostgreSQL 15 to 19 and behind PgBouncer 1.26 in transaction mode. What is still unproven is whether the comment and the `set_config` value arrive intact through Neon (serverless HTTP and WebSocket drivers, and the Neon pooler) and through Supabase's Supavisor.
 
 Everything you need is in this folder: `sql/` (schema, SQL suite, expected output, pgbench scripts) and `js/` (Prisma, Drizzle, postgres.js and Neon test harnesses). All of it passed against a local PostgreSQL 16 behind PgBouncer before it reached you.
 
@@ -14,7 +14,7 @@ Everything you need is in this folder: `sql/` (schema, SQL suite, expected outpu
 
 ## Targets, in this order
 
-1. **Neon**, free plan, one project on the default Postgres version. `ADMIN_URL` is the `neondb_owner` connection on the direct host. After setup creates `app_user`, build two app URLs with the same password: `APP_URL_POOLED` on the `-pooler` host and `APP_URL_DIRECT` on the direct host. Keep `sslmode=require`.
+1. **Neon**, free plan, one project on the default PostgreSQL version. `ADMIN_URL` is the `neondb_owner` connection on the direct host. After setup creates `app_user`, build two app URLs with the same password: `APP_URL_POOLED` on the `-pooler` host and `APP_URL_DIRECT` on the direct host. Keep `sslmode=require`.
 2. **Supabase Supavisor**: a free cloud project (preferred), or the Supabase CLI local stack with the pooler enabled in transaction mode. `ADMIN_URL` is the `postgres` role on the session pooler or direct connection. `APP_URL` is `app_user` on the transaction pooler, port 6543. Supavisor expects the user name as `app_user.<project-ref>`.
 3. **AWS RDS Proxy**: only if I explicitly say yes. Skip it otherwise.
 

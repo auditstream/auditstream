@@ -8,7 +8,7 @@ decision-makers: Auditstream maintainers
 
 ## Context and Problem Statement
 
-The Rust engine owns domain types, Postgres introspection, DDL and trigger generation, migration writers, history reading, export sinks and the CLI. Multiple people and agents work on these areas in parallel, and the design must allow future capture modes (such as logical replication) and new sinks (such as S3, webhooks, SIEM or MCP) without leaking I/O dependencies across crates.
+The Rust engine owns domain types, PostgreSQL introspection, DDL and trigger generation, migration writers, history reading, export sinks and the CLI. Multiple people and agents work on these areas in parallel, and the design must allow future capture modes (such as logical replication) and new sinks (such as S3, webhooks, SIEM or MCP) without leaking I/O dependencies across crates.
 
 ## Considered Options
 
@@ -29,7 +29,7 @@ Chosen option: "A hexagonal virtual Cargo workspace with `EventSource` and `Sink
 * Good, because `EventSource` leaves room for logical replication in its own unpublished crate later, and `rmcp` can be confined to its own crate.
 * Good, because closed `#[serde(tag = "type")] enum SinkConfig` and `enum AnySink` dispatched with `match` avoid boxing, stay exhaustive, and allow config schema generation.
 * Good, because workspace lints live in `[workspace.lints]` rather than `RUSTFLAGS`, avoiding CI cache invalidation.
-* Bad, because runtime `sqlx` queries are checked by integration tests against real Postgres rather than at compile time.
+* Bad, because runtime `sqlx` queries are checked by integration tests against real PostgreSQL rather than at compile time.
 * Bad, because out-of-tree sink plugins cannot be loaded until a dyn-compatible `DynSink` is introduced later.
 
 ## More Information

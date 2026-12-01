@@ -68,7 +68,7 @@ GRANT SELECT ON auditstream.changes TO auditstream_exporter, auditstream_verify;
 ALTER TABLE auditstream.changes ENABLE ROW LEVEL SECURITY;
 
 -- 3. Dedicated unfiltered SELECT policies for exporter and verify roles
---    (managed-Postgres safe; no BYPASSRLS attribute required).
+--    (managed-PostgreSQL safe; no BYPASSRLS attribute required).
 CREATE POLICY changes_exporter_select
   ON auditstream.changes
   AS PERMISSIVE

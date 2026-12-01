@@ -7,7 +7,7 @@ See the [engineering handbook](docs/handbook/README.md) for full architecture an
 
 ## Commands
 
-Quality gates (defined in [Engineering standards](docs/handbook/engineering-standards.md); workspace added in A1, `xtask` gates in A2, Postgres harness in A5):
+Quality gates (defined in [Engineering standards](docs/handbook/engineering-standards.md); workspace added in A1, `xtask` gates in A2, PostgreSQL harness in A5):
 
 ```sh
 cargo xtask ci                                            # local entry point: all quality gates
@@ -30,10 +30,10 @@ rust-toolchain.toml         pinned stable Rust toolchain
 deny.toml                   cargo-deny advisories, licenses, bans and sources
 crates/
   auditstream-core/         domain types, port traits, actor codec, diff, redaction (no I/O)
-  auditstream-pg/           Postgres introspection, DDL/trigger generator, migrations, history reader
+  auditstream-pg/           PostgreSQL introspection, DDL/trigger generator, migrations, history reader
   auditstream-export/       sinks (JSON Lines, CSV)
   auditstream/              CLI binary: clap, config, logging, exit codes only
-  auditstream-testkit/      shared Postgres test harness (added in A5)
+  auditstream-testkit/      shared PostgreSQL test harness (added in A5)
 xtask/                      cargo xtask ci | codegen | bench
 spec/                       normative contract, schemas and conformance fixtures
 docs/
@@ -49,7 +49,7 @@ Crate dependency rules ([Engine architecture](docs/handbook/engine-architecture.
 - `auditstream-export`: `auditstream-core`, `tokio` — never `sqlx` or `auditstream-pg`.
 - `auditstream`: crates above plus `clap` and `anyhow` — wiring only, no business logic.
 
-## Postgres tests
+## PostgreSQL tests
 
 - Integration tests live in one test binary per crate at `tests/it/main.rs`; end-to-end CLI tests live in `crates/auditstream/tests`.
 - The shared test harness uses `DATABASE_URL` when set and starts a container with `testcontainers` otherwise.

@@ -49,7 +49,7 @@ v0.1 captures with generated triggers that write to a partitioned `auditstream.c
 ## Security
 
 - The trigger function is `SECURITY DEFINER`, owned by a `NOLOGIN` role, with `SET search_path = pg_catalog, pg_temp` and fully qualified names.
-- On managed Postgres the migration runs as a non-superuser, and from PostgreSQL 16 the creator of a role holds only ADMIN on it. The migration therefore grants the owner role to itself when `pg_has_role(current_user, <owner role>, 'USAGE')` is false, before creating objects owned by it (v0.1 used one `auditstream_owner` role; each database now has its own). Found on Neon and Supabase.
+- On managed PostgreSQL the migration runs as a non-superuser, and from PostgreSQL 16 the creator of a role holds only ADMIN on it. The migration therefore grants the owner role to itself when `pg_has_role(current_user, <owner role>, 'USAGE')` is false, before creating objects owned by it (v0.1 used one `auditstream_owner` role; each database now has its own). Found on Neon and Supabase.
 - Application roles get `SELECT` on the history table and no write grants. Tested: the application role's INSERT, UPDATE and DELETE on the history table were denied, and its own writes were still captured.
 - Bypasses exist (`session_replication_role = replica`, disabling or dropping a trigger). `auditstream verify` reports missing, disabled or outdated triggers; an event trigger that alerts on them comes later.
 
@@ -73,7 +73,7 @@ v0.1 captures with triggers. Logical replication, which reads the WAL through `p
 
 | | Triggers (v0.1) | Logical replication (later) |
 | --- | --- | --- |
-| Database setup | Any Postgres the app can migrate, managed free tiers included | `wal_level = logical` and a role with REPLICATION. Neon and RDS need it switched on first; RDS also needs a reboot |
+| Database setup | Any PostgreSQL the app can migrate, managed free tiers included | `wal_level = logical` and a role with REPLICATION. Neon and RDS need it switched on first; RDS also needs a reboot |
 | Before and after | `OLD` and `NEW` inside the trigger | Full old rows need `REPLICA IDENTITY FULL` on every audited table, which grows the WAL |
 | Actor | Trailing SQL comment per statement, or `set_config` per transaction | Neither reaches the WAL. Each write needs `pg_logical_emit_message(true, 'auditstream', ...)` in an explicit transaction, or a trigger that emits it |
 | Write cost | Synchronous: −7 % of single-row `UPDATE` throughput when commits wait for the disk, −73 % when the CPU is the limit; `~15k rows/s` on single-statement bulk `UPDATE` (`211k–213k rows/s` on bulk `INSERT`/`DELETE` over `tmpfs`) | Lower on the write path; the cost moves to WAL volume and a consumer |

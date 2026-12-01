@@ -309,7 +309,7 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
     }
 
     // Resolve or autodetect the migration format offline before opening a database connection
-    // so missing or ambiguous layouts exit 2 immediately without requiring a live Postgres instance.
+    // so missing or ambiguous layouts exit 2 immediately without requiring a live PostgreSQL instance.
     let (format, autodetected) = match config.migrations.format {
         Some(format) => (format, false),
         None => (detect_migration_format(Path::new("."))?, true),

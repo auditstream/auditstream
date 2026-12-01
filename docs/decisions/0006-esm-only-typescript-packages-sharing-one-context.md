@@ -8,7 +8,7 @@ decision-makers: Auditstream maintainers
 
 ## Context and Problem Statement
 
-The `auditstream-js` repository publishes `@auditstream/node`, `@auditstream/prisma` and `@auditstream/drizzle`. `@auditstream/node` owns the actor context using `AsyncLocalStorage` (`run()` only), and the ORM adapters read that context to tag Postgres statements. If two copies of `@auditstream/node` load in the same process, they create two separate `AsyncLocalStorage` instances and hide the actor.
+The `auditstream-js` repository publishes `@auditstream/node`, `@auditstream/prisma` and `@auditstream/drizzle`. `@auditstream/node` owns the actor context using `AsyncLocalStorage` (`run()` only), and the ORM adapters read that context to tag PostgreSQL statements. If two copies of `@auditstream/node` load in the same process, they create two separate `AsyncLocalStorage` instances and hide the actor.
 
 ## Considered Options
 

@@ -26,7 +26,7 @@ Post-optimization v0.1.0 benchmark and stress suite run on 2026-11-24 after adop
 | Precedence of `set_config`, comment and JWT claims | `set_config` won over a comment; JWT `sub` used when neither was present | No |
 | Spoofing: comment-like text inside string literals, twice | Ignored both times | No |
 | Malformed payloads: bad characters, valid base64 of non-JSON | Statement succeeded; actor stored as NULL | Rule: a malformed payload never aborts the write |
-| Regex with a `{1,700}` length limit | Postgres rejected it (repetition counts stop at 255) and the error aborted the user's INSERT | Length checked outside the regex; every trigger path covered by tests |
+| Regex with a `{1,700}` length limit | PostgreSQL rejected it (repetition counts stop at 255) and the error aborted the user's INSERT | Length checked outside the regex; every trigger path covered by tests |
 | Application role writing to the history table | INSERT, UPDATE and DELETE denied; its own writes still captured through the SECURITY DEFINER function | No |
 | Agent on behalf of a user, bulk update, cascade delete, TRUNCATE, no-op update, excluded-column-only update | All recorded or skipped as specified; the password column never appeared | No |
 | A row lands in the DEFAULT partition, then that month's partition is created | `ERROR: updated partition constraint for default partition would be violated`; repair needed detach, move and re-attach | Partitions created three months ahead; `verify` fails when DEFAULT holds rows |

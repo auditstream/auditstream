@@ -29,7 +29,7 @@ pub(crate) struct Cli {
     #[arg(long, global = true, env = "AUDITSTREAM_CONFIG", value_name = "PATH")]
     pub(crate) config: Option<PathBuf>,
 
-    /// Postgres connection URL (also reads `DATABASE_URL` as fallback).
+    /// PostgreSQL connection URL (also reads `DATABASE_URL` as fallback).
     #[arg(
         long,
         global = true,

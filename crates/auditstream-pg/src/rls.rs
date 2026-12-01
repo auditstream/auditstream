@@ -214,7 +214,7 @@ pub(crate) async fn inspect_parent_rls_on_conn(
 }
 
 /// Formats an actionable fail-closed error message explaining why export aborted under RLS and
-/// how to configure a dedicated `auditstream_exporter` role (compatible with managed Postgres
+/// how to configure a dedicated `auditstream_exporter` role (compatible with managed PostgreSQL
 /// where non-superuser `BYPASSRLS` is disallowed) or opt into `--allow-rls-filtered`.
 pub(crate) fn format_rls_blocked_message(audit_schema: &str, status: &ExportRlsStatus) -> String {
     let role = &status.current_role;
