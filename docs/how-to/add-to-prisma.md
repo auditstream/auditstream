@@ -50,5 +50,6 @@ Install `@auditstream/node` and `@auditstream/prisma`, then follow the setup gui
 - [`@auditstream/prisma` README](https://github.com/auditstream/auditstream-js/blob/main/packages/prisma/README.md)
 - [`@auditstream/node` README](https://github.com/auditstream/auditstream-js/blob/main/packages/node/README.md)
 
-Under Prisma Accelerate, client extensions do not see raw SQL comments.
+Prisma Accelerate is not tested: [Prisma documents](https://www.prisma.io/docs/orm/prisma-client/observability-and-logging/sql-comments) that comment plugins do not receive the SQL there, not whether comments reach the database.
 Use the transaction-local `set_config` helper (`auditTransaction`) documented in the `@auditstream/prisma` README.
+Accelerate [retires on December 1, 2026](https://www.prisma.io/docs/accelerate) for databases outside Prisma Postgres.

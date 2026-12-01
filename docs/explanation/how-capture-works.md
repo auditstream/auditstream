@@ -121,7 +121,7 @@ To keep unfiltered lookups fast — especially on PostgreSQL 15–17 where per-b
 
 - **Aurora DSQL** does not support triggers and cannot run Auditstream.
 - **CockroachDB** triggers are unproven with `current_query()` extraction and are unsupported.
-- **Prisma Accelerate** does not expose raw SQL to client extensions; use the `set_config` transport inside transactions there.
-- **AWS RDS Proxy** pins sessions when `set_config(..., true)` runs; use the trailing SQL comment transport behind RDS Proxy.
+- **Prisma Accelerate** is not tested: [Prisma documents](https://www.prisma.io/docs/orm/prisma-client/observability-and-logging/sql-comments) that comment plugins do not receive the SQL there, not whether comments reach the database. Use transaction-local `set_config`. It [retires on December 1, 2026](https://www.prisma.io/docs/accelerate) for databases outside Prisma Postgres.
+- **AWS RDS Proxy** is not tested: [AWS documents](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html) that `set_config(..., true)` pins the session and names no rule about comments for PostgreSQL, so use the trailing SQL comment transport there.
 
 For supported PostgreSQL and Node.js versions, see [Releases: Supported versions](../handbook/releases.md#supported-versions).
