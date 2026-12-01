@@ -2,8 +2,8 @@
 
 The field-tested prototype behind the handbook's evidence. It passed on PostgreSQL 15 to 19, behind
 PgBouncer 1.26 in transaction mode, on Neon (HTTP, WebSocket and the Neon pooler) and on Supabase
-Supavisor. Issue A4 copies it to `docs/handbook/test-kit/` unchanged, and the capture and adapter
-issues cite it as the behavior to reproduce.
+Supavisor. The capture and adapter issues cite it as the behavior to reproduce. To test a released
+engine behind a pooler, use [`bench/poolers`](../../../bench/poolers/README.md).
 
 | Path | What it is |
 | --- | --- |
