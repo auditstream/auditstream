@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://auditstream.dev/schemas/spec/0.2.0/event.schema.json",
+  "$id": "https://auditstream.dev/schemas/spec/0.2.1/event.schema.json",
   "title": "Auditstream Exported Event Record",
-  "description": "Single exported audit event record defined by Auditstream Specification 0.2.0.",
+  "description": "Single exported audit event record defined by Auditstream Specification 0.2.1.",
   "type": "object",
   "required": [
     "event_id",

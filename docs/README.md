@@ -46,5 +46,5 @@ Architecture, trade-offs, security model, and performance characteristics.
 ## Project documentation
 
 - [Engineering handbook](handbook/README.md)
-- [Normative specification (0.2.0)](../spec/README.md)
+- [Normative specification (0.2.1)](../spec/README.md)
 - [Architecture Decision Records (ADRs)](decisions/README.md)

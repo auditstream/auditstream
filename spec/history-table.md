@@ -1,6 +1,6 @@
 # History Table and Functions Contract
 
-**Spec version:** 0.2.0 (tag: `spec-v0.2.0`)
+**Spec version:** 0.2.1 (tag: `spec-v0.2.1`)
 
 This document defines the normative PostgreSQL history table layout, partitioning rules, trigger guarantees, application event function (`auditstream.log_event`), security model, and export cursor contract. The key words "MUST", "MUST NOT", "SHOULD", "SHOULD NOT", and "MAY" are interpreted as described in [spec/README.md](README.md#normative-wording).
 
@@ -13,7 +13,7 @@ The default audit schema name is `auditstream`. The engine allows configuring an
 The following database surface is part of the public contract:
 
 - The `auditstream.changes` table columns, PostgreSQL types, nullability, defaults, and column semantics.
-- The `schema_version` column value (`1` for specifications `0.1.0` to `0.2.0`).
+- The `schema_version` column value (`1` for specifications `0.1.0` to `0.2.1`).
 - Partition naming (`changes_YYYY_MM` and `changes_default`) and the `DEFAULT` partition invariant.
 - Function names and signatures: `auditstream.log_event(text, jsonb, jsonb)`, `auditstream.capture()`, `auditstream.capture_move()`, and `auditstream.resolve_actor()`.
 - Trigger names on audited tables: `auditstream_insert`, `auditstream_update`, `auditstream_delete`, and `auditstream_truncate`, plus, on partitioned audited tables, the row-movement trigger names `zz_auditstream_move_begin`, `auditstream_move_end`, `auditstream_move_delete`, `auditstream_move_insert`, and `auditstream_move_reset`.
@@ -45,7 +45,7 @@ Every captured database change and every application event MUST be written as a 
 | `context` | `jsonb` | `NULL` | `NULL` | Resolved `context` object extracted from the actor payload, or `NULL` when absent or malformed. |
 | `actor_source` | `text` | `NULL` | `NULL` | `'set_config'`, `'comment'`, `'jwt'`, `'invalid'`, or `NULL` per [spec/transport.md](transport.md#resolution-precedence-and-actor_source). |
 | `db_user` | `text` | `NOT NULL` | `session_user` | Database session role that initiated the write. MUST use `session_user` (never `current_user`, which inside `SECURITY DEFINER` is the owner role). |
-| `schema_version` | `smallint` | `NOT NULL` | `1` | Layout version of the history table (`1` in specs `0.1.0` to `0.2.0`). |
+| `schema_version` | `smallint` | `NOT NULL` | `1` | Layout version of the history table (`1` in specs `0.1.0` to `0.2.1`). |
 
 The primary key MUST be `(id, occurred_at)` so PostgreSQL range partitioning on `occurred_at` is satisfied.
 

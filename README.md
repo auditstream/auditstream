@@ -14,7 +14,7 @@ Adapters attach the actor to each query, generated triggers record changes in `a
 
 **[auditstream.dev](https://auditstream.dev)** · **[Documentation](https://auditstream.dev/docs/)** · **[Quickstart](https://auditstream.dev/docs/getting-started/)** · **[TypeScript SDK](https://auditstream.dev/docs/typescript/)** · **[Benchmarks](https://auditstream.dev/docs/evidence/)**
 
-**Status:** CLI v0.2.4 · Spec v0.2.0 (pre-1.0; breaking changes bump minor). See [Version policy](docs/handbook/releases.md#version-policy).
+**Status:** CLI v0.2.4 · Spec v0.2.1 (pre-1.0; breaking changes bump minor). See [Version policy](docs/handbook/releases.md#version-policy).
 
 ## How it works
 
@@ -159,7 +159,7 @@ Measured with 0.1.0 on 2026-11-24, PostgreSQL 19.0 and PgBouncer 1.26.1 ([benchm
 - [Documentation site (`auditstream.dev/docs`)](https://auditstream.dev/docs/) — getting started, TypeScript / Python / Plain SQL guides, CLI reference, and benchmark evidence
 - [User guide](docs/README.md) — tutorials, how-to guides, CLI and schema reference, and capture explanation
 - [Engineering handbook](docs/handbook/README.md) — architecture, capture design, evidence, and release process
-- [Specification 0.2.0](spec/README.md) — normative actor, transport, history table, and export contract
+- [Specification 0.2.1](spec/README.md) — normative actor, transport, history table, and export contract
 - [Architecture Decision Records (ADRs)](docs/decisions/README.md) — key technical decisions
 - TypeScript adapters in [`auditstream/auditstream-js`](https://github.com/auditstream/auditstream-js):
   - [`@auditstream/node`](https://github.com/auditstream/auditstream-js/blob/main/packages/node/README.md)
