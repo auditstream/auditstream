@@ -1,0 +1,41 @@
+# CLI auditstream 0.2.5, PostgreSQL 19.0 (Debian 19.0-2.pgdg13+1), 500000 rows in 3 partitions, 328 MB
+# fsync=on shared_buffers=512MB
+
+export | seconds | events/s | MB/s | MB
+JSONL | 2.24 | 223132 | 143.4 | 321.4
+CSV | 2.45 | 204485 | 108.2 | 264.4
+JSONL, one masked and one removed column | 2.69 | 185670 | 107.9 | 290.7
+
+lookup of one record:
+Append (actual time=0.023..0.030 rows=1.00 loops=1)
+  Buffers: shared hit=7
+  ->  Index Scan using changes_2026_12_record_id_idx on changes_2026_12 changes_1 (actual time=0.010..0.010 rows=0.00 loops=1)
+        Index Cond: (record_id = jsonb_build_object('id', 250000))
+        Index Searches: 1
+        Buffers: shared hit=2
+  ->  Index Scan using changes_2027_01_record_id_idx on changes_2027_01 changes_2 (actual time=0.013..0.013 rows=1.00 loops=1)
+        Index Cond: (record_id = jsonb_build_object('id', 250000))
+        Index Searches: 1
+        Buffers: shared hit=3
+  ->  Index Scan using changes_2027_02_record_id_idx on changes_2027_02 changes_3 (actual time=0.003..0.003 rows=0.00 loops=1)
+        Index Cond: (record_id = jsonb_build_object('id', 250000))
+        Index Searches: 1
+        Buffers: shared hit=2
+  ->  Seq Scan on changes_2027_03 changes_4 (actual time=0.002..0.002 rows=0.00 loops=1)
+        Filter: (record_id = jsonb_build_object('id', 250000))
+  ->  Seq Scan on changes_default changes_5 (actual time=0.001..0.001 rows=0.00 loops=1)
+        Filter: (record_id = jsonb_build_object('id', 250000))
+Planning:
+  Buffers: shared hit=775
+Planning Time: 0.627 ms
+Execution Time: 0.054 ms
+
+number of transactions actually processed: 2246138
+number of failed transactions: 0 (0.000%)
+latency average = 0.071 ms
+tps = 224843.185017 (without initial connection time)
+
+command | runs | p50 ms | p95 ms | p99 ms
+history --record-id | 100 | 5.4 | 6.0 | 6.0
+verify | 100 | 53.4 | 57.9 | 63.4
+status | 100 | 51.1 | 53.0 | 54.3

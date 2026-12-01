@@ -132,7 +132,7 @@ COMMIT;
 
 Without a tenant index, a tenant activity feed (`ORDER BY occurred_at DESC, id DESC LIMIT 50`) performs a sequential scan plus sort across every unpruned monthly partition.
 
-Measured across PostgreSQL 15.20, 17.12, and 19.0 on 500,000 rows across 100 tenants and 3 monthly partitions under RLS:
+Measured once, before 2026-11-27 (the output was not kept), on PostgreSQL 15.20, 17.12, and 19.0 with 500,000 rows across 100 tenants and 3 monthly partitions under RLS:
 
 | Index strategy | Activity Feed (`LIMIT 50`) | Buffers read | Query plan |
 | --- | ---: | ---: | --- |

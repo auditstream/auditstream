@@ -435,7 +435,7 @@ mod tests {
     fn identical_reports_pass_with_zero_regressions_and_no_drift_warnings() {
         let base = sample_report(1.0);
         let cand = sample_report(1.0);
-        let cmp = compare_reports(&base, &cand, "v0.1.0.json", 15.0).expect("compare");
+        let cmp = compare_reports(&base, &cand, "v0.2.5.json", 15.0).expect("compare");
         assert!(!cmp.has_regressions());
         assert_eq!(cmp.warnings.len(), 0);
         assert_eq!(cmp.rows.len(), 11);
@@ -540,7 +540,7 @@ mod tests {
     fn faster_candidate_is_marked_improved() {
         let base = sample_report(1.0);
         let cand = sample_report(1.25);
-        let cmp = compare_reports(&base, &cand, "v0.1.0.json", 15.0).expect("compare");
+        let cmp = compare_reports(&base, &cand, "v0.2.5.json", 15.0).expect("compare");
         assert!(!cmp.has_regressions());
         assert_eq!(cmp.rows.len(), 11);
         assert!(cmp.rows.iter().all(|r| r.status == CompareStatus::Improved));
@@ -555,7 +555,7 @@ mod tests {
         cand.postgres_version = "PostgreSQL 19.0".to_owned();
         cand.environment = None;
 
-        let cmp = compare_reports(&base, &cand, "v0.1.0.json", 15.0).expect("compare");
+        let cmp = compare_reports(&base, &cand, "v0.2.5.json", 15.0).expect("compare");
         assert!(cmp.has_regressions());
         assert_eq!(cmp.rows.len(), 11);
         assert_eq!(cmp.regressions.len(), cmp.rows.len());
@@ -616,9 +616,9 @@ mod tests {
     }
 
     #[test]
-    fn committed_v0_1_0_baseline_parses_and_self_compares_cleanly() {
+    fn committed_baseline_parses_and_self_compares_cleanly() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../bench/baselines/v0.1.0.json");
+            .join("../bench/baselines/v0.2.5.json");
         let raw = std::fs::read_to_string(&path).expect("read committed baseline");
         let report: BenchReport = serde_json::from_str(&raw).expect("parse committed baseline");
         assert_eq!(report.schema_version, 2);
@@ -635,7 +635,7 @@ mod tests {
         assert_eq!(report.export_workloads.len(), 2);
         assert_eq!(report.history_workloads.len(), 1);
 
-        let cmp = compare_reports(&report, &report, "bench/baselines/v0.1.0.json", 15.0)
+        let cmp = compare_reports(&report, &report, "bench/baselines/v0.2.5.json", 15.0)
             .expect("self compare");
         assert!(!cmp.has_regressions());
         assert_eq!(cmp.rows.len(), 25);

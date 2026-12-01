@@ -81,22 +81,29 @@ row "15 columns, only an excluded column" wide 16 "password_hash = 'x' || :id" "
 
 echo
 echo "bulk statement | plain ms | captured ms | captured rows/s | added us per row"
-timed() { # table, setup, statement
+timed() { # table, setup, statement, "set_config" to send the actor in a setting
   for ((i = 0; i < samples; i++)); do
     sql -c "TRUNCATE public.$1, auditstream.changes" -c "$2" -c "VACUUM ANALYZE public.$1" -c CHECKPOINT >/dev/null
-    psql "$DATABASE_URL" -Xq -v ON_ERROR_STOP=1 -c '\timing on' -c "$3" | sed -n 's/^Time: \([0-9.]*\) ms.*/\1/p'
+    if [[ "${4:-}" == set_config ]]; then
+      # The time of the statement and of its COMMIT.
+      psql "$DATABASE_URL" -Xq -v ON_ERROR_STOP=1 -c BEGIN -c "SELECT set_config('auditstream.actor', '$large', true)" \
+        -c '\timing on' -c "$3" -c COMMIT
+    else
+      psql "$DATABASE_URL" -Xq -v ON_ERROR_STOP=1 -c '\timing on' -c "$3"
+    fi | awk '/^Time: / {ms += $2} END {print ms}'
   done | median
 }
-bulk() { # label, rows, setup, statement with %s for the table
-  local plain captured table
+bulk() { # label, rows, setup, statement with %s for the table, "set_config" to send the actor in a setting
+  local plain captured table transport=${5:-comment} comment=" /*auditstream='$large_tag'*/"
+  [[ "$transport" == comment ]] || comment=""
   table=bulk_plain
   # shellcheck disable=SC2059 # the statement is the format
   plain=$(timed "$table" "$(printf "$3" "$table")" "$(printf "$4" "$table")")
   table=bulk_captured
   # shellcheck disable=SC2059
-  captured=$(timed "$table" "$(printf "$3" "$table")" "$(printf "$4" "$table") /*auditstream='$large_tag'*/")
+  captured=$(timed "$table" "$(printf "$3" "$table")" "$(printf "$4" "$table")$comment" "$transport")
   # The setup writes rows too, so count the rows of the statement: those with the actor.
-  rows=$(sql -c "SELECT count(*) FROM auditstream.changes WHERE actor_source = 'comment'")
+  rows=$(sql -c "SELECT count(*) FROM auditstream.changes WHERE actor_source = '$transport'")
   [[ "$rows" -eq "$2" ]] || fail "$1: $rows rows in the history"
   awk -v l="$1" -v n="$2" -v p="$plain" -v c="$captured" \
     'BEGIN {printf "%s | %.1f | %.1f | %d | %+.1f\n", l, p, c, n * 1000 / c, (c - p) * 1000 / n}'
@@ -105,3 +112,6 @@ seed='INSERT INTO public.%s SELECT generate_series(1, 10000)'
 bulk "INSERT of 100,000 rows" 100000 'SELECT 1' 'INSERT INTO public.%s SELECT generate_series(1, 100000)'
 bulk "DELETE of 10,000 rows" 10000 "$seed" 'DELETE FROM public.%s'
 bulk "UPDATE of 10,000 rows" 10000 "$seed" 'UPDATE public.%s SET v = v + 1'
+seed='INSERT INTO public.%s SELECT generate_series(1, 100000)'
+bulk "UPDATE of 100,000 rows" 100000 "$seed" 'UPDATE public.%s SET v = v + 1'
+bulk "UPDATE of 100,000 rows, set_config" 100000 "$seed" 'UPDATE public.%s SET v = v + 1' set_config

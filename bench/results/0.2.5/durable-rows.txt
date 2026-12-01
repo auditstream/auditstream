@@ -1,0 +1,33 @@
+# CLI auditstream 0.2.5, PostgreSQL 19.0 (Debian 19.0-2.pgdg13+1), 16 clients, 10 s, 12 pairs
+# fsync=on synchronous_commit=on shared_buffers=512MB max_wal_size=4GB
+
+statement | plain tps, median (range) | captured tps, median (range) | throughput of a pair, median (range)
+UPDATE | 5698 (2616 to 7518) | 6236 (2517 to 7313) | -1.4% (-62.9% to +106.4%)
+INSERT | 6483 (3796 to 7571) | 6520 (1890 to 7324) | -3.5% (-72.2% to +85.7%)
+
+UPDATE, plain and captured tps of each pair:
+6604 6473
+6554 6499
+5065 3425
+6749 2837
+4907 7198
+6007 7313
+5389 2517
+2616 5313
+2907 6000
+7518 2790
+4510 7301
+7506 7192
+INSERT, plain and captured tps of each pair:
+6658 6498
+6095 6542
+7571 7223
+3995 7307
+5139 3534
+6794 1890
+6910 6552
+7340 7215
+7564 5960
+3944 7324
+6309 2785
+3796 4904

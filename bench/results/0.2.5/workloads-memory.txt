@@ -1,0 +1,21 @@
+# CLI auditstream 0.2.5, PostgreSQL 19.0 (Debian 19.0-2.pgdg13+1), actor of 29 and 368 bytes
+# fsync=off shared_buffers=512MB max_wal_size=4GB
+# pgbench -M prepared -T 10, median of 3 samples
+
+single-row UPDATE | clients | plain tps | captured tps | throughput | added us per row
+2 columns, small actor | 32 | 311762 | 78527 | -74.8% | +9.5
+2 columns, large actor | 32 | 309623 | 65010 | -79.0% | +12.2
+2 columns, small actor | 64 | 296759 | 71670 | -75.8% | +10.6
+2 columns, large actor | 64 | 296103 | 59938 | -79.8% | +13.3
+15 columns, small actor | 16 | 271587 | 65477 | -75.9% | +11.6
+15 columns, large actor | 16 | 270453 | 56278 | -79.2% | +14.1
+15 columns, small actor | 32 | 296546 | 68062 | -77.0% | +11.3
+15 columns, large actor | 32 | 297829 | 57415 | -80.7% | +14.1
+15 columns, only an excluded column | 16 | 271393 | 160293 | -40.9% | +2.6
+
+bulk statement | plain ms | captured ms | captured rows/s | added us per row
+INSERT of 100,000 rows | 66.7 | 414.0 | 241561 | +3.5
+DELETE of 10,000 rows | 1.6 | 38.2 | 262033 | +3.7
+UPDATE of 10,000 rows | 13.4 | 407.1 | 24564 | +39.4
+UPDATE of 100,000 rows | 134.9 | 3988.1 | 25074 | +38.5
+UPDATE of 100,000 rows, set_config | 135.2 | 1977.8 | 50561 | +18.4

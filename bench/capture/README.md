@@ -25,7 +25,7 @@ The scheduled nightly workflow (`.github/workflows/nightly.yml`) runs `--duratio
 
 ## Baseline regression comparison
 
-`bench/baselines/v0.1.0.json` stores a committed 3-sample reference baseline (captured on PostgreSQL 18.6, 8-core `linux/x86_64` with `-M prepared -c 4 -j 2 -T 3 --samples 3 --warmup-secs 1 --bulk-runs 3 --export-rows 25000 --history-runs 30`). For apples-to-apples regression gating on your own host or runner, capture a same-host baseline first and pass matching flags to `--compare` (exits non-zero when any tracked metric regresses beyond `--max-regression-pct`, default `15.0`):
+`bench/baselines/v0.2.5.json` is the `memory-c4` run of [0.2.5](../results/0.2.5/README.md), which has its settings. For apples-to-apples regression gating on your own host or runner, capture a same-host baseline first and pass matching flags to `--compare` (exits non-zero when any tracked metric regresses beyond `--max-regression-pct`, default `15.0`):
 
 ```sh
 DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres \
@@ -49,3 +49,14 @@ DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres \
 10. `auditstream history --table public.invoice --record-id <id>` point-in-time lookup latency (`p50` / `p99` ms over `--history-runs` queries per sample)
 
 Every captured run asserts `0` failed transactions and that the exact number of rows written to `auditstream.changes` equals the number of rows written to the source table. Export runs verify exact exported event counts and confirm redacted output contains `[redacted]` with zero leaked seed PII.
+
+## Other scripts
+
+They need a superuser in `DATABASE_URL` on an empty database, the CLI in `AUDITSTREAM_BIN` or `PATH`, `psql` and `pgbench`, and stop at the first failed transaction or missing history row. [`bench/results`](../results) has their output for a release.
+
+| Script | Measures |
+| --- | --- |
+| `bench/capture/workloads.sh [seconds] [samples]` | Single-row `UPDATE` with a small and a large actor on a narrow and a wide table, an `UPDATE` of an excluded column, and statements of 10,000 and 100,000 rows |
+| `bench/capture/durable.sh [seconds] [pairs]` | Single-row `UPDATE` and `INSERT` on a server that waits for the disk, alternating the table with and the one without capture |
+| `bench/scale/run.sh [rows]` | `export`, lookup by record, `history`, `verify` and `status` on a large history in three partitions |
+| [`bench/poolers/run.sh`](../poolers/README.md) | Behind a pooler, comment against `set_config`, and the leak test |
