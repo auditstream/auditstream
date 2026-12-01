@@ -1,0 +1,10 @@
+# Read by OSV-Scanner and OpenSSF Scorecard, which look at Cargo.lock and not at what is built.
+# cargo-deny checks the dependencies that are built: see deny.toml.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0440"
+reason = "astral-tokio-tar is unmaintained. Only testcontainers uses it, in auditstream-testkit, which is not published."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono is unmaintained. It is an optional dependency of serde_with that no crate enables, so it is never built."
