@@ -13,12 +13,15 @@ dist writes installers for npm and PowerShell that do not check the archive they
 
 Before the tag, `release-builds.yml` builds the same seven targets, the installers, the npm package and the Homebrew formula on the release pull request, runs each binary, and checks that the installers refuse a replaced archive. Merge the release pull request after it passes; only its Apple silicon job may fail, when GitHub has no runner for it.
 
+Before merging a release pull request that changes the generated SQL or the CLI, run [auditstream-lab](https://github.com/auditstream/auditstream-lab#testing-local-release-candidates) with the built binary. After the release, run its CI workflow by hand with the new version.
+
 ## Adapters
 
 - Every pull request that changes a package adds a changeset file, so parallel pull requests never conflict on version numbers. CI fails without one, except for docs and CI-only changes.
 - The three packages are a Changesets `fixed` group and always share one version.
 - Publishing uses npm trusted publishing over OIDC from a protected GitHub environment, with provenance. Classic npm tokens were revoked in December 2025, and no long-lived token is stored.
 - Trusted publishing cannot create a package. Each new name is published once by hand, or staged with `npm stage publish` (npm 11.15 or newer); the trusted publisher is configured after that.
+- Before merging the version pull request of a release that changes how an adapter sends the actor, run auditstream-lab with the packed packages.
 
 ## Version policy
 
