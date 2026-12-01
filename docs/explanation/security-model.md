@@ -273,9 +273,10 @@ Several PostgreSQL and distributed-SQL behaviors sit outside trigger execution:
   All statements in one semicolon-separated batch therefore share that final trailing comment.
   Earlier inline comments are ignored, and comments outside the final 4,096 characters are missed.
 - **Proxy-specific transport limits:**
-  - **Prisma Accelerate:** Under Accelerate, SQL commenter plugins do not receive rendered SQL and comment delivery to PostgreSQL is unproven.
+  - **Prisma Accelerate (not tested):** [Prisma documents](https://www.prisma.io/docs/orm/prisma-client/observability-and-logging/sql-comments) that SQL commenter plugins do not receive the SQL under Accelerate, not whether comments reach PostgreSQL.
     Use `auditTransaction()` from `@auditstream/prisma` (transaction-local `set_config`).
-  - **AWS RDS Proxy:** Running `set_config(..., true)` pins server sessions; use the trailing SQL comment transport behind RDS Proxy.
+    Accelerate [retires on December 1, 2026](https://www.prisma.io/docs/accelerate) for databases outside Prisma Postgres.
+  - **AWS RDS Proxy (not tested):** [AWS documents](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html) that `set_config(..., true)` pins the session; use the trailing SQL comment transport there.
 - **Read-replica load balancers and `auditstream export`:** `auditstream export` acquires pooled connections separately for identity checks, RLS validation, resume continuity checks, snapshot-window reads, and lag checks.
   Default unfiltered batch reads run in short `READ COMMITTED, READ ONLY` transactions.
   `--allow-rls-filtered` batches run in autocommit, and lag checks run in `REPEATABLE READ, READ ONLY`.
