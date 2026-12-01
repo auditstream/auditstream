@@ -72,7 +72,7 @@ Crate dependency rules ([Engine architecture](docs/handbook/engine-architecture.
   - Scopes: `core`, `pg`, `export`, `cli`, `spec`, `docs`, `ci`, `deps`.
 - Keep pull requests at or under ~400 changed lines (excluding lockfiles and generated files).
 - Open pull requests as drafts and mark ready for review only after all verification commands pass.
-- Include in the PR body: Summary, `Closes #N`, Spec impact (with spec version), How it was tested (exact commands and output; show new tests failing without the change), AI disclosure (`none`, `assisted` or `agent-authored` plus tool name), and the Definition of done checklist.
+- Include in the PR body: Summary, `Closes #N`, Spec impact (with spec version), Engine contract impact, How it was tested (exact commands and output; show new tests failing without the change), AI disclosure (`none`, `assisted` or `agent-authored` plus tool name), and the Definition of done checklist.
 
 ## Definition of done
 

@@ -48,7 +48,7 @@ Labels are defined in `.github/labels.yml` in each repository and synced by a wo
 - Link the matching issue with `Closes #N` when one exists (small standalone docs or typo fixes do not require a separate issue).
 - Work in progress opens as a draft pull request.
 - Aim for 400 changed lines or fewer, not counting lockfiles and generated files. Refactors go in their own pull request. Dependent changes use stacked pull requests, generally available on every plan since October 2026.
-- **Template sections:** Summary; Linked issue; Spec impact (none, additive or breaking, with the spec version); How it was tested (exact commands and output, or `N/A — docs-only` for pure documentation edits); AI disclosure; Checklist.
+- **Template sections:** Summary; Linked issue; Spec impact (none, additive or breaking, with the spec version); Engine contract impact (none, additive or breaking; CI compares the commands, options, option values and exit codes of the CLI with the target branch); How it was tested (exact commands and output, or `N/A — docs-only` for pure documentation edits); AI disclosure; Checklist.
 
 ## Review and merge
 
