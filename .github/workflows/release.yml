@@ -293,6 +293,12 @@ jobs:
         run: |
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
+          # The download above can miss an artifact uploaded a moment before
+          cp dist-manifest.json artifacts/
+          files=$(jq -er '.artifacts | keys[]' dist-manifest.json)
+          for file in $files; do
+            test -s "artifacts/$file" || { echo "missing release file: $file" >&2; exit 1; }
+          done
       - name: Create GitHub Release
         env:
           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
