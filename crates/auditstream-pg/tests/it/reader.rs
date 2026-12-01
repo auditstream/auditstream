@@ -2282,3 +2282,67 @@ async fn sessions_keep_no_named_prepared_statements() {
             .expect("prepared statements of the session");
     assert_eq!(names, Vec::<String>::new());
 }
+
+/// Exporting one large transaction reads each row about once. The planner would sort every remaining
+/// row for each batch, because it expects about one row after the cursor.
+#[tokio::test]
+async fn export_of_a_large_transaction_reads_each_row_about_once() {
+    const ROWS: usize = 5_000;
+    let ReaderFixture {
+        db,
+        app_role,
+        reader_role,
+        app_pool,
+        reader_pool,
+        admin_url,
+        ..
+    } = setup_reader_db().await;
+    app_pool
+        .execute(AssertSqlSafe(format!(
+            "INSERT INTO public.invoice SELECT g, 'open', 1 FROM generate_series(1, {ROWS}) AS g"
+        )))
+        .await
+        .expect("bulk insert");
+    db.execute("ANALYZE auditstream.changes")
+        .await
+        .expect("analyze");
+
+    let mut reader = PgEventSource::with_default_schema(reader_pool.clone(), Cursor::new(0, 0));
+    let events = drain_until(&mut reader, 100, ROWS, Duration::from_secs(60)).await;
+    assert_eq!(events.len(), ROWS);
+
+    // A session reports what it read before it leaves pg_stat_activity.
+    drop(reader);
+    reader_pool.close().await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let sessions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE usename = $1")
+                .bind(&reader_role)
+                .fetch_one(db.pool())
+                .await
+                .expect("reader sessions");
+        if sessions == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "reader sessions still open");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let read: i64 = sqlx::query_scalar(
+        "SELECT sum(seq_tup_read + coalesce(idx_tup_fetch, 0))::int8 FROM pg_stat_user_tables \
+         WHERE schemaname = 'auditstream'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("rows read");
+    let rows = i64::try_from(ROWS).expect("row count");
+    assert!(
+        (rows..2 * rows).contains(&read),
+        "read {read} rows to export {ROWS}"
+    );
+
+    app_pool.close().await;
+    drop(db);
+    cleanup_role(&admin_url, &app_role).await;
+    cleanup_role(&admin_url, &reader_role).await;
+}
