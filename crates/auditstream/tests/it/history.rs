@@ -310,10 +310,8 @@ async fn lookup_index_scans(db: &TestDb) -> i64 {
     db.query_strings(
         "SELECT COALESCE(sum(s.idx_scan), 0)::text \
            FROM pg_catalog.pg_stat_all_indexes s \
-           JOIN pg_catalog.pg_index i ON i.indexrelid = s.indexrelid \
-           JOIN pg_catalog.pg_class c ON c.oid = s.indexrelid \
-           JOIN pg_catalog.pg_am am ON am.oid = c.relam \
-          WHERE s.schemaname = 'auditstream' AND am.amname = 'hash'",
+          WHERE s.indexrelid IN ( \
+            SELECT relid FROM pg_catalog.pg_partition_tree('auditstream.changes_record_idx'))",
     )
     .await
     .expect("read index statistics")

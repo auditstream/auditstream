@@ -48,18 +48,22 @@ fn generate_is_deterministic_contains_no_drops_and_matches_snapshot() {
 }
 
 #[test]
-fn ddl_lookup_index_uses_adr0008_partial_hash() {
+fn ddl_record_index_keys_a_hash_of_the_table_and_record_id() {
     let stmts = ddl::generate(&DdlOptions::new(DEFAULT_SCHEMA, vec![]));
-    let expected = "CREATE INDEX IF NOT EXISTS changes_lookup_idx ON \"auditstream\".changes USING hash (record_id) WHERE record_id IS NOT NULL";
+    let expected = "CREATE INDEX changes_record_idx ON \"auditstream\".changes ((pg_catalog.jsonb_hash_extended(record_id, pg_catalog.hashtext(table_name))), schema_name)\n      WHERE record_id IS NOT NULL";
+    let found: Vec<&String> = stmts
+        .iter()
+        .filter(|s| s.contains("changes_record_idx"))
+        .collect();
     assert!(
-        stmts.iter().any(|s| s.contains(expected)),
-        "expected ADR-0008 partial hash lookup index statement:\n  {expected}\nfound:\n{}",
-        stmts
+        found.iter().any(|s| s.contains(expected)),
+        "expected the ADR-0008 record lookup index:\n  {expected}\nfound:\n{found:?}"
+    );
+    assert!(
+        found
             .iter()
-            .filter(|s| s.contains("changes_lookup_idx"))
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
+            .any(|s| s.contains("DROP INDEX \"auditstream\".changes_lookup_idx")),
+        "the hash index of releases up to 0.2 must be dropped: {found:?}"
     );
 }
 
@@ -271,7 +275,7 @@ async fn setup_runs_as_non_superuser_revokes_self_grant_and_fails_without_self_g
             );
         }
 
-        // Verify named indexes exist on auditstream.changes and changes_lookup_idx uses ADR-0008 partial hash.
+        // Verify named indexes exist on auditstream.changes and changes_record_idx has the ADR-0008 key.
         let indexes: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT i.indexname::text, am.amname::text, i.indexdef::text \
              FROM pg_catalog.pg_indexes i \
@@ -287,17 +291,20 @@ async fn setup_runs_as_non_superuser_revokes_self_grant_and_fails_without_self_g
         let index_names: Vec<&str> = indexes.iter().map(|(n, _, _)| n.as_str()).collect();
         assert!(index_names.contains(&"changes_occurred_at_brin_idx"));
         assert!(index_names.contains(&"changes_xact_id_idx"));
+        assert!(!index_names.contains(&"changes_lookup_idx"));
         let (_, lookup_am, lookup_def) = indexes
             .iter()
-            .find(|(name, _, _)| name == "changes_lookup_idx")
-            .expect("changes_lookup_idx must exist");
+            .find(|(name, _, _)| name == "changes_record_idx")
+            .expect("changes_record_idx must exist");
         assert_eq!(
-            lookup_am, "hash",
-            "changes_lookup_idx must use hash access method per ADR-0008, got {lookup_def}"
+            lookup_am, "btree",
+            "changes_record_idx must be a B-tree per ADR-0008, got {lookup_def}"
         );
         assert!(
-            lookup_def.contains("USING hash (record_id) WHERE (record_id IS NOT NULL)"),
-            "unexpected changes_lookup_idx definition: {lookup_def}"
+            lookup_def.contains(
+                "(jsonb_hash_extended(record_id, (hashtext(table_name))::bigint), schema_name) WHERE (record_id IS NOT NULL)"
+            ),
+            "unexpected changes_record_idx definition: {lookup_def}"
         );
 
         conn.close().await.expect("close migrator");

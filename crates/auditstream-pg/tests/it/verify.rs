@@ -1430,7 +1430,7 @@ async fn detached_or_missing_default_partition_and_broken_history_indexes_are_re
     // 4. Break all three required history indexes:
     //    - Drop changes_occurred_at_brin_idx -> Missing
     //    - Recreate changes_xact_id_idx with DESC ordering + INCLUDE column -> Outdated
-    //    - Recreate changes_lookup_idx with wrong AM and missing predicate -> Outdated
+    //    - Recreate changes_record_idx as the hash index of 0.2 without predicate -> Outdated
     db.execute("DROP INDEX auditstream.changes_occurred_at_brin_idx")
         .await
         .expect("drop brin idx");
@@ -1441,8 +1441,8 @@ async fn detached_or_missing_default_partition_and_broken_history_indexes_are_re
     .await
     .expect("alter xact_id idx");
     db.execute_batch(
-        "DROP INDEX auditstream.changes_lookup_idx; \
-         CREATE INDEX changes_lookup_idx ON auditstream.changes USING btree (record_id);",
+        "DROP INDEX auditstream.changes_record_idx; \
+         CREATE INDEX changes_record_idx ON auditstream.changes USING hash (record_id);",
     )
     .await
     .expect("alter lookup idx");
@@ -1470,8 +1470,9 @@ async fn detached_or_missing_default_partition_and_broken_history_indexes_are_re
     assert!(
         idx_report.findings.iter().any(|f| {
             f.kind == FindingKind::Outdated
-                && f.object == "auditstream.changes_lookup_idx"
+                && f.object == "auditstream.changes_record_idx"
                 && f.detail.contains("access method")
+                && f.detail.contains("key columns")
                 && f.detail.contains("predicate")
         }),
         "expected Outdated lookup index, got: {:?}",

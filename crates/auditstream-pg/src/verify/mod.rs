@@ -899,9 +899,13 @@ const EXPECTED_HISTORY_INDEXES: [ExpectedHistoryIndex; 3] = [
         is_unique: false,
     },
     ExpectedHistoryIndex {
-        name: "changes_lookup_idx",
-        access_method: "hash",
-        key_columns: &["record_id"],
+        name: crate::ddl::RECORD_INDEX,
+        access_method: "btree",
+        // `crate::ddl::RECORD_KEY_SQL` as PostgreSQL prints it, and `schema_name`.
+        key_columns: &[
+            "jsonb_hash_extended(record_id, (hashtext(table_name))::bigint)",
+            "schema_name",
+        ],
         predicate: Some("record_id IS NOT NULL"),
         is_unique: false,
     },
@@ -2235,7 +2239,8 @@ async fn check_history_indexes(
              ( \
                SELECT pg_catalog.array_agg( \
                  CASE \
-                   WHEN k.attnum = 0 THEN '<expr>' \
+                   WHEN k.attnum = 0 \
+                     THEN pg_catalog.pg_get_indexdef(i.indexrelid, k.ord::int, true) \
                    ELSE COALESCE(a.attname::text, '<unknown>') \
                  END \
                  ORDER BY k.ord \
@@ -2341,7 +2346,12 @@ fn diff_history_index(actual: &HistoryIndexRow, expected: ExpectedHistoryIndex) 
     }
     let expected_cols: Vec<&str> = expected.key_columns.to_vec();
     let actual_cols: Vec<&str> = actual.key_columns.iter().map(String::as_str).collect();
-    if actual_cols != expected_cols {
+    let same_key = actual_cols.len() == expected_cols.len()
+        && actual_cols
+            .iter()
+            .zip(&expected_cols)
+            .all(|(a, e)| normalize_index_key(a) == normalize_index_key(e));
+    if !same_key {
         diffs.push(format!(
             "key columns are ({}), expected ({})",
             actual_cols.join(", "),
@@ -2380,6 +2390,16 @@ fn diff_history_index_flags(
     if actual.has_nondefault_opclass {
         diffs.push("index uses a non-default operator class".to_owned());
     }
+}
+
+/// Compares index keys as PostgreSQL versions print them: without spaces, parentheses, case or
+/// `pg_catalog.` qualification.
+fn normalize_index_key(raw: &str) -> String {
+    raw.replace("pg_catalog.", "")
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn normalize_sql_predicate(raw: &str) -> String {
@@ -4562,9 +4582,10 @@ mod tests {
     #[test]
     fn diff_history_index_catches_invalid_am_columns_predicate_and_flags() {
         let expected = EXPECTED_HISTORY_INDEXES[2];
+        // Printed with other spacing and parentheses than the expected key: still the same index.
         let clean = HistoryIndexRow {
-            index_name: "changes_lookup_idx".to_owned(),
-            access_method: "hash".to_owned(),
+            index_name: "changes_record_idx".to_owned(),
+            access_method: "btree".to_owned(),
             indisvalid: true,
             indisready: true,
             indisprimary: false,
@@ -4572,14 +4593,31 @@ mod tests {
             has_include_columns: false,
             has_nondefault_options: false,
             has_nondefault_opclass: false,
-            key_columns: vec!["record_id".to_owned()],
+            key_columns: vec![
+                "pg_catalog.jsonb_hash_extended(record_id, hashtext(table_name)::bigint)"
+                    .to_owned(),
+                "schema_name".to_owned(),
+            ],
             predicate: Some("(record_id IS NOT NULL)".to_owned()),
         };
         assert_eq!(diff_history_index(&clean, expected), Vec::<String>::new());
 
+        // Seeded with another column: a different index.
+        let other_seed = HistoryIndexRow {
+            key_columns: vec![
+                "jsonb_hash_extended(record_id, (hashtext(schema_name))::bigint)".to_owned(),
+                "schema_name".to_owned(),
+            ],
+            ..clean
+        };
+        let diffs = diff_history_index(&other_seed, expected);
+        assert_eq!(diffs.len(), 1, "{diffs:?}");
+        assert!(diffs[0].contains("key columns"));
+
+        // The hash index of releases up to 0.2.
         let broken = HistoryIndexRow {
-            index_name: "changes_lookup_idx".to_owned(),
-            access_method: "btree".to_owned(),
+            index_name: "changes_record_idx".to_owned(),
+            access_method: "hash".to_owned(),
             indisvalid: false,
             indisready: true,
             indisprimary: false,
@@ -4587,14 +4625,14 @@ mod tests {
             has_include_columns: true,
             has_nondefault_options: true,
             has_nondefault_opclass: true,
-            key_columns: vec!["table_name".to_owned()],
+            key_columns: vec!["record_id".to_owned()],
             predicate: None,
         };
         let diffs = diff_history_index(&broken, expected);
         assert_eq!(diffs.len(), 8, "{diffs:?}");
         assert!(diffs[0].contains("invalid"));
-        assert!(diffs[1].contains("btree"));
-        assert!(diffs[2].contains("table_name"));
+        assert!(diffs[1].contains("hash"));
+        assert!(diffs[2].contains("record_id"));
         assert!(diffs[3].contains("predicate"));
         assert!(diffs[4].contains("UNIQUE"));
         assert!(diffs[5].contains("INCLUDE"));

@@ -1045,6 +1045,7 @@ async fn upgrades_a_v0_1_0_installation_in_place() {
     .await
     .expect("verify");
     assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_record_index_replaced(&db).await;
     admin
         .execute("UPDATE public.invoice SET document = '{}' WHERE id = 1")
         .await
@@ -1071,6 +1072,24 @@ async fn upgrades_a_v0_1_0_installation_in_place() {
         )))
         .await
         .expect("drop role");
+}
+
+/// Asserts that the hash lookup index of releases up to 0.2 gave way to `changes_record_idx`.
+async fn assert_record_index_replaced(db: &TestDb) {
+    let lookup_indexes = db
+        .query_strings(
+            "SELECT c.relname::text FROM pg_catalog.pg_class c \
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+              WHERE n.nspname = 'auditstream' \
+                AND c.relname IN ('changes_lookup_idx', 'changes_record_idx')",
+        )
+        .await
+        .expect("lookup indexes");
+    assert_eq!(
+        lookup_indexes,
+        ["changes_record_idx"],
+        "the hash index of 0.1 is replaced"
+    );
 }
 
 /// Output of `auditstream init --migrations sql` at tag `auditstream-v0.1.0` for the partitioned

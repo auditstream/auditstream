@@ -776,9 +776,9 @@ async fn verify_cli_reports_tampered_history_renamed_exclude_and_missing_default
     db.execute("ALTER TABLE auditstream.changes DETACH PARTITION auditstream.changes_default")
         .await
         .expect("detach changes_default");
-    db.execute("DROP INDEX auditstream.changes_lookup_idx")
+    db.execute("DROP INDEX auditstream.changes_record_idx")
         .await
-        .expect("drop changes_lookup_idx");
+        .expect("drop changes_record_idx");
     db.execute("ALTER TABLE auditstream.changes ENABLE ROW LEVEL SECURITY")
         .await
         .expect("enable unexpected RLS");
@@ -806,7 +806,7 @@ async fn verify_cli_reports_tampered_history_renamed_exclude_and_missing_default
         ("invalid_exclusion", "public.typo_table"),
         ("outdated", "auditstream.log_event(text, jsonb, jsonb)"),
         ("missing", "auditstream.changes_default"),
-        ("missing", "auditstream.changes_lookup_idx"),
+        ("missing", "auditstream.changes_record_idx"),
         ("rls_without_select_policy", "auditstream.changes"),
     ] {
         assert!(

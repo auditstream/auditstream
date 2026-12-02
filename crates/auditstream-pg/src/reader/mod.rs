@@ -1407,6 +1407,27 @@ pub async fn lookup(
     rows.into_iter().map(ChangeRow::into_event).collect()
 }
 
+/// Repeats the key of the record lookup index (ADR-0008) when the query names the table and the
+/// whole key of the row, so PostgreSQL can use the index; the `table_name` and `record_id`
+/// equalities discard the rows of other keys with the same hash.
+fn push_record_key_filter(qb: &mut QueryBuilder<Postgres>, query: &HistoryQuery) {
+    let exact = query.record_id.as_ref().or(match &query.record_id_filter {
+        Some(RecordIdFilter::Exact(json)) => Some(json),
+        _ => None,
+    });
+    let (Some(table), Some(record_id)) = (&query.table, exact) else {
+        return;
+    };
+    qb.push(format!(
+        " AND {} = pg_catalog.jsonb_hash_extended(",
+        crate::ddl::RECORD_KEY_SQL
+    ));
+    qb.push_bind(record_id.clone());
+    qb.push("::jsonb, pg_catalog.hashtext(");
+    qb.push_bind(table.clone());
+    qb.push("::text))");
+}
+
 fn build_lookup_query_sql(audit_schema: &str, query: &HistoryQuery) -> QueryBuilder<Postgres> {
     let schema_q = quote_ident(audit_schema);
     let limit = query.limit.clamp(1, MAX_LOOKUP_LIMIT);
@@ -1470,6 +1491,7 @@ fn build_lookup_query_sql(audit_schema: &str, query: &HistoryQuery) -> QueryBuil
             }
         }
     }
+    push_record_key_filter(&mut qb, query);
     push_actor_and_tenant_filters(
         &mut qb,
         query.actor_id.as_deref(),
@@ -2121,5 +2143,61 @@ mod tests {
             lookup_sql.contains(" ORDER BY changes.occurred_at DESC, changes.id DESC LIMIT "),
             "lookup query must qualify ORDER BY columns: {lookup_sql}"
         );
+    }
+
+    /// `tests/it/record_index.rs` explains this WHERE clause on every supported PostgreSQL version.
+    #[test]
+    fn a_lookup_by_table_and_whole_key_repeats_the_record_index_key() {
+        let key = " AND pg_catalog.jsonb_hash_extended(record_id, pg_catalog.hashtext(table_name)) \
+                   = pg_catalog.jsonb_hash_extended($4::jsonb, pg_catalog.hashtext($5::text))";
+        for filter in [
+            HistoryQuery {
+                record_id_filter: Some(RecordIdFilter::Exact(r#"{"id":1}"#.to_owned())),
+                ..HistoryQuery::default()
+            },
+            HistoryQuery {
+                record_id: Some(r#"{"id":1}"#.to_owned()),
+                ..HistoryQuery::default()
+            },
+        ] {
+            let query = HistoryQuery {
+                schema_name: Some("public".to_owned()),
+                table: Some("invoice".to_owned()),
+                ..filter
+            };
+            let sql = build_lookup_query_sql(DEFAULT_SCHEMA, &query)
+                .sql()
+                .as_str()
+                .to_owned();
+            assert!(
+                sql.contains(" AND schema_name = $1 AND table_name = $2 AND record_id = $3::jsonb")
+                    && sql.contains(key),
+                "{sql}"
+            );
+        }
+
+        // Without the table or with part of the key, the index cannot help and the key is left out.
+        for query in [
+            HistoryQuery {
+                record_id_filter: Some(RecordIdFilter::Exact(r#"{"id":1}"#.to_owned())),
+                ..HistoryQuery::default()
+            },
+            HistoryQuery {
+                table: Some("invoice".to_owned()),
+                record_id_filter: Some(RecordIdFilter::Contains(r#"{"id":1}"#.to_owned())),
+                ..HistoryQuery::default()
+            },
+            HistoryQuery {
+                table: Some("invoice".to_owned()),
+                record_id_filter: Some(RecordIdFilter::Scalar("1".to_owned())),
+                ..HistoryQuery::default()
+            },
+        ] {
+            let sql = build_lookup_query_sql(DEFAULT_SCHEMA, &query)
+                .sql()
+                .as_str()
+                .to_owned();
+            assert!(!sql.contains("jsonb_hash_extended"), "{sql}");
+        }
     }
 }

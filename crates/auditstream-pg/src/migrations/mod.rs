@@ -500,6 +500,7 @@ fn compose_statements_inner(
         .chain(std::iter::once(ddl_parts.toast_compression))
         .chain(std::iter::once(ddl_parts.future_partitions))
         .chain(std::iter::once(ddl_parts.brin_autosummarize))
+        .chain(std::iter::once(ddl_parts.record_index))
         .chain(std::iter::once(ddl_parts.history_definition))
         .chain(std::iter::once(ddl_parts.owner_recheck))
         .chain(std::iter::once(ddl_parts.role_cleanup))
