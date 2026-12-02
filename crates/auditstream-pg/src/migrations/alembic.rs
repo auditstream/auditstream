@@ -15,7 +15,7 @@ use auditstream_core::CURRENT_SCHEMA_VERSION;
 use super::{
     Manifest, MigrationError, MigrationOptions, PY_MANIFEST_PREFIX, PlannedMigration,
     PreviewOutcome, WriteOutcome, next_unique_timestamp, parse_manifest_from_file, plan_migration,
-    reject_symlink, write_new_file,
+    write_new_file,
 };
 
 const FILE_SUFFIX: &str = "_auditstream.py";
@@ -201,22 +201,25 @@ fn collect_revision_files(
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some(meta) = reject_symlink(&path)? else {
-            continue;
-        };
-        if meta.is_dir() {
-            if recursive && name != "__pycache__" {
+        // Alembic walks subdirectories with `os.walk`, which does not follow symlinks.
+        if entry.file_type()?.is_dir() {
+            if recursive && entry.file_name() != "__pycache__" {
                 collect_revision_files(&path, true, out)?;
             }
-        } else if meta.is_file()
-            // Case-sensitive, as Alembic matches `.py`.
-            && path.extension().is_some_and(|ext| ext == "py")
-            && !name.starts_with("__init__")
-            && !name.starts_with(".#")
-        {
+            continue;
+        }
+        // Case-sensitive, as Alembic matches `.py`. Symlinked revisions are read, as Alembic
+        // does; only writing refuses to follow symlinks.
+        if path.extension().is_none_or(|ext| ext != "py") || !path.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            return Err(MigrationError::InvalidMetadata(format!(
+                "cannot read the Alembic revision {}: its name is not UTF-8",
+                path.display()
+            )));
+        };
+        if !name.starts_with("__init__") && !name.starts_with(".#") {
             out.push(path);
         }
     }
@@ -326,22 +329,14 @@ struct RevisionHeader {
 fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     let mut revision = None;
     let mut down_revision = None;
-    let mut in_docstring: Option<&str> = None;
+    let mut in_string: Option<&str> = None;
     let mut offset = 0;
     for line in source.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
-        if let Some(quote) = in_docstring {
-            if line.matches(quote).count() % 2 == 1 {
-                in_docstring = None;
-            }
-            continue;
-        }
-        if let Some(quote) = ["\"\"\"", "'''"]
-            .into_iter()
-            .find(|q| line.matches(q).count() % 2 == 1)
-        {
-            in_docstring = Some(quote);
+        let continues_a_string = in_string.is_some();
+        in_string = scan_line(line, in_string);
+        if continues_a_string {
             continue;
         }
         for (name, slot) in [
@@ -369,6 +364,48 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
         revision,
         down_revisions,
     })
+}
+
+/// Follows Python's tokenizer over `line`, which starts inside the triple-quoted string closed by
+/// `open` if any, and returns the string the next line starts in. Comments and one-line strings
+/// are skipped, so quotes inside them (a JSON manifest, a `#` note) open nothing.
+fn scan_line(line: &str, mut open: Option<&'static str>) -> Option<&'static str> {
+    let mut rest = line;
+    loop {
+        if let Some(delimiter) = open {
+            let end = find_unescaped(rest, delimiter)?;
+            rest = &rest[end + delimiter.len()..];
+            open = None;
+        }
+        let at = rest.find(['#', '"', '\''])?;
+        rest = &rest[at..];
+        if rest.starts_with('#') {
+            return None;
+        }
+        if let Some(delimiter) = ["\"\"\"", "'''"].into_iter().find(|d| rest.starts_with(d)) {
+            open = Some(delimiter);
+            rest = &rest[3..];
+        } else {
+            let end = find_unescaped(&rest[1..], &rest[..1])?;
+            rest = &rest[end + 2..];
+        }
+    }
+}
+
+/// Byte offset of the first `delimiter` in `text` that no backslash escapes.
+fn find_unescaped(text: &str, delimiter: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+        } else if bytes[i..].starts_with(delimiter.as_bytes()) {
+            return Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 /// When `line` assigns `name` at the top level (`name = ...` or `name: <annotation> = ...`),
@@ -448,19 +485,37 @@ fn skip_blank(mut text: &str) -> &str {
     }
 }
 
-/// Parses a one-line `'...'` or `"..."` literal without escapes.
+/// Parses a one-line `'...'` or `"..."` literal, with the escapes the writer emits
+/// (`\\`, `\'`, `\"`, `\n`, `\t`, `\r`, `\xNN`), so it reads back every id it writes.
 fn parse_string(text: &str) -> Result<(String, &str), String> {
     let quote = text
         .chars()
         .next()
         .filter(|c| *c == '\'' || *c == '"')
         .ok_or("expected a string, a tuple, a list or None")?;
-    let body = &text[1..];
-    let end = body
-        .find([quote, '\\', '\n'])
-        .filter(|i| body[*i..].starts_with(quote))
-        .ok_or("expected a one-line string literal without escapes")?;
-    Ok((body[..end].to_owned(), &body[end + 1..]))
+    let mut value = String::new();
+    let mut chars = text.char_indices().skip(1);
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\n' => break,
+            c if c == quote => return Ok((value, &text[i + 1..])),
+            '\\' => match chars.next().map(|(_, e)| e) {
+                Some(e @ ('\\' | '\'' | '"')) => value.push(e),
+                Some('n') => value.push('\n'),
+                Some('t') => value.push('\t'),
+                Some('r') => value.push('\r'),
+                Some('x') => {
+                    let hex: String = chars.by_ref().take(2).map(|(_, h)| h).collect();
+                    let code = u8::from_str_radix(&hex, 16)
+                        .map_err(|_| format!("invalid escape \\x{hex}"))?;
+                    value.push(char::from(code));
+                }
+                other => return Err(format!("unsupported escape \\{}", other.unwrap_or(' '))),
+            },
+            c => value.push(c),
+        }
+    }
+    Err("expected a one-line string literal".to_owned())
 }
 
 #[cfg(test)]
@@ -554,8 +609,12 @@ mod tests {
                 "unexpected `+ 'b'`",
             ),
             (
-                "revision = 'a\\'b'\ndown_revision = None\n",
-                "without escapes",
+                "revision = 'a\\qb'\ndown_revision = None\n",
+                "unsupported escape \\q",
+            ),
+            (
+                "revision = 'a\ndown_revision = None\n",
+                "one-line string literal",
             ),
             (
                 "revision = 'a'\ndown_revision = ('b' 'c')\n",
@@ -566,6 +625,27 @@ mod tests {
             let err = parse_revision(source).expect_err(source);
             assert!(err.contains(why), "{source:?}: {err}");
         }
+    }
+
+    #[test]
+    fn reads_back_its_own_revision_whatever_the_names_and_the_parent_id() {
+        // JSON escapes `"` but not `'`, so `'''` reaches the `#` manifest line.
+        let manifest = Manifest {
+            canonical_json: r#"{"tables":[{"table":"a\"\"\"b'''c # d"}]}"#.to_owned(),
+            tables: BTreeSet::new(),
+        };
+        let statements = [r#"SELECT E'\\''' AS "x""""" -- '''"#.to_owned()];
+        let parent = "a\"b'c\\d\u{1}";
+        let rendered = render_revision(&manifest, &statements, "auditstream_1", Some(parent));
+        assert_eq!(
+            parse_revision(&rendered),
+            Ok(header("auditstream_1", &[parent])),
+            "{rendered}"
+        );
+        // A user revision with quotes in comments and in one-line strings.
+        let user = "# it's ''' here\nNOTE = \"\"\"x\"\"\" + '\"\"\"'\n\
+                    revision = 'r'  # '''\ndown_revision = None\n";
+        assert_eq!(parse_revision(user), Ok(header("r", &[])));
     }
 
     struct Scratch(PathBuf);
@@ -648,6 +728,35 @@ mod tests {
         assert!(err.contains("0007_latin1.py"), "{err}");
         assert!(err.contains("not UTF-8"), "{err}");
         fs::remove_file(dir.0.join("0007_latin1.py")).expect("remove latin-1");
+
+        // Alembic reads symlinked revision files; `os.walk` does not enter symlinked directories.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+            let elsewhere = Scratch::new("heads_elsewhere");
+            elsewhere
+                .file("0008_linked.py", "k", "'n'")
+                .file("deep/0009_deep.py", "z", "'k'");
+            symlink(
+                elsewhere.0.join("0008_linked.py"),
+                dir.0.join("0008_linked.py"),
+            )
+            .expect("symlink file");
+            symlink(elsewhere.0.join("deep"), dir.0.join("deep")).expect("symlink dir");
+            assert_eq!(dir.head(true), Ok(Some("k".to_owned())), "symlinks");
+            fs::remove_file(dir.0.join("0008_linked.py")).expect("unlink file");
+            fs::remove_file(dir.0.join("deep")).expect("unlink dir");
+
+            let bad = dir.0.join(std::ffi::OsStr::from_bytes(b"0010_caf\xe9.py"));
+            fs::write(&bad, "revision = 'c'\ndown_revision = 'm'\n").expect("bad name");
+            let err = dir.head(false).expect_err("non-UTF-8 name");
+            assert!(
+                err.contains("0010_caf") && err.contains("not UTF-8"),
+                "{err}"
+            );
+            fs::remove_file(&bad).expect("remove bad name");
+        }
 
         fs::write(dir.0.join("0006_broken.py"), "revision = get()\n").expect("broken");
         let err = dir.head(false).expect_err("unparseable");

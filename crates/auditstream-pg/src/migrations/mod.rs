@@ -211,9 +211,10 @@ pub enum WriteOutcome {
 /// Outcome of calling [`preview()`] (`--dry-run`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewOutcome {
-    /// New migration SQL that [`write()`] would emit, without modifying the filesystem.
+    /// New migration that [`write()`] would emit, without modifying the filesystem. For
+    /// [`MigrationFormat::Alembic`] this is the Python source of the revision, not SQL.
     Sql {
-        /// Rendered migration SQL text.
+        /// Rendered migration text (Python source for Alembic).
         sql: String,
         /// `(schema, table)` pairs whose Auditstream triggers would be dropped.
         dropped_tables: Vec<(String, String)>,
