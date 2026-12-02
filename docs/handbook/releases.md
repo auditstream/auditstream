@@ -15,6 +15,8 @@ Before the tag, `release-builds.yml` builds the same seven targets, the installe
 
 Before merging a release pull request that changes the generated SQL or the CLI, run [auditstream-lab](https://github.com/auditstream/auditstream-lab#testing-local-release-candidates) with the built binary. After the release, run its CI workflow by hand with the new version.
 
+The CI of the site fails until its pages name the new version. The pull request that moves them installs it on Linux, macOS and Windows with every method of the README (shell, PowerShell, Homebrew, npm, Docker) and runs the quick starts.
+
 ## Adapters
 
 - Every pull request that changes a package adds a changeset file, so parallel pull requests never conflict on version numbers. CI fails without one, except for docs and CI-only changes.
