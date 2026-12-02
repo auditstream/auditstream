@@ -1,0 +1,567 @@
+{
+  "schema_version": 2,
+  "postgres_version": "PostgreSQL 19.0 (Debian 19.0-2.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+  "git_commit": "75eb8df",
+  "environment": {
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu_model": "AMD Ryzen 9 9950X3D 16-Core Processor",
+    "cpu_cores": 8,
+    "memory_mib": 31185
+  },
+  "pgbench_settings": "-M prepared -c 4 -j 2 -T 10",
+  "samples": 3,
+  "warmup_secs": 2,
+  "bulk_iterations": 3,
+  "export_rows": 5000,
+  "history_runs": 10,
+  "workloads": [
+    {
+      "name": "Single-row UPDATE (baseline)",
+      "metric_unit": "tps",
+      "value": 200988.817667,
+      "us_per_row": 4.975401177078461,
+      "cost_pct": null,
+      "cost_us_per_row": null,
+      "rows_written": 6007345,
+      "rows_captured": 0,
+      "stats": {
+        "median": 200988.817667,
+        "min": 198769.905387,
+        "max": 201329.859164,
+        "spread": 2559.953776999988,
+        "samples": [
+          198769.905387,
+          201329.859164,
+          200988.817667
+        ]
+      }
+    },
+    {
+      "name": "Single-row UPDATE (comment)",
+      "metric_unit": "tps",
+      "value": 53751.123709,
+      "us_per_row": 18.60426221810432,
+      "cost_pct": 73.25665958289514,
+      "cost_us_per_row": 13.62886104102586,
+      "rows_written": 1615103,
+      "rows_captured": 1615103,
+      "stats": {
+        "median": 53751.123709,
+        "min": 53737.276311,
+        "max": 54107.044073,
+        "spread": 369.76776199999586,
+        "samples": [
+          54107.044073,
+          53751.123709,
+          53737.276311
+        ]
+      }
+    },
+    {
+      "name": "Single-row UPDATE (set_config)",
+      "metric_unit": "tps",
+      "value": 34755.807159,
+      "us_per_row": 28.772170228279403,
+      "cost_pct": 82.70759161507993,
+      "cost_us_per_row": 23.796769051200943,
+      "rows_written": 1043452,
+      "rows_captured": 1043452,
+      "stats": {
+        "median": 34755.807159,
+        "min": 34681.111627,
+        "max": 34963.932985,
+        "spread": 282.82135800000106,
+        "samples": [
+          34755.807159,
+          34681.111627,
+          34963.932985
+        ]
+      }
+    },
+    {
+      "name": "Single-row INSERT (baseline)",
+      "metric_unit": "tps",
+      "value": 213791.412811,
+      "us_per_row": 4.6774563433192675,
+      "cost_pct": null,
+      "cost_us_per_row": null,
+      "rows_written": 6412383,
+      "rows_captured": 0,
+      "stats": {
+        "median": 213791.412811,
+        "min": 213051.423942,
+        "max": 214773.375945,
+        "spread": 1721.952003000013,
+        "samples": [
+          214773.375945,
+          213791.412811,
+          213051.423942
+        ]
+      }
+    },
+    {
+      "name": "Single-row INSERT (comment)",
+      "metric_unit": "tps",
+      "value": 60854.562414,
+      "us_per_row": 16.4326216528663,
+      "cost_pct": 71.53554410167173,
+      "cost_us_per_row": 11.755165309547031,
+      "rows_written": 1825412,
+      "rows_captured": 1825412,
+      "stats": {
+        "median": 60854.562414,
+        "min": 60545.934409,
+        "max": 61247.695043,
+        "spread": 701.7606339999984,
+        "samples": [
+          61247.695043,
+          60545.934409,
+          60854.562414
+        ]
+      }
+    },
+    {
+      "name": "10,000-row INSERT (baseline)",
+      "metric_unit": "ms/stmt",
+      "value": 12.528137,
+      "us_per_row": 1.2528137,
+      "cost_pct": null,
+      "cost_us_per_row": null,
+      "rows_written": 90000,
+      "rows_captured": 0,
+      "stats": {
+        "median": 12.528137,
+        "min": 12.407769,
+        "max": 12.717395,
+        "spread": 0.30962599999999973,
+        "samples": [
+          12.407769,
+          12.717395,
+          12.528137
+        ]
+      }
+    },
+    {
+      "name": "10,000-row INSERT (comment)",
+      "metric_unit": "ms/stmt",
+      "value": 57.754291,
+      "us_per_row": 5.7754291,
+      "cost_pct": 360.99664299648066,
+      "cost_us_per_row": 4.5226154,
+      "rows_written": 90000,
+      "rows_captured": 90000,
+      "stats": {
+        "median": 57.754291,
+        "min": 57.262601000000004,
+        "max": 57.812701000000004,
+        "spread": 0.5501000000000005,
+        "samples": [
+          57.754291,
+          57.262601000000004,
+          57.812701000000004
+        ]
+      }
+    },
+    {
+      "name": "10,000-row UPDATE (baseline)",
+      "metric_unit": "ms/stmt",
+      "value": 19.232839000000002,
+      "us_per_row": 1.9232839000000004,
+      "cost_pct": null,
+      "cost_us_per_row": null,
+      "rows_written": 90000,
+      "rows_captured": 0,
+      "stats": {
+        "median": 19.232839000000002,
+        "min": 18.537512999999997,
+        "max": 19.723977,
+        "spread": 1.1864640000000044,
+        "samples": [
+          19.723977,
+          18.537512999999997,
+          19.232839000000002
+        ]
+      }
+    },
+    {
+      "name": "10,000-row UPDATE (comment)",
+      "metric_unit": "ms/stmt",
+      "value": 267.169571,
+      "us_per_row": 26.7169571,
+      "cost_pct": 1289.1322596731557,
+      "cost_us_per_row": 24.793673199999997,
+      "rows_written": 90000,
+      "rows_captured": 90000,
+      "stats": {
+        "median": 267.169571,
+        "min": 266.221806,
+        "max": 267.785365,
+        "spread": 1.563558999999998,
+        "samples": [
+          267.169571,
+          267.785365,
+          266.221806
+        ]
+      }
+    }
+  ],
+  "index_variants": [
+    {
+      "variant": "none",
+      "label": "None (no lookup index)",
+      "update_comment_tps": 56102.377173,
+      "update_comment_cost_pct": 72.08681665765559,
+      "update_comment_cost_us": 12.849155470786062,
+      "update_comment_stats": {
+        "median": 56102.377173,
+        "min": 55770.635742,
+        "max": 56268.458611,
+        "spread": 497.82286900000327,
+        "samples": [
+          56102.377173,
+          56268.458611,
+          55770.635742
+        ]
+      },
+      "update_setcfg_tps": 35296.861451,
+      "update_setcfg_cost_pct": 82.43839539895193,
+      "update_setcfg_cost_us": 23.35572966264862,
+      "update_setcfg_stats": {
+        "median": 35296.861451,
+        "min": 31808.133868,
+        "max": 35663.697202,
+        "spread": 3855.563334000002,
+        "samples": [
+          31808.133868,
+          35296.861451,
+          35663.697202
+        ]
+      },
+      "bulk_insert_10k_ms": 40.575478,
+      "bulk_insert_10k_cost_pct": 223.87479479191518,
+      "bulk_insert_10k_cost_us": 2.8047340999999992,
+      "bulk_insert_10k_stats": {
+        "median": 40.575478,
+        "min": 40.305797,
+        "max": 48.114426,
+        "spread": 7.808629000000003,
+        "samples": [
+          48.114426,
+          40.575478,
+          40.305797
+        ]
+      },
+      "hot_row_fresh_ms": 51.25761,
+      "hot_row_same_key_ms": 42.298587
+    },
+    {
+      "variant": "current",
+      "label": "Legacy composite B-tree: `(table_name, record_id, occurred_at)`",
+      "update_comment_tps": 52079.520917,
+      "update_comment_cost_pct": 74.08834903278758,
+      "update_comment_cost_us": 14.226004334959882,
+      "update_comment_stats": {
+        "median": 52079.520917,
+        "min": 50008.529474,
+        "max": 53086.654568,
+        "spread": 3078.1250939999954,
+        "samples": [
+          50008.529474,
+          53086.654568,
+          52079.520917
+        ]
+      },
+      "update_setcfg_tps": 33962.616409,
+      "update_setcfg_cost_pct": 83.10223583419972,
+      "update_setcfg_cost_us": 24.468737871496216,
+      "update_setcfg_stats": {
+        "median": 33962.616409,
+        "min": 33350.215381,
+        "max": 33983.2038,
+        "spread": 632.9884190000012,
+        "samples": [
+          33983.2038,
+          33350.215381,
+          33962.616409
+        ]
+      },
+      "bulk_insert_10k_ms": 64.668461,
+      "bulk_insert_10k_cost_pct": 416.185774469101,
+      "bulk_insert_10k_cost_us": 5.2140324,
+      "bulk_insert_10k_stats": {
+        "median": 64.668461,
+        "min": 64.355368,
+        "max": 72.192369,
+        "spread": 7.837001000000001,
+        "samples": [
+          72.192369,
+          64.668461,
+          64.355368
+        ]
+      },
+      "hot_row_fresh_ms": 69.367526,
+      "hot_row_same_key_ms": 90.057932
+    },
+    {
+      "variant": "table_occurred_at",
+      "label": "Narrow: `(table_name, occurred_at DESC)`",
+      "update_comment_tps": 53499.067259,
+      "update_comment_cost_pct": 73.38206777869716,
+      "update_comment_cost_us": 13.716513490494979,
+      "update_comment_stats": {
+        "median": 53499.067259,
+        "min": 53198.667685,
+        "max": 53819.361587,
+        "spread": 620.6939019999991,
+        "samples": [
+          53198.667685,
+          53499.067259,
+          53819.361587
+        ]
+      },
+      "update_setcfg_tps": 34072.123293,
+      "update_setcfg_cost_pct": 83.04775176624455,
+      "update_setcfg_cost_us": 24.374105203859255,
+      "update_setcfg_stats": {
+        "median": 34072.123293,
+        "min": 33382.380228,
+        "max": 34449.134024,
+        "spread": 1066.7537959999972,
+        "samples": [
+          34449.134024,
+          33382.380228,
+          34072.123293
+        ]
+      },
+      "bulk_insert_10k_ms": 52.150039,
+      "bulk_insert_10k_cost_pct": 316.26331991739875,
+      "bulk_insert_10k_cost_us": 3.9621902,
+      "bulk_insert_10k_stats": {
+        "median": 52.150039,
+        "min": 52.138517,
+        "max": 59.191903999999994,
+        "spread": 7.053386999999994,
+        "samples": [
+          59.191903999999994,
+          52.150039,
+          52.138517
+        ]
+      },
+      "hot_row_fresh_ms": 66.730457,
+      "hot_row_same_key_ms": 59.993359000000005
+    },
+    {
+      "variant": "record_id_hash",
+      "label": "Partial hash of releases up to 0.2: `USING hash (record_id) WHERE record_id IS NOT NULL`",
+      "update_comment_tps": 54215.881998,
+      "update_comment_cost_pct": 73.02542368908038,
+      "update_comment_cost_us": 13.469378528560004,
+      "update_comment_stats": {
+        "median": 54215.881998,
+        "min": 54109.28614,
+        "max": 54378.719236,
+        "spread": 269.43309600000066,
+        "samples": [
+          54109.28614,
+          54378.719236,
+          54215.881998
+        ]
+      },
+      "update_setcfg_tps": 34454.209215,
+      "update_setcfg_cost_pct": 82.85764869163815,
+      "update_setcfg_cost_us": 24.048628768285646,
+      "update_setcfg_stats": {
+        "median": 34454.209215,
+        "min": 33062.165929,
+        "max": 34715.985586,
+        "spread": 1653.819657,
+        "samples": [
+          33062.165929,
+          34454.209215,
+          34715.985586
+        ]
+      },
+      "bulk_insert_10k_ms": 52.385776,
+      "bulk_insert_10k_cost_pct": 318.14498037497515,
+      "bulk_insert_10k_cost_us": 3.9857639000000002,
+      "bulk_insert_10k_stats": {
+        "median": 52.385776,
+        "min": 51.847999,
+        "max": 56.153069,
+        "spread": 4.305070000000001,
+        "samples": [
+          56.153069,
+          51.847999,
+          52.385776
+        ]
+      },
+      "hot_row_fresh_ms": 61.174503,
+      "hot_row_same_key_ms": 897.8179670000001
+    },
+    {
+      "variant": "table_record",
+      "label": "B-tree: `(table_name, record_id) WHERE record_id IS NOT NULL`",
+      "update_comment_tps": 51399.517469,
+      "update_comment_cost_pct": 74.42667802834724,
+      "update_comment_cost_us": 14.480034384220701,
+      "update_comment_stats": {
+        "median": 51399.517469,
+        "min": 51337.472924,
+        "max": 53068.254697,
+        "spread": 1730.7817729999952,
+        "samples": [
+          53068.254697,
+          51399.517469,
+          51337.472924
+        ]
+      },
+      "update_setcfg_tps": 34249.673553,
+      "update_setcfg_cost_pct": 82.95941338898507,
+      "update_setcfg_cost_us": 24.22195740365487,
+      "update_setcfg_stats": {
+        "median": 34249.673553,
+        "min": 33828.198914,
+        "max": 34497.762898,
+        "spread": 669.5639840000003,
+        "samples": [
+          34249.673553,
+          33828.198914,
+          34497.762898
+        ]
+      },
+      "bulk_insert_10k_ms": 64.139459,
+      "bulk_insert_10k_cost_pct": 411.9632631731278,
+      "bulk_insert_10k_cost_us": 5.1611322,
+      "bulk_insert_10k_stats": {
+        "median": 64.139459,
+        "min": 63.638011999999996,
+        "max": 72.524212,
+        "spread": 8.88620000000001,
+        "samples": [
+          72.524212,
+          63.638011999999996,
+          64.139459
+        ]
+      },
+      "hot_row_fresh_ms": 70.49560600000001,
+      "hot_row_same_key_ms": 85.810008
+    },
+    {
+      "variant": "record_key",
+      "label": "Default B-tree on a hash of table and key (ADR-0008): `((jsonb_hash_extended(record_id, hashtext(table_name))), schema_name) WHERE record_id IS NOT NULL`",
+      "update_comment_tps": 51650.134095,
+      "update_comment_cost_pct": 74.30198620274767,
+      "update_comment_cost_us": 14.385632778045483,
+      "update_comment_stats": {
+        "median": 51650.134095,
+        "min": 49463.610587,
+        "max": 53073.995164,
+        "spread": 3610.384576999997,
+        "samples": [
+          53073.995164,
+          51650.134095,
+          49463.610587
+        ]
+      },
+      "update_setcfg_tps": 28556.173843,
+      "update_setcfg_cost_pct": 85.79215790486806,
+      "update_setcfg_cost_us": 30.04329584787787,
+      "update_setcfg_stats": {
+        "median": 28556.173843,
+        "min": 26701.173242,
+        "max": 28982.231555,
+        "spread": 2281.0583129999977,
+        "samples": [
+          28982.231555,
+          28556.173843,
+          26701.173242
+        ]
+      },
+      "bulk_insert_10k_ms": 53.205752000000004,
+      "bulk_insert_10k_cost_pct": 324.69005567228396,
+      "bulk_insert_10k_cost_us": 4.0677615000000005,
+      "bulk_insert_10k_stats": {
+        "median": 53.205752000000004,
+        "min": 52.400951,
+        "max": 57.499990000000004,
+        "spread": 5.099039000000005,
+        "samples": [
+          57.499990000000004,
+          52.400951,
+          53.205752000000004
+        ]
+      },
+      "hot_row_fresh_ms": 66.318462,
+      "hot_row_same_key_ms": 58.310823
+    }
+  ],
+  "export_workloads": [
+    {
+      "name": "auditstream export (plain JSONL)",
+      "rows_exported": 5000,
+      "events_per_sec": 196228.56546322303,
+      "elapsed_ms": 25.480490000000003,
+      "overhead_pct": null,
+      "stats": {
+        "median": 196228.56546322303,
+        "min": 195477.2506703306,
+        "max": 199438.74745446356,
+        "spread": 3961.4967841329635,
+        "samples": [
+          195477.2506703306,
+          199438.74745446356,
+          196228.56546322303
+        ]
+      }
+    },
+    {
+      "name": "auditstream export (redacted JSONL)",
+      "rows_exported": 5000,
+      "events_per_sec": 175193.00049302814,
+      "elapsed_ms": 28.539953,
+      "overhead_pct": 10.719930057348021,
+      "stats": {
+        "median": 175193.00049302814,
+        "min": 162583.98234962276,
+        "max": 175738.11590322398,
+        "spread": 13154.13355360122,
+        "samples": [
+          175193.00049302814,
+          175738.11590322398,
+          162583.98234962276
+        ]
+      }
+    }
+  ],
+  "history_workloads": [
+    {
+      "name": "auditstream history (--table public.invoice --record-id)",
+      "queries_per_sample": 10,
+      "p50_ms": 5.6254095,
+      "p99_ms": 5.84483021,
+      "p50_stats": {
+        "median": 5.6254095,
+        "min": 5.5592395,
+        "max": 5.747941,
+        "spread": 0.18870149999999963,
+        "samples": [
+          5.747941,
+          5.5592395,
+          5.6254095
+        ]
+      },
+      "p99_stats": {
+        "median": 5.84483021,
+        "min": 5.72729012,
+        "max": 5.87593631,
+        "spread": 0.14864619,
+        "samples": [
+          5.84483021,
+          5.72729012,
+          5.87593631
+        ]
+      }
+    }
+  ]
+}

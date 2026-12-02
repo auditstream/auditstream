@@ -1,0 +1,9 @@
+round 1 hash     comment     40004  set_config     30058  set_config again     28377  history rows 983787
+round 1 key      comment     48144  set_config     30034  set_config again     21620  history rows 997391
+round 1 key_nodedup comment     37049  set_config     22810  set_config again     33160  history rows 929535
+round 2 hash     comment     53366  set_config     33798  set_config again     31435  history rows 1185276
+round 2 key      comment     49856  set_config     33117  set_config again     33582  history rows 1164873
+round 2 key_nodedup comment     50524  set_config     31610  set_config again     31054  history rows 1131214
+round 3 hash     comment     49804  set_config     31741  set_config again     30878  history rows 1123568
+round 3 key      comment     52184  set_config     32558  set_config again     31073  history rows 1157385
+round 3 key_nodedup comment     52459  set_config     33787  set_config again     32074  history rows 1182468
