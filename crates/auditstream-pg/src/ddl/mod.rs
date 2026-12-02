@@ -916,7 +916,7 @@ pub(crate) struct GeneratedDdl {
 /// The statements before role cleanup enable `COMPRESSION lz4` on `before`/`after` (when the
 /// PostgreSQL server supports LZ4), create the next three monthly partitions, ensure
 /// `autosummarize = on` on `changes_default` and current/future leaf BRIN indexes, and create the
-/// record lookup index ([`RECORD_INDEX`]). These
+/// record lookup index (`changes_record_idx`). These
 /// operations can lock `changes` until commit, so migrations run them after trigger statements to
 /// preserve `audited_table -> changes` lock ordering.
 pub fn generate(options: &DdlOptions) -> Vec<String> {
