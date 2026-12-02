@@ -6,6 +6,9 @@ git_tag_name = "auditstream-v{{ version }}"
 semver_check = false
 features_always_increment_minor = false
 release_always = false
+# Open a release pull request only for commits that cliff.toml lists in the
+# changelog; ci, chore, test, build and style commits alone release nothing.
+release_commits = "^(feat|fix|perf|refactor|docs|revert)[(!:]"
 changelog_config = "cliff.toml"
 changelog_update = false
 pr_name = "chore: release v{{ version }}"
