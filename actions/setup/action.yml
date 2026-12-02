@@ -7,8 +7,8 @@ author: Auditstream
 inputs:
   version:
     description: >-
-      Pinned Auditstream CLI release version to install (for example `0.2.4`
-      or `auditstream-v0.2.4`). Unpinned `latest` is rejected.
+      Pinned Auditstream CLI release version to install (for example `0.2.5`
+      or `auditstream-v0.2.5`). Unpinned `latest` is rejected.
     required: true
   sha256:
     description: >-
@@ -20,7 +20,7 @@ inputs:
 
 outputs:
   version:
-    description: Normalized Auditstream CLI version installed (for example `0.2.4`).
+    description: Normalized Auditstream CLI version installed (for example `0.2.5`).
     value: ${{ steps.install.outputs.version }}
   binary-path:
     description: Absolute path to the installed `auditstream` binary.

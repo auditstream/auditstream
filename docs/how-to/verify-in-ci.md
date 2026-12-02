@@ -104,9 +104,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: auditstream/auditstream/actions/setup@auditstream-v0.2.4 # pin to a release tag (>= auditstream-v0.2.4) or full commit SHA
+      - uses: auditstream/auditstream/actions/setup@auditstream-v0.2.5 # pin to a release tag (>= auditstream-v0.2.5) or full commit SHA
         with:
-          version: "0.2.4"
+          version: "0.2.5"
       - name: Verify triggers and monthly partitions
         env:
           AUDITSTREAM_DATABASE_URL: ${{ secrets.AUDITSTREAM_VERIFY_URL }}
