@@ -63,7 +63,7 @@ All Drizzle files separate statements with `--> statement-breakpoint` comments.
 
 Without `--out` or `migrations.dir`, `init` reads `alembic.ini` in the working directory, then `migrations/alembic.ini` (where Flask-Migrate keeps it), statically: no Python runs.
 The versions directory is the single entry of `[alembic] version_locations` when it is set, otherwise `<script_location>/versions`, with `%(here)s` replaced by the directory of the ini file.
-Without `script_location` (Flask-Migrate's ini has none), the script location is the ini's directory.
+Without `script_location`, `migrations/alembic.ini` (Flask-Migrate's has none) uses its own directory as the script location, and a root `alembic.ini` exits with code `2` and asks for `--out`.
 Several `version_locations` entries, a `package:resource` location, or a missing `alembic.ini` exit with code `2` and ask for `--out`.
 With `recursive_version_locations = true`, revisions in subdirectories are read too.
 Alembic settings in `pyproject.toml` are not read: pass `--out`.

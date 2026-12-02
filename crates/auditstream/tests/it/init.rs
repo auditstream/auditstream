@@ -598,48 +598,57 @@ async fn alembic_revision_goes_to_the_versions_directory_of_alembic_ini_and_chai
     let db = TestDb::new().await.expect("create TestDb");
     create_fixture_tables(&db).await;
     let dir = tempdir().expect("tempdir");
-    let init = || {
+    let init = |args: &[&str]| {
         let mut cmd = auditstream_cmd();
         cmd.current_dir(dir.path())
             .env("AUDITSTREAM_DATABASE_URL", db.url())
-            .args(["init", "--migrations", "alembic", "--table", "invoice"]);
+            .args(["init", "--table", "invoice"])
+            .args(args);
         cmd
     };
-    init().assert().code(2).stderr(predicate::str::contains(
-        "no alembic.ini in the working directory or in migrations/: pass --out",
-    ));
+    init(&["--migrations", "alembic"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "no alembic.ini in the working directory or in migrations/: pass --out",
+        ));
 
-    let versions = dir.path().join("alembic/versions");
-    fs::create_dir_all(&versions).expect("create versions");
-    let ini = "[alembic]\nscript_location = %(here)s/alembic\n";
+    // `alembic init --template pyproject`: `script_location` is in `pyproject.toml`, not read.
+    let ini = "[alembic]\nsqlalchemy.url = x\n";
     fs::write(dir.path().join("alembic.ini"), ini).expect("write alembic.ini");
+    init(&[]).assert().code(2).stderr(predicate::str::contains(
+        "sets no script_location (Alembic may read it from pyproject.toml); pass --out",
+    ));
+    assert!(!dir.path().join("versions").exists() && !dir.path().join("auditstream.toml").exists());
+
+    // Flask-Migrate, autodetected: `migrations/alembic.ini` has no `script_location`.
+    fs::remove_file(dir.path().join("alembic.ini")).expect("remove alembic.ini");
+    let versions = dir.path().join("migrations/versions");
+    fs::create_dir_all(&versions).expect("create versions");
+    fs::write(dir.path().join("migrations/alembic.ini"), "[alembic]\n").expect("write ini");
     let revision = |id: &str, down: &str| format!("revision = \"{id}\"\ndown_revision = {down}\n");
     fs::write(versions.join("0001_init.py"), revision("0001", "None")).expect("write 0001");
-    let out = init().output().expect("run init");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = init(&[]).output().expect("run init");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let detected = stderr.contains("detected migration format: alembic");
+    assert!(out.status.success() && detected, "{stderr}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let written = stdout.trim();
     assert!(
-        written.starts_with("alembic/versions/") && written.ends_with("_auditstream.py"),
+        written.starts_with("migrations/versions/") && written.ends_with("_auditstream.py"),
         "{written}"
     );
     let text = fs::read_to_string(dir.path().join(written)).expect("read revision");
     assert!(text.contains("down_revision = \"0001\""), "{text}");
     let toml = fs::read_to_string(dir.path().join("auditstream.toml")).expect("read toml");
-    assert!(
-        toml.contains("format = \"alembic\"\ndir = \"alembic/versions\""),
-        "{toml}"
-    );
+    let expected = "format = \"alembic\"\ndir = \"migrations/versions\"";
+    assert!(toml.contains(expected), "{toml}");
 
     // Several heads: exit 2, naming them, and nothing written.
     fs::remove_file(dir.path().join(written)).expect("remove revision");
     fs::write(versions.join("a.py"), revision("0002a", "\"0001\"")).expect("write 0002a");
     fs::write(versions.join("b.py"), revision("0002b", "\"0001\"")).expect("write 0002b");
-    init()
+    init(&[])
         .assert()
         .code(2)
         .stderr(predicate::str::contains("several heads (0002a, 0002b)"));

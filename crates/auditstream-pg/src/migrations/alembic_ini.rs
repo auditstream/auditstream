@@ -20,8 +20,9 @@ impl AlembicConfig {
     /// Reads the `[alembic]` section of `ini`.
     ///
     /// The versions directory is the single `version_locations` entry when there is one, otherwise
-    /// `<script_location>/versions`. Without `script_location`, the script location is the ini's
-    /// directory, as with Flask-Migrate, whose `migrations/alembic.ini` has none.
+    /// `<script_location>/versions`. Without `script_location`, an ini in a subdirectory is
+    /// Flask-Migrate's `migrations/alembic.ini`, whose script location is that directory; Alembic
+    /// itself fails on such an ini at the root, or reads `script_location` from `pyproject.toml`.
     /// `%(here)s` is the ini's directory as given in `ini`, so relative paths stay relative.
     ///
     /// # Errors
@@ -43,6 +44,9 @@ impl AlembicConfig {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(|| ".".to_owned(), |p| p.to_string_lossy().into_owned());
+        let in_subdir = ini
+            .parent()
+            .is_some_and(|p| p.components().any(|c| c != Component::CurDir));
         let section = alembic_section(text);
         let get = |key: &str| -> Result<Option<String>, MigrationError> {
             section
@@ -51,8 +55,8 @@ impl AlembicConfig {
                 .transpose()
                 .map(|v| v.filter(|v| !v.is_empty()))
         };
-        let recursive = get("recursive_version_locations")?
-            .is_some_and(|v| ["true", "yes", "on", "1"].contains(&v.to_lowercase().as_str()));
+        // Alembic compares the ini value with "true" exactly (`get_alembic_boolean_option`).
+        let recursive = get("recursive_version_locations")?.as_deref() == Some("true");
         // Split on every separator Alembic's `path_separator` may name: an entry that needs one of
         // them inside a path is reported as several locations and asks for `--out`.
         let locations = if let Some(list) = get("version_locations")? {
@@ -61,8 +65,11 @@ impl AlembicConfig {
                 .map(str::to_owned)
                 .collect()
         } else {
-            let script = get("script_location")?.unwrap_or_else(|| here_str.clone());
-            vec![format!("{script}/versions")]
+            let script = get("script_location")?.or_else(|| in_subdir.then(|| here_str.clone()));
+            script
+                .map(|s| format!("{s}/versions"))
+                .into_iter()
+                .collect()
         };
         Ok(Self {
             ini: ini.to_path_buf(),
@@ -81,6 +88,11 @@ impl AlembicConfig {
         let ini = self.ini.display();
         let location = match self.locations.as_slice() {
             [one] => one,
+            [] => {
+                return Err(MigrationError::InvalidMetadata(format!(
+                    "{ini} sets no script_location (Alembic may read it from pyproject.toml); pass --out <versions directory>"
+                )));
+            }
             several => {
                 return Err(MigrationError::InvalidMetadata(format!(
                     "{ini} names several version locations ({}); pass --out <versions directory>",
@@ -116,12 +128,13 @@ fn alembic_section(text: &str) -> BTreeMap<String, String> {
         if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
             continue;
         }
-        if line.starts_with([' ', '\t']) {
-            if let Some(value) = last.as_ref().and_then(|key| values.get_mut(key)) {
-                let value: &mut String = value;
-                value.push('\n');
-                value.push_str(trimmed);
-            }
+        // An indented line continues the previous value; with none, it is a key, as in configparser.
+        if line.starts_with([' ', '\t'])
+            && let Some(value) = last.as_ref().and_then(|key| values.get_mut(key))
+        {
+            let value: &mut String = value;
+            value.push('\n');
+            value.push_str(trimmed);
             continue;
         }
         last = None;
@@ -171,6 +184,8 @@ mod tests {
         alembic.ini | script_location: db\n[x]\nscript_location = x | db/versions
         alembic.ini | script_location = a\nversion_locations = %(here)s/v | v
         migrations/alembic.ini | # Flask-Migrate has no script_location | migrations/versions
+        ./alembic.ini | sqlalchemy.url = x | sets no script_location (Alembic may read it from pyproject
+        alembic.ini | \n  script_location = db | db/versions
         app/alembic.ini | script_location = %(here)s/db | app/db/versions
         alembic.ini | script_location = 100%%/a | 100%/a/versions
         alembic.ini | version_locations = a b,c | several version locations (a, b, c)
@@ -194,7 +209,8 @@ mod tests {
                 .unwrap()
                 .recursive
         };
-        assert!(recursive("[alembic]\nrecursive_version_locations = TRUE"));
+        assert!(recursive("[alembic]\nrecursive_version_locations = true"));
+        assert!(!recursive("[alembic]\nrecursive_version_locations = TRUE"));
         assert!(!recursive("[alembic]\nscript_location = alembic"));
         assert!(!recursive("[x]\nrecursive_version_locations = yes"));
     }
