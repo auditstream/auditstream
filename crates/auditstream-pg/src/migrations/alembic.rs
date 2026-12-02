@@ -236,7 +236,14 @@ fn newest_auditstream_revision(
         .collect();
     ours.sort();
     for (_, path) in ours.into_iter().rev() {
-        if let Some(manifest) = parse_manifest_from_file(path)? {
+        let manifest = parse_manifest_from_file(path).map_err(|err| match err {
+            MigrationError::Io(err) => MigrationError::InvalidMetadata(format!(
+                "cannot read the Auditstream revision {}: {err}",
+                path.display()
+            )),
+            other => other,
+        })?;
+        if let Some(manifest) = manifest {
             return Ok(Some((path.clone(), manifest)));
         }
     }
@@ -254,7 +261,7 @@ fn read_history(files: &[PathBuf]) -> Result<History, MigrationError> {
     let mut revisions: BTreeMap<String, &PathBuf> = BTreeMap::new();
     let mut parents = BTreeSet::new();
     for path in files {
-        let header = parse_revision(&fs::read_to_string(path)?).map_err(|why| {
+        let header = read_revision(path).map_err(|why| {
             MigrationError::InvalidMetadata(format!(
                 "cannot read the Alembic revision {}: {why}",
                 path.display()
@@ -291,6 +298,21 @@ fn read_history(files: &[PathBuf]) -> Result<History, MigrationError> {
         revisions: revisions.into_keys().collect(),
         head,
     })
+}
+
+/// Reads the header of a revision file. Python accepts other source encodings (PEP 263, such as
+/// Latin-1 docstrings), so a file that is not UTF-8 is read lossily, and only its ids must be.
+fn read_revision(path: &Path) -> Result<RevisionHeader, String> {
+    let bytes = fs::read(path).map_err(|err| err.to_string())?;
+    let source = String::from_utf8_lossy(&bytes);
+    let header = parse_revision(&source)?;
+    if std::iter::once(&header.revision)
+        .chain(&header.down_revisions)
+        .any(|id| id.contains(char::REPLACEMENT_CHARACTER))
+    {
+        return Err("a revision id is not UTF-8".to_owned());
+    }
+    Ok(header)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -609,6 +631,23 @@ mod tests {
         let err = dir.head(false).expect_err("duplicate");
         assert!(err.contains("`m` is defined twice"), "{err}");
         fs::remove_file(dir.0.join("0005_copy.py")).expect("remove copy");
+
+        // PEP 263 lets a revision be Latin-1; only its ids have to be readable.
+        fs::write(
+            dir.0.join("0007_latin1.py"),
+            b"# -*- coding: latin-1 -*-\n\"\"\"Caf\xe9\"\"\"\nrevision = 'l'\ndown_revision = 'm'\n",
+        )
+        .expect("latin-1 revision");
+        assert_eq!(dir.head(false), Ok(Some("l".to_owned())), "latin-1");
+        fs::write(
+            dir.0.join("0007_latin1.py"),
+            b"revision = 'caf\xe9'\ndown_revision = 'm'\n",
+        )
+        .expect("latin-1 id");
+        let err = dir.head(false).expect_err("latin-1 id");
+        assert!(err.contains("0007_latin1.py"), "{err}");
+        assert!(err.contains("not UTF-8"), "{err}");
+        fs::remove_file(dir.0.join("0007_latin1.py")).expect("remove latin-1");
 
         fs::write(dir.0.join("0006_broken.py"), "revision = get()\n").expect("broken");
         let err = dir.head(false).expect_err("unparseable");
