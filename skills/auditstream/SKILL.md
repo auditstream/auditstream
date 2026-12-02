@@ -74,7 +74,7 @@ Auditstream is an open-source database audit trail engine, built for humans and 
 
 ## 6. Bulk operations and partition scaling
 
-- **Bulk `UPDATE`s and backfills:** use transaction-local `set_config('auditstream.actor', ..., true)` instead of trailing SQL comments (`~32%–40%` faster on 100k updates; run on a direct connection when behind RDS Proxy).
+- **Bulk `UPDATE`s and backfills:** use transaction-local `set_config('auditstream.actor', ..., true)` instead of trailing SQL comments (half the time on 100k updates with a large actor; run on a direct connection when behind RDS Proxy).
 - **Large single-statement `INSERT` / `DELETE`:** batch to `<= 50,000–100,000` rows per statement on managed PostgreSQL with strict `temp_file_limit` to bound `pgsql_tmp` transition-table spills.
 - **Time-bounded queries across many partitions:** pass application-computed constant RFC 3339 timestamps (`WHERE occurred_at >= '<RFC3339>'::timestamptz`), not `STABLE` `now() - interval '...'`, so PostgreSQL prunes partitions at plan time and avoids `LWLock:LockManager` contention.
 - **Retention:** keep `changes_default` empty (maintain future monthly partitions with `auditstream verify --fix`). Before dropping old monthly partitions, confirm every unfiltered export cursor and its saved boundary `anchor` row have advanced into a newer partition.

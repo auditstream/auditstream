@@ -1670,11 +1670,11 @@ mod tests {
         let hist = &base_report.history_workloads[0];
         assert!(hist.p99_ms > hist.p50_ms);
 
-        // Verify zero metric-name drift against committed bench/baselines/v0.1.0.json.
+        // Verify zero metric-name drift against committed bench/baselines/v0.2.5.json.
         let committed_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bench/baselines/v0.1.0.json");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bench/baselines/v0.2.5.json");
         let committed = load_baseline_report(&committed_path).expect("load committed");
-        let drift_cmp = compare_reports(&committed, &base_report, "v0.1.0.json", 10_000.0)
+        let drift_cmp = compare_reports(&committed, &base_report, "v0.2.5.json", 10_000.0)
             .expect("drift compare");
         assert_eq!(drift_cmp.rows.len(), 25);
         assert!(
@@ -1682,7 +1682,7 @@ mod tests {
                 .rows
                 .iter()
                 .all(|r| r.status != CompareStatus::New),
-            "metric name drifted vs committed v0.1.0.json"
+            "metric name drifted vs committed v0.2.5.json"
         );
 
         assert!(md.contains("10,000-row UPDATE (comment)"));

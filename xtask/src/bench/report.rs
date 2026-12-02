@@ -477,7 +477,7 @@ pub(super) mod tests {
         assert!((redacted_exp.elapsed_ms - (10_000.0 / 24_000.0 * 1000.0)).abs() < 1e-6);
         assert!((redacted_exp.overhead_pct.expect("overhead") - 4.0).abs() < 1e-9); // (25k - 24k) / 25k
 
-        let cmp = compare_reports(&base, &cand, "v0.1.0.json", 15.0).expect("compare");
+        let cmp = compare_reports(&base, &cand, "v0.2.5.json", 15.0).expect("compare");
         let md = render_markdown(&cand, Some(&cmp));
         assert!(md.contains("## Core Capture Workloads"));
         assert!(md.contains("## Lookup Index Variants"));

@@ -66,12 +66,11 @@ Run [`auditstream verify`](../reference/cli/verify.md) in CI and on a schedule t
 
 ## Write overhead
 
-The first line was measured with 0.2.0, the others with 0.1.0 on 2026-11-24 against PostgreSQL 19.0 and PgBouncer 1.26.1 ([full benchmark evidence](https://auditstream.dev/docs/evidence); see also [Evidence](../handbook/evidence.md)):
+0.2.5, PostgreSQL 19.0 and PgBouncer 1.26.1, 2026-12-01 ([raw output and commands](../../bench/results/0.2.5/README.md)):
 
-- **Single-row writes:** with the CPU as the limit (`tmpfs`, 4 clients) capture takes 73 % of the `UPDATE` throughput and 71 % of the `INSERT` throughput; when commits wait for the disk (`fsync=on`, 16 clients, about 6,600 tps) `UPDATE` loses 7 %. With 10,000 rows per statement it adds about 4 µs per row to an `INSERT` and 24 µs per row to an `UPDATE`. 0.2.0, PostgreSQL 19.0, 2026-11-29 ([raw output](../../bench/results/0.2.0/README.md)).
-- **`tmpfs` ceiling:** statement-level bulk `INSERT` and `DELETE` sustain **`211k–213k rows/s`**, and excluded-column no-op updates sustain **`208k tps`** with **`0`** audit rows written.
-- **Single-statement bulk `UPDATE` (~15k rows/s):** updating 10,000 rows in one SQL statement runs row-by-row (`665 ms`, `+64.5 µs/row`) by design because statement-level `UPDATE` transition tables split primary-key changes into two half-events and can mispair `OLD`/`NEW` rows across partitioned-table row movement ([ADR-0010](../decisions/0010-no-guc-actor-caching-in-capture-trigger.md)).
-- **PgBouncer 1.26.1:** trailing SQL comments run **`1.8×–2.4×`** faster than transaction-local `set_config` under pooled concurrency (`2,407,659` pooled transactions at 8× oversubscription with `0` actor leaks).
+- **Single-row writes:** with the CPU as the limit (`tmpfs`, 4 clients) capture takes 73 % of the `UPDATE` throughput and 71 % of the `INSERT` throughput; 81 % of the `UPDATE` throughput with 15 columns, a 368-byte actor and 32 clients. An `UPDATE` of an excluded column only writes no event and costs 41 %. When commits wait for the disk, the disk of the machine varies more than capture costs: 12 alternating pairs have a median of −1.4 % (`UPDATE`) and −3.5 % (`INSERT`), and single pairs go from −72 % to +106 %.
+- **Many rows in one statement:** statement-level `INSERT` and `DELETE` capture 242,000 and 262,000 rows per second (+3.5 and +3.7 µs per row). `UPDATE` is captured row by row by design, because statement-level transition tables split primary-key changes into two half-events and can mispair `OLD` and `NEW` rows across partitioned-table row movement ([ADR-0010](../decisions/0010-no-guc-actor-caching-in-capture-trigger.md)): about 25,000 rows per second with a 368-byte actor in a comment and 51,000 in `set_config` (+39 and +18 µs per row).
+- **PgBouncer 1.26.1:** with 64 clients on 8 server connections, comments run 2.3 times as many transactions as `set_config`. 4,507,076 transactions, 0 failed, 0 with a wrong actor.
 
 ## Bulk operations, wide-row trade-offs, and partition scaling
 
@@ -79,14 +78,14 @@ The first line was measured with 0.2.0, the others with 0.1.0 on 2026-11-24 agai
 
 Single-row pooled OLTP writes are faster with trailing SQL comments (no explicit transaction round-trip).
 For large multi-row `UPDATE` statements or backfills, pass the actor with `SELECT pg_catalog.set_config('auditstream.actor', '<json>', true)` inside the transaction instead.
-Because `auditstream_update` runs per row, `set_config` skips per-row SQL comment parsing and cuts 100,000-row bulk-`UPDATE` execution time by **~32%–40%** compared to comment triggers (`2.26–2.42 s` across PostgreSQL 15.20, 17.12, and 19.0 — vs. `3.34–3.64 s` with optimized plain-`TG_ARGV` comment triggers, and `~44%` below the `4.11–4.31 s` v0.1.0 baseline) with zero cache or spoofing trade-offs ([ADR-0010](../decisions/0010-no-guc-actor-caching-in-capture-trigger.md), [Set the actor without an adapter](../how-to/set-actor-without-adapter.md#when-to-prefer-set_config-bulk-updates-and-backfills)).
+Because `auditstream_update` runs per row, `set_config` skips per-row SQL comment parsing and halves the time of a 100,000-row `UPDATE` with a 368-byte actor: 1.98 s instead of 3.99 s on PostgreSQL 19.0 ([raw output](../../bench/results/0.2.5/workloads-memory.txt)), with no cache ([ADR-0010](../decisions/0010-no-guc-actor-caching-in-capture-trigger.md), [Set the actor without an adapter](../how-to/set-actor-without-adapter.md#when-to-prefer-set_config-bulk-updates-and-backfills)).
 Behind AWS RDS Proxy, run large `set_config` backfills on a direct connection to avoid session pinning.
 
 ### Batch sizing for massive single-statement `INSERT` and `DELETE`
 
 `auditstream_insert` and `auditstream_delete` run `FOR EACH STATEMENT` with PostgreSQL transition tables (`NEW TABLE` / `OLD TABLE`).
 Large single-statement writes spill transition tuples sequentially to `pgsql_tmp` (`~N × row_width` bytes, avoiding OOM).
-Verified on PostgreSQL 19.0: a 500,000-row single-statement `INSERT` completed in `2.84 s` and `DELETE` in `2.16 s`, spilling `~100 MB` to temp files.
+Measured once on PostgreSQL 19.0 before 2026-11-27 (the output was not kept): a 500,000-row single-statement `INSERT` completed in `2.84 s` and `DELETE` in `2.16 s`, spilling `~100 MB` to temp files.
 On managed PostgreSQL instances with a strict `temp_file_limit`, batch bulk `INSERT` and `DELETE` statements to **`≤ 50,000–100,000` rows** per statement.
 
 ### Why `to_jsonb` (not `hstore` or `OLD.* IS DISTINCT FROM NEW.*`)
@@ -99,11 +98,13 @@ Auditstream builds row images and detects `UPDATE` diffs with `pg_catalog.to_jso
 
 ### Wide rows, HOT updates, and WAL amplification
 
-- **User-table HOT updates preserved:** Auditstream adds no audit columns or indexes to audited tables, so PostgreSQL preserves Heap-Only Tuple (HOT) updates on user tables (verified live on PostgreSQL 17.12 on a 30-column table with `fillfactor = 80`: **84.2% HOT updates**).
+- **User-table HOT updates preserved:** Auditstream adds no audit columns or indexes to audited tables, so PostgreSQL preserves Heap-Only Tuple (HOT) updates on user tables (84.2 % HOT updates on PostgreSQL 17.12 on a 30-column table with `fillfactor = 80`, measured once before 2026-11-27; the output was not kept).
 - **Full-row snapshots and LZ4 TOAST compression:** Today `UPDATE` events store full `before` and `after` row images (minus `capture.exclude`). On PostgreSQL servers compiled with LZ4 support, Auditstream automatically enables `COMPRESSION lz4` on `changes.(before, after)` to reduce TOAST storage and CPU cost on wide rows ([History table reference: TOAST compression](../reference/history-table.md#toast-compression)).
-- **WAL amplification on wide tables:** On 30-column single-column updates (PostgreSQL 17.12), full row images with `pglz` produce **`~1.83×` total WAL** (`243.6 MB -> 445.1 MB`, `+83%`). A planned opt-in per-table `diff` storage mode (storing only changed keys in `before`/`after` with LZ4 compression, [#166](https://github.com/auditstream/auditstream/issues/166)) reduces total WAL on the same workload to **`~1.07×`** (`260.3 MB`, `+7%`).
+- **WAL amplification on wide tables:** On 30-column single-column updates (PostgreSQL 17.12, measured once before 2026-11-27; the output was not kept), full row images with `pglz` produce **`~1.83×` total WAL** (`243.6 MB -> 445.1 MB`, `+83%`). A planned opt-in per-table `diff` storage mode (storing only changed keys in `before`/`after` with LZ4 compression, [#166](https://github.com/auditstream/auditstream/issues/166)) reduces total WAL on the same workload to **`~1.07×`** (`260.3 MB`, `+7%`).
 
 ### Partition scaling and constant `occurred_at` timestamps
+
+The figures of this section were measured once, before 2026-11-27, on PostgreSQL 17.12 and 19.0; the output was not kept.
 
 Write-path `INSERT` routing into `auditstream.changes` stays flat (`~12k TPS`, `0.0%` `LWLock:LockManager`) up to 120 monthly partitions (10 years of retention).
 On the read path, locking 120 partitions under 64 concurrent clients causes `LWLock:LockManager` contention unless PostgreSQL prunes partitions at **plan time**:

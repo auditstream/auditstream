@@ -1,11 +1,11 @@
 # Capture design
 
-v0.1 captures with generated triggers that write to a partitioned `auditstream.changes` table, owned by a dedicated role and readable but not writable by the application. Every rule below was tested on PostgreSQL 16; the numbers are in [the Evidence tab](evidence.md).
+v0.1 captures with generated triggers that write to a partitioned `auditstream.changes` table, owned by a dedicated role and readable but not writable by the application. Every rule below was tested on PostgreSQL 16 with the prototype before v0.1, and the tests of the engine run on PostgreSQL 15 to 19. The numbers in the rules are those of the prototype ([Evidence](evidence.md#experiments)); [Cost](#cost) has the current ones.
 
 ## Triggers
 
 - **INSERT and DELETE are statement-level**, with transition tables (`REFERENCING NEW TABLE` or `OLD TABLE`) and the actor resolved once per statement. A 10,000-row insert took 155 to 180 ms this way against 541 to 550 ms with row-level triggers, and single-row inserts also ran faster (7,906 against 6,913 transactions per second).
-- **UPDATE stays row-level**. The capture function skips no-op writes by comparing the JSONB row images, including on tables with `json` columns. A statement-level version was built and measured: about 10% faster on a 10,000-row update, 4% slower on single rows, and it splits a primary-key change into two half-events. Not worth it.
+- **UPDATE stays row-level**. The capture function skips no-op writes by comparing the JSONB row images, including on tables with `json` columns; the trigger has no `WHEN` clause since [#148](https://github.com/auditstream/auditstream/pull/148). A statement-level version was built and measured: about 10% faster on a 10,000-row update, 4% slower on single rows, and it splits a primary-key change into two half-events. Not worth it.
 - **TRUNCATE** has its own `AFTER TRUNCATE FOR EACH STATEMENT` trigger. It records the table and the actor, with no rows.
 - **Row data** is `to_jsonb(OLD)` and `to_jsonb(NEW)` minus the excluded columns. `changed` lists the keys that differ, and an update that only touches excluded columns writes nothing.
 - **Partitioned user tables** get their statement triggers on the parent. A statement that names a partition directly does not fire them, so `verify` reports such tables.
@@ -20,7 +20,7 @@ v0.1 captures with generated triggers that write to a partitioned `auditstream.c
 
 - **A malformed payload never aborts the write.** The row is stored with `actor` NULL and `actor_source` set to `invalid`. Any other error inside a trigger aborts the user's own transaction, so every path of the generated SQL is covered by tests.
 - **IDs only.** The comment shows up in `pg_stat_activity`, server logs and the first sample `pg_stat_statements` keeps, so names, emails and IP addresses stay out unless a project opts in.
-- **Behind RDS Proxy the comment is the default transport.** `set_config(..., true)` pins the session there; comments and `SET LOCAL` do not. Through PgBouncer in transaction mode both paths pass a leak test: actor-less statements sharing server connections with set\_config transactions never pick up an actor.
+- **Behind RDS Proxy the comment is the default transport.** [AWS documents](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html) that `set_config(..., true)` pins the session there and that `SET LOCAL` inside a transaction does not; it names no rule about comments for PostgreSQL, and RDS Proxy is not tested. Through PgBouncer in transaction mode both paths pass a leak test: actor-less statements sharing server connections with set\_config transactions never pick up an actor.
 
 ## The history table
 
@@ -50,16 +50,16 @@ v0.1 captures with generated triggers that write to a partitioned `auditstream.c
 
 - The trigger function is `SECURITY DEFINER`, owned by a `NOLOGIN` role, with `SET search_path = pg_catalog, pg_temp` and fully qualified names.
 - On managed PostgreSQL the migration runs as a non-superuser, and from PostgreSQL 16 the creator of a role holds only ADMIN on it. The migration therefore grants the owner role to itself when `pg_has_role(current_user, <owner role>, 'USAGE')` is false, before creating objects owned by it (v0.1 used one `auditstream_owner` role; each database now has its own). Found on Neon and Supabase.
-- Application roles get `SELECT` on the history table and no write grants. Tested: the application role's INSERT, UPDATE and DELETE on the history table were denied, and its own writes were still captured.
+- The roles in `capture.app_roles` get `SELECT` on the history table and no write grants. Tested: the application role's INSERT, UPDATE and DELETE on the history table were denied, and its own writes were still captured.
 - Bypasses exist (`session_replication_role = replica`, disabling or dropping a trigger). `auditstream verify` reports missing, disabled or outdated triggers; an event trigger that alerts on them comes later.
 
 ## Cost
 
-The first line was measured with 0.2.0, the others with 0.1.0 on 2026-11-24 against PostgreSQL 19.0 and PgBouncer 1.26.1 after adopting the partial hash lookup index ([ADR-0008](../decisions/0008-history-lookup-index.md)), replacing regexes in `resolve_actor()` with string builtins (`#102`), and adding a single-column PK fast path in `capture()` ([full benchmark evidence](https://auditstream.dev/docs/evidence); see also [Evidence](evidence.md)):
+0.2.5, PostgreSQL 19.0 and PgBouncer 1.26.1, 2026-12-01 ([raw output and commands](../../bench/results/0.2.5/README.md)):
 
-- **Single-row writes:** with the CPU as the limit (`tmpfs`, 4 clients) capture takes 73 % of the `UPDATE` throughput and 71 % of the `INSERT` throughput; when commits wait for the disk (`fsync=on`, 16 clients, about 6,600 tps) `UPDATE` loses 7 %. With 10,000 rows per statement it adds about 4 µs per row to an `INSERT` and 24 µs per row to an `UPDATE`. 0.2.0, PostgreSQL 19.0, 2026-11-29 ([raw output](../../bench/results/0.2.0/README.md)).
-- **`tmpfs` ceiling:** statement-level bulk `INSERT`/`DELETE` reach `211k–213k rows/s` and excluded-column no-op updates run at `208k tps` (`0` rows written). Single-statement 10,000-row bulk `UPDATE` runs row-by-row at `~15k rows/s` (`665 ms`, `+64.5 µs/row`) by design so primary-key changes are not split.
-- **PgBouncer 1.26.1:** trailing SQL comments run `1.8×–2.4×` faster than `set_config` across `2,407,659` pooled transactions at 8× oversubscription with `0` actor leaks.
+- **Single-row writes:** with the CPU as the limit (`tmpfs`, 4 clients) capture takes 73 % of the `UPDATE` throughput and 71 % of the `INSERT` throughput; 81 % of the `UPDATE` throughput with 15 columns, a 368-byte actor and 32 clients. An `UPDATE` of an excluded column only writes no event and costs 41 %. When commits wait for the disk, the disk of the machine varies more than capture costs: 12 alternating pairs have a median of −1.4 % (`UPDATE`) and −3.5 % (`INSERT`), and single pairs go from −72 % to +106 %.
+- **Many rows in one statement:** statement-level `INSERT` and `DELETE` capture 242,000 and 262,000 rows per second (+3.5 and +3.7 µs per row). `UPDATE` is captured row by row so that primary-key changes are not split: about 25,000 rows per second with a 368-byte actor in a comment and 51,000 in `set_config` (+39 and +18 µs per row).
+- **PgBouncer 1.26.1:** with 64 clients on 8 server connections, comments run 2.3 times as many transactions as `set_config`. 4,507,076 transactions, 0 failed, 0 with a wrong actor.
 
 (For historical reference, the initial PostgreSQL 16 prototype with the superseded B-tree lookup index and POSIX regexes measured −40% with comments and −48% with `set_config` on single-row updates.)
 
@@ -76,7 +76,7 @@ v0.1 captures with triggers. Logical replication, which reads the WAL through `p
 | Database setup | Any PostgreSQL the app can migrate, managed free tiers included | `wal_level = logical` and a role with REPLICATION. Neon and RDS need it switched on first; RDS also needs a reboot |
 | Before and after | `OLD` and `NEW` inside the trigger | Full old rows need `REPLICA IDENTITY FULL` on every audited table, which grows the WAL |
 | Actor | Trailing SQL comment per statement, or `set_config` per transaction | Neither reaches the WAL. Each write needs `pg_logical_emit_message(true, 'auditstream', ...)` in an explicit transaction, or a trigger that emits it |
-| Write cost | Synchronous: −7 % of single-row `UPDATE` throughput when commits wait for the disk, −73 % when the CPU is the limit; `~15k rows/s` on single-statement bulk `UPDATE` (`211k–213k rows/s` on bulk `INSERT`/`DELETE` over `tmpfs`) | Lower on the write path; the cost moves to WAL volume and a consumer |
+| Write cost | Synchronous: −73 % of single-row `UPDATE` throughput when the CPU is the limit, less than the variation of the disk when commits wait for it ([Cost](#cost)) | Lower on the write path; the cost moves to WAL volume and a consumer |
 | Operations | Nothing runs between exports; `export` reads on demand | A consumer runs all the time. A stopped consumer's slot keeps WAL and can fill the disk; `max_slot_wal_keep_size` caps it by invalidating the slot |
 | History | In the user's database, queried by the app and the CLI | Wherever the consumer writes it |
 
@@ -89,6 +89,6 @@ A replication mode comes when users ask for less write overhead and accept the o
 
 ## Still to prove
 
-Proven on 2026-11-24: identical results on PostgreSQL 15 to 19 locally, and on Neon (PostgreSQL 18.7) and Supabase (PostgreSQL 17.12). Prisma 7.10, Drizzle 0.45 and 1.0, and postgres.js pass on every write path and under concurrency, with zero wrong actors: directly, through PgBouncer and Supavisor in transaction mode, and through the Neon pooler. The Neon HTTP and WebSocket drivers carry the comment and the set\_config transaction intact, direct and pooled. No actor leaked between pooled connections on any platform.
+Proven on 2026-11-24: identical results on PostgreSQL 15 to 19 locally, and on Neon (PostgreSQL 18.7) and Supabase (PostgreSQL 17.12). Prisma 7.10, Drizzle 0.45 and 1.0, and postgres.js pass on every write path and under concurrency, with zero wrong actors: directly, through PgBouncer and Supavisor in transaction mode, and through the Neon pooler. The Neon HTTP and WebSocket drivers carry the comment and the set\_config transaction intact, direct and pooled. No actor leaked between pooled connections on any platform. Those Neon and Supabase runs used the prototype. The SQL that the engine of 0.2.3 generates ran through the Neon pooler and Supavisor on 2026-11-30 ([raw output](../../bench/results/0.2.3/poolers/README.md)), and CI runs the same suite through PgBouncer on PostgreSQL 15 to 19.
 
-- [ ] RDS Proxy, deferred until a user asks for it. AWS documents that set\_config pins the session and comments do not; nobody has run it yet.
+- [ ] RDS Proxy, deferred until a user asks for it. AWS documents that set\_config pins the session and names no rule about comments; nobody has run it yet.

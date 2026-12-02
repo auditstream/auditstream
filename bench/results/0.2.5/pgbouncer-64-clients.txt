@@ -1,0 +1,15 @@
+Tamper denials observed: 3 (expected 3)
+SQL suite T1-T9 PASSED (17/17 rows matched, 3/3 tamper attempts denied).
+==> Step 4: Run pgbench pooler matrix and leak test (64 clients, 15s)
+pgbouncer-1.26 | -M simple | comment | exit=0 tx=894971 failed=0 tps=59816.715644 | audit rows: comment=894971 |
+pgbouncer-1.26 | -M simple | setcfg | exit=0 tx=396399 failed=0 tps=26490.939428 | audit rows: set_config=396399 |
+pgbouncer-1.26 | -M extended | comment | exit=0 tx=838737 failed=0 tps=56066.203197 | audit rows: comment=838737 |
+pgbouncer-1.26 | -M extended | setcfg | exit=0 tx=362835 failed=0 tps=24249.523578 | audit rows: set_config=362835 |
+pgbouncer-1.26 | -M prepared | comment | exit=0 tx=1058922 failed=0 tps=70779.903604 | audit rows: comment=1058922 |
+pgbouncer-1.26 | -M prepared | setcfg | exit=0 tx=455463 failed=0 tps=30442.508279 | audit rows: set_config=455463 |
+pgbouncer-1.26 | leak test | exit=0 failed=0 | up_plain:none=249909 up_t:set_config=249840 | pass = up_plain all none, up_t all set_config
+Pooler benchmark suite PASSED.
+PgBouncer 1.26.1
+libevent 2.1.13-stable
+adns: evdns2
+tls: OpenSSL 3.5.8 25 Aug 2026

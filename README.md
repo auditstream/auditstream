@@ -119,21 +119,21 @@ Without it nothing is lost: later events are stored in `changes_default`, `verif
 
 ## Measured performance
 
-Capture runs in the writing transaction, so its cost depends on what limits your writes. 0.2.0 on PostgreSQL 19.0, 2026-11-29 ([raw output](bench/results/0.2.0/README.md)):
+Capture runs in the writing transaction, so its cost depends on what limits your writes. 0.2.5 on PostgreSQL 19.0, 2026-12-01 ([raw output and commands](bench/results/0.2.5/README.md)):
 
-| Single-row write | Without capture | With capture | Throughput |
+| Write, with the CPU as the limit (`tmpfs`) | Without capture | With capture | |
 | --- | ---: | ---: | ---: |
-| `UPDATE`, limited by the CPU (`tmpfs`, 4 clients) | 188,715 tps | 50,897 tps | −73 % |
-| `INSERT`, limited by the CPU (`tmpfs`, 4 clients) | 200,873 tps | 57,265 tps | −71 % |
-| `UPDATE`, limited by the disk (`fsync=on`, 16 clients) | 6,591 tps | 6,152 tps | −7 % |
+| Single-row `UPDATE`, 4 clients | 206,883 tps | 55,143 tps | −73 % |
+| Single-row `INSERT`, 4 clients | 216,185 tps | 62,683 tps | −71 % |
+| Single-row `UPDATE`, 15 columns and a 368-byte actor, 32 clients | 297,829 tps | 57,415 tps | −81 % |
+| Single-row `UPDATE` of an excluded column only (no history row) | 271,393 tps | 160,293 tps | −41 % |
+| `INSERT` of 100,000 rows in one statement | 67 ms | 414 ms | +3.5 µs per row |
+| `UPDATE` of 10,000 rows in one statement | 13 ms | 407 ms | +39 µs per row |
 
-With 10,000 rows per statement, capture adds about 4 µs per row to an `INSERT` and 24 µs per row to an `UPDATE`.
+When commits wait for the disk, the wait hides most of that. On the disk of this machine the time of a commit changes more from run to run than with capture: the medians of 12 alternating pairs are −1.4 % (`UPDATE`) and −3.5 % (`INSERT`), with single pairs from −72 % to +106 %.
 
-Measured with 0.1.0 on 2026-11-24, PostgreSQL 19.0 and PgBouncer 1.26.1 ([benchmark evidence](https://auditstream.dev/docs/evidence); the raw output was not kept):
-
-- **`tmpfs` throughput:** bulk `INSERT`/`DELETE` **`211k–213k rows/s`** and excluded-column no-op **`208k tps`** (`0` rows written).
-- **PgBouncer 1.26.1:** **`2,407,659`** pooled transactions at 8× oversubscription with **`0` actor leaks** (`comment` **`1.8×–2.4×`** faster than `set_config`).
-- **500k rows, CLI `export`, and SQL lookup through the partial hash index** (the CLI `history` does not use it yet, [#206](https://github.com/auditstream/auditstream/issues/206)): **`29.3k events/s`** JSONL / **`28.8k events/s`** redacted (`−1.8%`) and **`0.101 ms`** partial hash lookup (**`157k`** concurrent QPS).
+- **PgBouncer 1.26.1, 64 clients on 8 server connections:** 4,507,076 transactions, 0 failed, 0 with a wrong actor. Comments run 2.3 times as many transactions as `set_config`.
+- **500,000 events in 3 partitions:** `export` writes 223,132 events per second as JSON Lines (185,670 with two redacted columns). A lookup by record takes 0.054 ms in the database, and `history --record-id` takes 5.4 ms (p50).
 
 ## Supported versions
 
@@ -151,7 +151,7 @@ Measured with 0.1.0 on 2026-11-24, PostgreSQL 19.0 and PgBouncer 1.26.1 ([benchm
 - **CockroachDB** is unproven and unsupported.
 - **Prisma Accelerate** is not tested: [Prisma documents](https://www.prisma.io/docs/orm/prisma-client/observability-and-logging/sql-comments) that comment plugins do not receive the SQL there, not whether comments reach the database. Use transaction-local `set_config`. It [retires on December 1, 2026](https://www.prisma.io/docs/accelerate) for databases outside Prisma Postgres.
 - **AWS RDS Proxy** is not tested: [AWS documents](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html) that `set_config(..., true)` pins the session and names no rule about comments for PostgreSQL, so use the trailing SQL comment transport there.
-- **Single-statement bulk `UPDATE` (~15k rows/s):** updating 10,000 rows in one SQL statement runs row-by-row (`665 ms`, `+64.5 µs/row`) by design because statement-level `UPDATE` transition tables split primary-key changes; bulk `INSERT` and `DELETE` are statement-level (`211k–213k rows/s`).
+- **`UPDATE` of many rows in one statement:** about 25,000 rows per second with a 368-byte actor in a comment and 51,000 in `set_config`, because `UPDATE` is captured row by row: statement-level transition tables split primary-key changes. `INSERT` and `DELETE` are captured per statement, at 242,000 and 262,000 rows per second ([raw output](bench/results/0.2.5/workloads-memory.txt)).
 - **Bypasses:** `session_replication_role = replica` and disabled or dropped triggers bypass capture. Run `auditstream verify` to detect trigger drift.
 
 ## Documentation
