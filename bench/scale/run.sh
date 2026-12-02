@@ -68,13 +68,20 @@ export_run "JSONL, one masked and one removed column" --format jsonl
 [[ "$redacted" -eq "$rows" ]] || fail "$redacted redacted events"
 mv plain.toml auditstream.toml
 
+# The conditions that `auditstream history --table public.invoice --record-id <id>` sends: the table, the
+# whole key, and the key of changes_record_idx (ADR-0008).
+lookup_sql() { # id expression
+  echo "SELECT * FROM auditstream.changes
+  WHERE schema_name = 'public' AND table_name = 'invoice' AND record_id = jsonb_build_object('id', $1)
+    AND pg_catalog.jsonb_hash_extended(record_id, pg_catalog.hashtext(table_name))
+      = pg_catalog.jsonb_hash_extended(jsonb_build_object('id', $1), pg_catalog.hashtext('invoice'))
+  ORDER BY occurred_at DESC, id DESC LIMIT 50"
+}
 echo
 echo "lookup of one record:"
-sql -c "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
-  SELECT * FROM auditstream.changes WHERE record_id = jsonb_build_object('id', $((rows / 2)))"
+sql -c "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) $(lookup_sql $((rows / 2)))"
 echo
-echo "\\set id random(1, $rows)
-SELECT * FROM auditstream.changes WHERE record_id = jsonb_build_object('id', (:id)::int);" >lookup.sql
+printf '\\set id random(1, %d)\n%s;\n' "$rows" "$(lookup_sql '(:id)::int')" >lookup.sql
 pgbench -n -M prepared -c 16 -j 8 -T 10 -f lookup.sql "$DATABASE_URL" 2>&1 | grep -E 'actually|failed|latency average|^tps'
 
 echo
