@@ -270,6 +270,7 @@ async fn apply_and_probe_search_path(
                 .await
                 .expect("apply SQL migration");
         }
+        MigrationFormat::Alembic => unreachable!("Alembic revisions are not SQL scripts"),
     }
     sqlx::query_scalar("SELECT pg_catalog.current_setting('auditstream_test.after')")
         .fetch_one(&mut *conn)
@@ -2113,6 +2114,7 @@ async fn live_postgres_applies_each_format_twice_and_handles_removed_table_selec
                 MigrationFormat::Drizzle => {
                     apply_drizzle_chunks(&mut admin, &mig1_sql).await;
                 }
+                MigrationFormat::Alembic => unreachable!("Alembic revisions are not SQL scripts"),
             }
             let (during, after): (String, String) = sqlx::query_as(
                 "SELECT current_setting('test.observed_timeout'), current_setting('lock_timeout')",
@@ -2191,6 +2193,7 @@ async fn live_postgres_applies_each_format_twice_and_handles_removed_table_selec
             MigrationFormat::Drizzle => {
                 apply_drizzle_chunks(&mut admin, &mig2_sql).await;
             }
+            MigrationFormat::Alembic => unreachable!("Alembic revisions are not SQL scripts"),
         }
 
         // Write to `line_item` (must NOT be captured) and `invoice` (MUST still be captured).
