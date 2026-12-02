@@ -17,6 +17,14 @@ Before merging a release pull request, run the [gauntlet of auditstream-lab](htt
 
 The CI of the site fails until its pages name the new version. The pull request that moves them installs it on Linux, macOS and Windows with every method of the README (shell, PowerShell, Homebrew, npm, Docker) and runs the quick starts.
 
+When a release fixes a published security advisory, update the npm deprecation message of every version it affects, so that `npm install` names the advisories and the version to install instead. A maintainer runs it, since it needs the npm account of the package:
+
+```sh
+npm deprecate auditstream@<affected version> "Affected by <GHSA IDs>. Install <fixed version> or later: npm install -g auditstream@latest"
+```
+
+`0.0.0` and `0.0.0-stage` hold no code; their message says so and points to the latest release.
+
 ## Adapters
 
 - Every pull request that changes a package adds a changeset file, so parallel pull requests never conflict on version numbers. CI fails without one, except for docs and CI-only changes.
