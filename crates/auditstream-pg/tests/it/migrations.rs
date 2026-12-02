@@ -10,7 +10,7 @@ use auditstream_pg::migrations::{
 };
 use auditstream_pg::triggers::TableTriggerSpec;
 use auditstream_pg::verify::{self, VerifyOptions};
-use auditstream_testkit::{TestDb, hijack};
+use auditstream_testkit::{TestDb, alembic, hijack};
 use sqlx::postgres::PgConnection;
 use sqlx::{AssertSqlSafe, Connection, Executor};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
@@ -1762,53 +1762,28 @@ fn snapshot_plain_sql_migration() {
     insta::assert_snapshot!("plain_sql", plain_sql);
 }
 
-/// Reads the `STATEMENTS` tuple of an Alembic revision back into the SQL it holds, undoing the
-/// writer's escaping (`\\`, `\"`, `\r`, `\xNN`). Also returns the revision with each statement
-/// cut to its first line, except the `search_path` pin, its check and its restore, as an outline
-/// small enough to snapshot.
+/// Reads the `STATEMENTS` tuple of an Alembic revision back into the SQL it holds. Also returns
+/// the revision with each statement cut to its first line, except the `search_path` pin, its
+/// check and its restore, as an outline small enough to snapshot.
 fn read_alembic_statements(revision: &str) -> (Vec<String>, String) {
-    let (head, mut rest) = revision
-        .split_once("STATEMENTS = (\n")
-        .expect("STATEMENTS tuple");
-    let mut statements = Vec::new();
-    let mut outline = format!("{head}STATEMENTS = (\n");
-    while let Some(body) = rest.strip_prefix("    \"\"\"") {
-        let mut sql = String::new();
-        let mut chars = body.char_indices();
-        let end = loop {
-            match chars.next().expect("unterminated statement") {
-                (i, '"') => break i,
-                (_, '\\') => match chars.next().expect("escape").1 {
-                    'r' => sql.push('\r'),
-                    'x' => {
-                        let hex: String = chars.by_ref().take(2).map(|(_, c)| c).collect();
-                        sql.push(char::from(u8::from_str_radix(&hex, 16).expect("hex")));
-                    }
-                    c @ ('\\' | '"') => sql.push(c),
-                    other => panic!("unexpected escape \\{other}"),
-                },
-                (_, c) => sql.push(c),
-            }
-        };
-        let text = &body[..end];
-        rest = body[end..]
-            .strip_prefix("\"\"\",\n")
-            .expect("statement ends with \"\"\",");
+    let statements = alembic::statements(revision);
+    let mut outline = String::with_capacity(revision.len());
+    let mut copied = 0;
+    for (i, statement) in statements.iter().enumerate() {
+        let start = statement.literal.as_ptr().addr() - revision.as_ptr().addr();
+        outline.push_str(&revision[copied..start]);
+        copied = start + statement.literal.len();
         // The pin, its check and the final restore stay whole; the others keep their first line.
-        let shown = if statements.len() < 2 || rest.starts_with(")\n") {
-            text.to_owned()
-        } else if let Some((first, _)) = text.split_once('\n') {
-            format!("{first} …")
-        } else {
-            text.to_owned()
-        };
-        outline.push_str("    \"\"\"");
-        outline.push_str(&shown);
-        outline.push_str("\"\"\",\n");
-        statements.push(sql);
+        match statement.literal.split_once('\n') {
+            Some((first, _)) if i >= 2 && i + 1 < statements.len() => {
+                outline.push_str(first);
+                outline.push_str(" …");
+            }
+            _ => outline.push_str(statement.literal),
+        }
     }
-    outline.push_str(rest);
-    (statements, outline)
+    outline.push_str(&revision[copied..]);
+    (statements.into_iter().map(|s| s.sql).collect(), outline)
 }
 
 /// The statements themselves are in the `plain_sql` snapshot; this one keeps what is Alembic's.
