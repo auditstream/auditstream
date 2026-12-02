@@ -10,7 +10,8 @@ The auditstream organization holds one repository per deliverable, and the engin
 | [`auditstream/auditstream-lab`](https://github.com/auditstream/auditstream-lab) | Integrated tests of the CLI and the adapters, published or built locally, against PostgreSQL and PgBouncer | None | Live, public |
 | [`auditstream/homebrew-tap`](https://github.com/auditstream/homebrew-tap) | Homebrew formula written by the release pipeline | Homebrew tap `auditstream/tap` | Live, public |
 | [`auditstream/.github`](https://github.com/auditstream/.github) | Organization profile and reusable workflows, and the community files of the repositories that ship none | None | Live, public |
-| `auditstream-python`, `-go`, `-ruby` | Language adapters | PyPI `auditstream`, Go module | Planned (when users ask) |
+| `auditstream-python` | Python adapter | PyPI `auditstream` | Planned for v0.4, after the open v0.2.x and v0.3 work ([#285](https://github.com/auditstream/auditstream/issues/285)) |
+| `auditstream-go`, `auditstream-ruby` | Go and Ruby adapters | Go module, RubyGems | [Demand-gated](https://auditstream.dev/docs/roadmap/#out-of-scope-and-demand-gated): built when users ask |
 
 Ownership rules:
 
