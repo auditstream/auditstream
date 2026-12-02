@@ -6,7 +6,8 @@
 #   pinned   as alembic, under PGOPTIONS='-c search_path=pg_catalog,pg_temp' with
 #            version_table_schema="public" in env.py (the init.md guidance).
 # Each case checks one new revision chained to 0001, a single head, the search_path pin, that
-# CPython reads STATEMENTS as the statements of the plain SQL migration, the upgrade, and an insert tagged with the minimal-user comment recorded as usr_42 from a comment.
+# CPython reads exactly the statements of the plain SQL migration, the upgrade, and an insert
+# tagged with the minimal-user comment recorded as usr_42 from a comment.
 #
 # Usage: alembic-e2e.sh <auditstream binary> <bin directory of a venv with alembic,
 #        flask-migrate and psycopg> [case...]
@@ -103,7 +104,7 @@ PY
   grep -qx 'down_revision = "0001"' "${new[0]}" || fail "the revision does not chain to 0001"
   grep -qF "set_config('search_path', 'pg_catalog, pg_temp', true)" "${new[0]}" \
     || fail "the revision does not pin search_path"
-  # CPython reads the same statements as the plain SQL migration holds, the pin first.
+  # CPython reads exactly the statements of the plain SQL migration, in order, the pin first.
   DATABASE_URL="$db_url" "$cli" init --migrations sql --out "$work/sql-$case" --dry-run \
     --table public.invoice --table public.line_item >"$work/sql-$case.sql"
   "$venv_bin/python" - "${new[0]}" "$work/sql-$case.sql" <<'PY' || fail "STATEMENTS differ from the SQL migration"
@@ -114,8 +115,9 @@ tree = ast.parse(open(sys.argv[1], encoding="utf-8").read())
                  if isinstance(n, ast.Assign) and n.targets[0].id == "STATEMENTS"]
 sql = open(sys.argv[2], encoding="utf-8").read()
 assert "set_config('search_path', 'pg_catalog, pg_temp', true)" in statements[0]
-missing = [s.splitlines()[0] for s in statements if s not in sql]
-assert not missing, missing
+# The whole sequence, laid out as the plain SQL format writes it (sql.rs format_transaction_script).
+script = "BEGIN;\n\n" + "\n\n".join(s + ";" for s in statements) + "\n\nCOMMIT;\n"
+assert sql.endswith(script), f"{len(statements)} statements"
 PY
   heads="$("${run[@]}" heads | grep -c '(head)' || true)"
   ((heads == 1)) || fail "expected one head, got $heads"
