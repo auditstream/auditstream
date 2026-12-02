@@ -4,7 +4,7 @@
 
 `auditstream init` introspects your PostgreSQL database, validates the selected tables and excluded columns, and writes an idempotent capture migration.
 It writes migration files and updates `auditstream.toml` only.
-Apply the generated files using your project's own migration tool: Prisma Migrate for the `prisma` format, Drizzle's migrator for the `drizzle` format, and `psql` (ideally `psql -1 -v ON_ERROR_STOP=1 -f <file>`) for the `sql` format.
+Apply the generated files using your project's own migration tool: Prisma Migrate for the `prisma` format, Drizzle's migrator for the `drizzle` format, `psql` (ideally `psql -1 -v ON_ERROR_STOP=1 -f <file>`) for the `sql` format, and `alembic upgrade head` (or `flask db upgrade` with Flask-Migrate) for the `alembic` format.
 
 ## Synopsis
 
@@ -16,7 +16,7 @@ auditstream [GLOBAL OPTIONS] init [OPTIONS]
 
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |
-| `--migrations` | `prisma`, `drizzle`, or `sql` | `migrations.format` in config, or autodetected from workspace | Target migration format |
+| `--migrations` | `prisma`, `drizzle`, `sql`, or `alembic` | `migrations.format` in config, or autodetected from workspace | Target migration format |
 | `--table` | `<[schema.]table>` | `capture.tables` in config | Table to audit (repeatable; unqualified names default to `public`) |
 | `--exclude` | `<schema.table.column>` | `capture.exclude` in config | Column omitted from `before` and `after` images (repeatable) |
 | `--app-role` | PostgreSQL role name | none | Application role that may read the history and call `log_event()` (repeatable). It is added to `capture.app_roles` and written to `auditstream.toml`; it never removes a configured role, because the migration revokes the privileges of unlisted ones |
@@ -46,11 +46,36 @@ If both Prisma and Drizzle markers exist, or if no layout is detected, `init` ex
 | `drizzle` (0.45) | `drizzle` | `<out>/<NNNN>_auditstream.sql` plus updated `<out>/meta/_journal.json` |
 | `drizzle` (1.x) | `drizzle` | `<out>/<YYYYMMDDHHMMSS>_auditstream/migration.sql` (no journal file) |
 | `sql` | `migrations` | `<out>/<YYYYMMDDHHMMSS>_auditstream.sql` wrapped in `BEGIN; ... COMMIT;` |
+| `alembic` | The versions directory named by `alembic.ini` (below) | `<out>/<YYYYMMDDHHMMSS>_auditstream.py`, an Alembic revision |
 
 Drizzle layout detection checks for `<out>/meta/_journal.json`.
 When that file exists, `init` writes the 0.45 numbered format and appends one journal entry.
 Otherwise it writes the Drizzle 1.x folder format.
 All Drizzle files separate statements with `--> statement-breakpoint` comments.
+
+## Alembic
+
+Without `--out` or `migrations.dir`, `init` reads `alembic.ini` in the working directory, then `migrations/alembic.ini` (where Flask-Migrate keeps it), statically: no Python runs.
+The versions directory is the single entry of `[alembic] version_locations` when it is set, otherwise `<script_location>/versions`, with `%(here)s` replaced by the directory of the ini file.
+Without `script_location` (Flask-Migrate's ini has none), the script location is the ini's directory.
+Several `version_locations` entries, a `package:resource` location, or a missing `alembic.ini` exit with code `2` and ask for `--out`.
+With `recursive_version_locations = true`, revisions in subdirectories are read too.
+Alembic settings in `pyproject.toml` are not read: pass `--out`.
+
+The revision's `down_revision` is the single head of the versions directory (`None` when it holds no revision).
+With several heads, `init` exits with code `2` and names them: run `alembic merge` first.
+A revision file it cannot read also exits with code `2` and names the file.
+
+The revision embeds the same statements as the other formats, `search_path` pin and check first, and runs them one by one in the transaction Alembic opens around `upgrade()`.
+Apply it with `alembic upgrade head`, or `flask db upgrade` with Flask-Migrate.
+The revision is forward-only: `downgrade()` raises, and so does an offline `alembic upgrade --sql` (use `--migrations sql` for a SQL script).
+`--dry-run` prints the Python source of the revision.
+
+Alembic's own queries are not pinned.
+The pin covers the statements of the Auditstream revision only: Alembic reads and updates the `alembic_version` table before and after them in the same session, and autogenerate inspects the catalog, under the connection's own `search_path`.
+When the database's owner, or anyone who can change its or the role's settings, is not trusted, run the migrations on a direct connection with `PGOPTIONS='-c search_path=pg_catalog,pg_temp'` (libpq reads it for both `alembic upgrade head` and `flask db upgrade`).
+With that pin, Alembic's default `env.py` fails with `permission denied to create "pg_catalog.alembic_version"`, because the version table name is unqualified: set `version_table_schema` (for example `"public"`) in `context.configure(...)` in `env.py`, or pass `Migrate(app, db, version_table_schema="public")` with Flask-Migrate.
+Every other revision then has to schema-qualify the names it uses.
 
 ## Migration lock waits
 
@@ -125,7 +150,7 @@ Comments, formatting, `schema`, and `[export]` remain untouched.
 
 - **stdout:** Prints each written migration path (one per line), or the rendered SQL under `--dry-run`.
 - **stderr:** Prints diagnostics, available table lists, and `up to date` notices.
-- **Exit codes:** `0` on success, `2` on invalid flags/config or unknown tables/columns, `3` on database errors, `4` on filesystem errors. See [Exit codes](../exit-codes.md).
+- **Exit codes:** `0` on success, `2` on invalid flags/config, unknown tables/columns, or an Alembic layout `init` cannot chain to, `3` on database errors, `4` on filesystem errors. See [Exit codes](../exit-codes.md).
 
 ## Examples
 

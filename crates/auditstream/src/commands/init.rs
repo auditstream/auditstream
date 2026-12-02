@@ -1,7 +1,7 @@
 //! `auditstream init` command implementation.
 //!
 //! Introspects PostgreSQL via `auditstream-pg`, validates the chosen tables and excluded columns,
-//! writes or previews migrations for Prisma, Drizzle, or plain SQL, and creates or updates
+//! writes or previews migrations for Prisma, Drizzle, plain SQL, or Alembic, and creates or updates
 //! `auditstream.toml` using `toml_edit` without touching comments, other keys, or secrets.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +13,8 @@ use anyhow::anyhow;
 use auditstream_pg::ddl::DdlOptions;
 use auditstream_pg::introspect::{self, IntrospectError, IntrospectOptions, TableInfo, TableKind};
 use auditstream_pg::migrations::{
-    self, MigrationFormat as PgMigrationFormat, MigrationOptions, PreviewOutcome, WriteOutcome,
+    self, AlembicConfig, MigrationError, MigrationFormat as PgMigrationFormat, MigrationOptions,
+    PreviewOutcome, WriteOutcome,
 };
 use auditstream_pg::triggers::TableTriggerSpec;
 use clap::Args as ClapArgs;
@@ -38,6 +39,9 @@ const PRISMA_CONFIG_FILES: [&str; 6] = [
     "prisma.config.mts",
     "prisma.config.cts",
 ];
+
+/// Where Alembic projects keep `alembic.ini`: the project root, or `migrations/` (Flask-Migrate).
+const ALEMBIC_INI_FILES: [&str; 2] = ["alembic.ini", "migrations/alembic.ini"];
 
 const DRIZZLE_CONFIG_FILES: [&str; 7] = [
     "drizzle.config.ts",
@@ -64,7 +68,7 @@ pub(crate) struct Args {
     #[arg(long, value_name = "ROLE")]
     pub(crate) app_role: Vec<String>,
 
-    /// Migration format to generate (`prisma`, `drizzle`, or `sql`).
+    /// Migration format to generate (`prisma`, `drizzle`, `sql`, or `alembic`).
     #[arg(long, value_enum)]
     pub(crate) migrations: Option<MigrationFormat>,
 
@@ -166,8 +170,12 @@ fn validate_selection_and_build_specs(
     })
 }
 
-fn emit_dry_run_preview(migration_opts: &MigrationOptions, config: &Config) -> anyhow::Result<()> {
-    match migrations::preview(migration_opts).exit_code(Exit::Io)? {
+fn emit_dry_run_preview(
+    migration_opts: &MigrationOptions,
+    format: MigrationFormat,
+    config: &Config,
+) -> anyhow::Result<()> {
+    match migrations::preview(migration_opts).map_err(|err| migration_error(format, err))? {
         PreviewOutcome::Sql { sql, .. } => {
             let mut out = io::stdout().lock();
             if sql.ends_with('\n') {
@@ -202,7 +210,7 @@ fn write_migrations_and_config(
     // Validate the config target (rejecting symlinks/non-regular files) before writing migrations.
     let _ = read_existing_config_doc(&config.file_path)?;
 
-    match migrations::write(migration_opts).exit_code(Exit::Io)? {
+    match migrations::write(migration_opts).map_err(|err| migration_error(format, err))? {
         WriteOutcome::UpToDate { existing } => {
             logging::emit_note(
                 config.log_format,
@@ -315,6 +323,9 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
         None => (detect_migration_format(Path::new("."))?, true),
     };
 
+    let (out_dir, alembic_recursive) =
+        resolve_out_dir(format, config.migrations.dir.as_deref(), Path::new("."))?;
+
     let pool = connect_database(db_url).await?;
     if autodetected {
         logging::emit_note(
@@ -349,11 +360,6 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
     let selection =
         validate_selection_and_build_specs(&parsed_tables, &parsed_excludes, &introspected)?;
 
-    let out_dir = config
-        .migrations
-        .dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(default_out_dir(format)));
     let pg_format = to_pg_format(format);
     let mut ddl = DdlOptions::new(config.schema.clone(), config.capture.app_roles.clone())
         .with_reader_roles(config.capture.reader_roles.clone());
@@ -366,21 +372,68 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
         OffsetDateTime::now_utc(),
         ddl,
         selection.trigger_specs.clone(),
-    );
+    )
+    .with_alembic_recursive_versions(alembic_recursive);
 
     if args.dry_run {
-        return emit_dry_run_preview(&migration_opts, config);
+        return emit_dry_run_preview(&migration_opts, format, config);
     }
 
     write_migrations_and_config(&migration_opts, &selection, format, &out_dir, config)
 }
 
-const fn default_out_dir(format: MigrationFormat) -> &'static str {
-    match format {
+/// Resolves the output directory (`--out` or `migrations.dir` first) and, for Alembic, whether
+/// revisions are read recursively. Alembic's versions directory comes from `alembic.ini`.
+fn resolve_out_dir(
+    format: MigrationFormat,
+    configured: Option<&Path>,
+    cwd: &Path,
+) -> anyhow::Result<(PathBuf, bool)> {
+    let default = match format {
         MigrationFormat::Prisma => "prisma/migrations",
         MigrationFormat::Drizzle => "drizzle",
         MigrationFormat::Sql => "migrations",
-    }
+        MigrationFormat::Alembic => {
+            let ini = find_alembic_ini(cwd);
+            if let Some(dir) = configured {
+                // Only the recursive flag is read; a layout `--out` replaces is not an error.
+                let ini = ini.and_then(|path| AlembicConfig::read(&path).ok());
+                return Ok((dir.to_path_buf(), ini.is_some_and(|c| c.recursive)));
+            }
+            let Some(ini) = ini else {
+                return Err(anyhow!(
+                    "no alembic.ini in the working directory or in migrations/: pass --out <versions directory>"
+                ))
+                .exit_code(Exit::Usage);
+            };
+            let ini = AlembicConfig::read(&ini).map_err(|err| migration_error(format, err))?;
+            let dir = ini
+                .versions_dir()
+                .map_err(|err| migration_error(format, err))?;
+            return Ok((dir, ini.recursive));
+        }
+    };
+    Ok((
+        configured.map_or_else(|| PathBuf::from(default), Path::to_path_buf),
+        false,
+    ))
+}
+
+fn find_alembic_ini(cwd: &Path) -> Option<PathBuf> {
+    ALEMBIC_INI_FILES
+        .iter()
+        .map(|name| cwd.join(name))
+        .find(|path| path.is_file())
+}
+
+/// Tags a migration writer error: an Alembic layout the writer cannot chain to (several heads, a
+/// revision it cannot read, several version locations) is a usage error, like the other layouts.
+fn migration_error(format: MigrationFormat, err: MigrationError) -> anyhow::Error {
+    let code = match (&err, format) {
+        (MigrationError::InvalidMetadata(_), MigrationFormat::Alembic) => Exit::Usage,
+        _ => Exit::Io,
+    };
+    crate::exit::tag_error(err.into(), code)
 }
 
 const fn format_name(format: MigrationFormat) -> &'static str {
@@ -388,6 +441,7 @@ const fn format_name(format: MigrationFormat) -> &'static str {
         MigrationFormat::Prisma => "prisma",
         MigrationFormat::Drizzle => "drizzle",
         MigrationFormat::Sql => "sql",
+        MigrationFormat::Alembic => "alembic",
     }
 }
 
@@ -396,6 +450,7 @@ const fn to_pg_format(format: MigrationFormat) -> PgMigrationFormat {
         MigrationFormat::Prisma => PgMigrationFormat::Prisma,
         MigrationFormat::Drizzle => PgMigrationFormat::Drizzle,
         MigrationFormat::Sql => PgMigrationFormat::Sql,
+        MigrationFormat::Alembic => PgMigrationFormat::Alembic,
     }
 }
 

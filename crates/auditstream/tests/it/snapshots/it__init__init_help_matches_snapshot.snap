@@ -39,12 +39,13 @@ Options:
           [env: AUDITSTREAM_SCHEMA=]
 
       --migrations <MIGRATIONS>
-          Migration format to generate (`prisma`, `drizzle`, or `sql`)
+          Migration format to generate (`prisma`, `drizzle`, `sql`, or `alembic`)
 
           Possible values:
           - prisma:  Prisma SQL migration directory
           - drizzle: Drizzle SQL migration directory
           - sql:     Plain SQL migration files
+          - alembic: Alembic revision (also for Flask-Migrate)
 
   -v, --verbose...
           Increase log verbosity (`-v` info, `-vv` debug)

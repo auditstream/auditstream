@@ -33,6 +33,8 @@ pub(crate) enum MigrationFormat {
     Drizzle,
     /// Plain SQL migration files.
     Sql,
+    /// Alembic revision (also for Flask-Migrate).
+    Alembic,
 }
 
 /// Wrapper around a database URL that masks embedded passwords in `Debug` and `Display`.
