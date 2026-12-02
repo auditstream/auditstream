@@ -31,6 +31,7 @@ npm deprecate auditstream@<affected version> "Affected by <GHSA IDs>. Install <f
 - The three packages are a Changesets `fixed` group and always share one version.
 - Publishing uses npm trusted publishing over OIDC from a protected GitHub environment, with provenance. Classic npm tokens were revoked in December 2025, and no long-lived token is stored.
 - Trusted publishing cannot create a package. Each new name is published once by hand, or staged with `npm stage publish` (npm 11.15 or newer); the trusted publisher is configured after that.
+- When an advisory of an adapter is published, deprecate every affected version on npm with a message that names the advisory and the first patched version, as for the engine above: `npm deprecate @auditstream/<package>@<version> "Affected by <GHSA ID>, fixed in <version>. Install the latest release: npm install @auditstream/<package>@latest"`.
 - Before merging the version pull request, run the [gauntlet of auditstream-lab](https://github.com/auditstream/auditstream-lab#pre-release-gauntlet) with the packed packages (`AUDITSTREAM_JS_TGZ_DIR=<dir> ./gauntlet.sh`) and attach its `release-verification-report.md` to the pull request. After publishing, run `gauntlet.yml` with `-f js_version=<version>`.
 
 ## Version policy
