@@ -3,6 +3,13 @@
 All notable changes to Auditstream are documented in this file.
 
 
+## [0.2.6] - 2026-12-02
+
+### Performance
+- **(pg)** find the history of a row through a B-tree on a hash of its table and key ([#300](https://github.com/auditstream/auditstream/pull/300))
+
+
+
 ## [0.2.5] - 2026-12-01
 
 ### Bug Fixes
