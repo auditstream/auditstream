@@ -105,6 +105,7 @@ fn migration_sql(format: MigrationFormat, text: String) -> String {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn autocommit_migrations_fail_before_ddl_even_with_configured_lock_timeout() {
     let _lock = TestDb::cluster_lock().await.expect("cluster lock");
     let db = TestDb::new().await.expect("create TestDb");
@@ -134,6 +135,20 @@ async fn autocommit_migrations_fail_before_ddl_even_with_configured_lock_timeout
     } = migrations::preview(&prisma_options).expect("preview prisma")
     else {
         panic!("expected new prisma migration");
+    };
+    let alembic_options = MigrationOptions::new(
+        MigrationFormat::Alembic,
+        dir.path(),
+        fixed_time(),
+        DdlOptions::default(),
+        vec![],
+    );
+    let PreviewOutcome::Sql {
+        sql: alembic_revision,
+        ..
+    } = migrations::preview(&alembic_options).expect("preview alembic")
+    else {
+        panic!("expected new alembic revision");
     };
 
     // An autocommit runner loses the pinned search_path after the first statement; the second
@@ -204,6 +219,28 @@ async fn autocommit_migrations_fail_before_ddl_even_with_configured_lock_timeout
         "{prisma_err}"
     );
 
+    // An Alembic `env.py` that autocommits (`isolation_level="AUTOCOMMIT"`), run under
+    // `PGOPTIONS='-c search_path=pg_catalog,pg_temp'` as init.md advises: the pin check passes,
+    // and the transaction guard rejects every statement that would change anything.
+    let mut outcomes = Vec::new();
+    for statement in alembic::statement_sql(&alembic_revision) {
+        outcomes.push(
+            configured
+                .execute(AssertSqlSafe(statement))
+                .await
+                .map(|_| ()),
+        );
+    }
+    assert!(outcomes[0].is_ok() && outcomes[1].is_ok(), "{outcomes:?}");
+    let alembic_err = outcomes
+        .iter()
+        .find_map(|o| o.as_ref().err())
+        .expect("the transaction guard must reject autocommit Alembic statements");
+    assert!(
+        alembic_err.to_string().contains("single transaction"),
+        "{alembic_err}"
+    );
+
     let schema_exists: bool =
         sqlx::query_scalar("SELECT to_regnamespace('auditstream') IS NOT NULL")
             .fetch_one(&mut configured)
@@ -214,12 +251,13 @@ async fn autocommit_migrations_fail_before_ddl_even_with_configured_lock_timeout
         "rejected autocommit migrations must leave the schema untouched"
     );
 
-    apply_drizzle_chunks(&mut configured, &drizzle_sql).await;
+    apply_alembic_revision(&mut configured, &alembic_revision).await;
     let installed: bool = sqlx::query_scalar("SELECT to_regnamespace('auditstream') IS NOT NULL")
         .fetch_one(&mut configured)
         .await
         .expect("check schema after transactional run");
     assert!(installed);
+    apply_drizzle_chunks(&mut configured, &drizzle_sql).await;
 }
 
 #[tokio::test]
@@ -731,19 +769,34 @@ async fn assert_loose_runner_stays_pinned(trigger: &str) {
                           CREATE TABLE public.line_item (id int PRIMARY KEY, invoice_id int, qty int);";
     let _lock = TestDb::cluster_lock().await.expect("cluster lock");
     let dir = ScratchDir::new("unended_sessions");
-    let options = MigrationOptions::new(
-        MigrationFormat::Prisma,
-        dir.path(),
-        fixed_time(),
-        DdlOptions::default(),
-        fixture_tables(),
-    );
-    let PreviewOutcome::Sql { sql, .. } = migrations::preview(&options).expect("preview") else {
-        panic!("expected a new migration");
+    let preview = |format| {
+        let options = MigrationOptions::new(
+            format,
+            dir.path(),
+            fixed_time(),
+            DdlOptions::default(),
+            fixture_tables(),
+        );
+        let PreviewOutcome::Sql { sql, .. } = migrations::preview(&options).expect("preview")
+        else {
+            panic!("expected a new migration");
+        };
+        sql
     };
-    let stmts: Vec<&str> = sql.split(";\n\n").collect();
+    let prisma = preview(MigrationFormat::Prisma);
+    // The statements of the Alembic revision, as an `env.py` that autocommits sends them.
+    let sequences: [(&str, Vec<String>); 2] = [
+        ("prisma", prisma.split(";\n\n").map(str::to_owned).collect()),
+        (
+            "alembic",
+            alembic::statement_sql(&preview(MigrationFormat::Alembic)),
+        ),
+    ];
 
-    {
+    let kind = trigger;
+    for (format, stmts) in sequences {
+        let trigger = format!("{kind}_{format}");
+        let trigger = trigger.as_str();
         let mut db = TestDb::new().await.expect("create TestDb");
         db.execute_batch(TABLES).await.expect("create tables");
         db.plant_search_path_hijacks()
@@ -762,7 +815,7 @@ async fn assert_loose_runner_stays_pinned(trigger: &str) {
         ))
         .await
         .expect("create role");
-        let runner_url = if trigger == "revoked_terminate" {
+        let runner_url = if kind == "revoked_terminate" {
             db.execute(
                 "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_terminate_backend(integer, bigint) FROM PUBLIC",
             )
@@ -785,9 +838,14 @@ async fn assert_loose_runner_stays_pinned(trigger: &str) {
             .expect("connect runner");
         let mut outcomes = Vec::with_capacity(stmts.len());
         for stmt in &stmts {
-            outcomes.push(runner.execute(AssertSqlSafe(*stmt)).await.map(|_| ()));
+            outcomes.push(
+                runner
+                    .execute(AssertSqlSafe(stmt.clone()))
+                    .await
+                    .map(|_| ()),
+            );
         }
-        if trigger == "database_role" {
+        if kind == "database_role" {
             let code = outcomes[1]
                 .as_ref()
                 .err()
@@ -819,7 +877,7 @@ async fn assert_loose_runner_stays_pinned(trigger: &str) {
                 ["0"],
                 "{trigger}: the migration installed something"
             );
-            return;
+            continue;
         }
         assert!(
             outcomes[1].is_ok(),
