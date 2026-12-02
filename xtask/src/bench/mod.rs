@@ -44,14 +44,14 @@ struct IndexVariant {
 }
 
 const DEFAULT_INDEX_VARIANT: IndexVariant = IndexVariant {
-    id: "record_id_hash",
-    label: "Default partial hash (ADR-0008): `USING hash (record_id) WHERE record_id IS NOT NULL`",
+    id: "record_key",
+    label: "Default B-tree on a hash of table and key (ADR-0008): `((jsonb_hash_extended(record_id, hashtext(table_name))), schema_name) WHERE record_id IS NOT NULL`",
     create_sql: Some(
-        "CREATE INDEX changes_lookup_idx ON auditstream.changes USING hash (record_id) WHERE record_id IS NOT NULL",
+        "CREATE INDEX changes_record_idx ON auditstream.changes ((pg_catalog.jsonb_hash_extended(record_id, pg_catalog.hashtext(table_name))), schema_name) WHERE record_id IS NOT NULL",
     ),
 };
 
-const INDEX_VARIANTS: [IndexVariant; 4] = [
+const INDEX_VARIANTS: [IndexVariant; 6] = [
     IndexVariant {
         id: "none",
         label: "None (no lookup index)",
@@ -71,8 +71,28 @@ const INDEX_VARIANTS: [IndexVariant; 4] = [
             "CREATE INDEX changes_lookup_idx ON auditstream.changes (table_name, occurred_at DESC)",
         ),
     },
+    IndexVariant {
+        id: "record_id_hash",
+        label: "Partial hash of releases up to 0.2: `USING hash (record_id) WHERE record_id IS NOT NULL`",
+        create_sql: Some(
+            "CREATE INDEX changes_lookup_idx ON auditstream.changes USING hash (record_id) WHERE record_id IS NOT NULL",
+        ),
+    },
+    IndexVariant {
+        id: "table_record",
+        label: "B-tree: `(table_name, record_id) WHERE record_id IS NOT NULL`",
+        create_sql: Some(
+            "CREATE INDEX changes_lookup_idx ON auditstream.changes (table_name, record_id) WHERE record_id IS NOT NULL",
+        ),
+    },
     DEFAULT_INDEX_VARIANT,
 ];
+
+/// History rows in one hot-row sample, inserted in one statement.
+const HOT_ROW_BATCH: u64 = 20_000;
+
+/// Events the hot row already has before its samples (#206).
+const HOT_ROW_PRIOR_EVENTS: u64 = 300_000;
 
 #[derive(Debug, Clone)]
 struct CliOutput {
@@ -752,6 +772,7 @@ fn run_index_variants<R: BenchRunner>(
         )?;
         let (var_bulk, _) = run_bulk_sampled(runner, db_url, cfg, BULK_INSERT_CAP)?;
         let var_bulk_us = var_bulk.median * 1000.0 / f64_from_u64(BULK_ROWS);
+        let (hot_fresh, hot_same) = run_hot_row(runner, db_url, cfg)?;
 
         index_variants.push(IndexVariantRow {
             variant: variant.id.to_owned(),
@@ -769,9 +790,45 @@ fn run_index_variants<R: BenchRunner>(
             bulk_insert_10k_cost_pct: ms_cost_pct(baselines.bulk_insert_ms, var_bulk.median),
             bulk_insert_10k_cost_us: var_bulk_us - baselines.bulk_insert_us_per_row,
             bulk_insert_10k_stats: Some(var_bulk),
+            hot_row_fresh_ms: Some(hot_fresh.median),
+            hot_row_same_key_ms: Some(hot_same.median),
         });
     }
     Ok(index_variants)
+}
+
+/// Times inserting [`HOT_ROW_BATCH`] history rows with new keys, then with the key of a row that
+/// already has [`HOT_ROW_PRIOR_EVENTS`] events. A lookup index must not slow the second: the
+/// buckets of a hash index grow an overflow chain per repeated key (#206).
+fn run_hot_row<R: BenchRunner>(
+    runner: &R,
+    db_url: &str,
+    cfg: &BenchConfig,
+) -> Result<(SampleStats, SampleStats), String> {
+    let insert = |rows: u64, key_sql: &str| {
+        format!(
+            "INSERT INTO auditstream.changes (source, schema_name, table_name, op, record_id) \
+             SELECT 'db', 'public', 'bench_hot', 'UPDATE', {key_sql} \
+               FROM generate_series(1, {rows}) g"
+        )
+    };
+    let hot_key = r#"'{"id": 0}'::jsonb"#;
+    let _ = runner.exec_sql(db_url, "TRUNCATE auditstream.changes")?;
+    let mut fresh = Vec::new();
+    for sample in 1..=u64::from(cfg.samples) {
+        let key_sql = format!("jsonb_build_object('id', {} + g)", sample * 1_000_000);
+        fresh.push(runner.exec_sql(db_url, &insert(HOT_ROW_BATCH, &key_sql))?);
+    }
+    let _ = runner.exec_sql(db_url, &insert(HOT_ROW_PRIOR_EVENTS, hot_key))?;
+    let mut same = Vec::new();
+    for _ in 0..cfg.samples {
+        same.push(runner.exec_sql(db_url, &insert(HOT_ROW_BATCH, hot_key))?);
+    }
+    let _ = runner.exec_sql(db_url, "TRUNCATE auditstream.changes")?;
+    Ok((
+        SampleStats::from_samples(fresh)?,
+        SampleStats::from_samples(same)?,
+    ))
 }
 
 struct ExportRun<'a> {
@@ -1003,7 +1060,8 @@ fn apply_index_variant<R: BenchRunner>(
 ) -> Result<(), String> {
     let mut sql = String::from(
         "TRUNCATE auditstream.changes;\n\
-         DROP INDEX IF EXISTS auditstream.changes_lookup_idx;\n",
+         DROP INDEX IF EXISTS auditstream.changes_lookup_idx;\n\
+         DROP INDEX IF EXISTS auditstream.changes_record_idx;\n",
     );
     if let Some(create_sql) = variant.create_sql {
         sql.push_str(create_sql);
@@ -1600,8 +1658,9 @@ mod tests {
     }
 
     fn assert_warmup_call_counts(calls: &[String]) {
-        assert_eq!(calls.iter().filter(|c| c.ends_with(":T1")).count(), 13);
-        assert_eq!(calls.iter().filter(|c| c.ends_with(":T2")).count(), 39);
+        // 5 core pgbench workloads and 2 per index variant: 1 warmup and 3 samples each.
+        assert_eq!(calls.iter().filter(|c| c.ends_with(":T1")).count(), 17);
+        assert_eq!(calls.iter().filter(|c| c.ends_with(":T2")).count(), 51);
         assert_eq!(
             calls
                 .iter()
@@ -1639,7 +1698,7 @@ mod tests {
         .expect("baseline run");
         assert!(cmp.is_none());
         assert_eq!(base_report.workloads.len(), 9);
-        assert_eq!(base_report.index_variants.len(), 4);
+        assert_eq!(base_report.index_variants.len(), 6);
         assert_eq!(base_report.export_workloads.len(), 2);
         assert_eq!(base_report.history_workloads.len(), 1);
 
@@ -1676,12 +1735,14 @@ mod tests {
         let committed = load_baseline_report(&committed_path).expect("load committed");
         let drift_cmp = compare_reports(&committed, &base_report, "v0.2.5.json", 10_000.0)
             .expect("drift compare");
-        assert_eq!(drift_cmp.rows.len(), 25);
+        // The variants added for #206 are new until the baseline of the next release replaces it.
+        let added = ["record_key", "table_record"];
+        assert_eq!(drift_cmp.rows.len(), 25 + 3 * added.len());
         assert!(
-            drift_cmp
-                .rows
-                .iter()
-                .all(|r| r.status != CompareStatus::New),
+            drift_cmp.rows.iter().all(|r| r.status != CompareStatus::New
+                || added
+                    .iter()
+                    .any(|v| r.metric.starts_with(&format!("index `{v}` ")))),
             "metric name drifted vs committed v0.2.5.json"
         );
 
@@ -1749,7 +1810,7 @@ mod tests {
         );
         assert_eq!(
             calls.iter().filter(|c| c.starts_with("pgbench:")).count(),
-            26 // 13 workloads * 2 samples, 0 warmup
+            34 // 17 workloads * 2 samples, 0 warmup
         );
         assert_eq!(
             calls

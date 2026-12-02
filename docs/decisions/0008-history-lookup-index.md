@@ -6,6 +6,8 @@ decision-makers: Auditstream maintainers
 
 # History table lookup index shape
 
+> **Amendment (2026-12-02, #206; originally accepted 2026-11-24):** The default lookup index is now `changes_record_idx`, a B-tree on a 64-bit hash of `record_id` seeded with the hash of `table_name`, then `schema_name`. It replaces the partial hash index `changes_lookup_idx` that Option 4 chose. See [Amendment: B-tree on a hash of table and key](#amendment-b-tree-on-a-hash-of-table-and-key); the sections before it record the decision of 2026-11-24 as it was taken.
+
 ## Context and Problem Statement
 
 `auditstream.changes` is partitioned monthly on `occurred_at` and already maintains three structural indexes from D2 (`crates/auditstream-pg/src/ddl/mod.rs`):
@@ -76,6 +78,54 @@ Adopted in `crates/auditstream-pg/src/ddl/mod.rs` (#92); `spec/history-table.md`
 * Good, because uniform hashing spreads concurrent writes across buckets rather than funneling hot-table updates onto a single B-tree leaf page.
 * Bad, because a hash index on `record_id` only accelerates equality lookups (`record_id = $1::jsonb`), not `WHERE table_name = $1` scans without a `record_id` (which rely on monthly partition pruning and `changes_occurred_at_brin_idx`) and not `@>` partial-key JSONB containment queries.
 * Bad, because `record_id` lookups across tables that happen to share identical primary-key JSONB values (e.g., `{"id": 1}`) fetch matching heap tuples before filtering on `table_name` (bounded to the pruned monthly partition).
+
+## Amendment: B-tree on a hash of table and key
+
+### Problem
+
+Option 4 had two costs that its measurements did not show (#206):
+
+* **Collisions between tables.** `record_id` values repeat across tables: `{"id": 1}` exists in every table. A lookup of one table's key fetched the events of every other table with that key, and with many of them the planner gave up the index. In #206, on PostgreSQL 19 with 320,000 events of another table under `{"id": 1}`, the lookup of `{"id": 1}` scanned the whole partition (9,388 buffers, 36 ms), against 41 buffers and 0.3 ms for a key no other table used.
+* **Hot rows.** Equal keys cannot be split across hash buckets, so every event of a frequently updated row lengthens the overflow chain of its bucket, and every insert walks that chain. After 300,000 events of one row, inserting 20,000 more for that row took 14 times as long as for new keys.
+
+### Considered options
+
+The same `cargo xtask bench` variants as above, plus:
+
+* **`table_record`**: B-tree `(table_name, record_id) WHERE record_id IS NOT NULL`, the shape #206 proposed.
+* **`record_key`**: B-tree `((pg_catalog.jsonb_hash_extended(record_id, pg_catalog.hashtext(table_name))), schema_name) WHERE record_id IS NOT NULL`.
+
+### Measurements
+
+Three runs of `cargo xtask bench --clients 4 --jobs 2` on PostgreSQL 19.0 in memory, with the hot-row case that #206 asked for. Raw output and commands: [`bench/results/lookup-index-2026-12-02`](../../bench/results/lookup-index-2026-12-02/README.md).
+
+| Variant | 10,000-row `INSERT` | 20,000 rows for a key with 300,000 events, against new keys |
+| --- | ---: | ---: |
+| `none` | 40.6–41.4 ms | ×0.82–0.83 |
+| `record_id_hash` (Option 4) | 52.2–52.4 ms | **×14.2–14.7** |
+| `table_record` | 64.1–68.0 ms | ×1.22–1.24 |
+| **`record_key`** | **52.4–53.9 ms** | **×0.86–0.88** |
+
+In single-row `UPDATE`, whichever variant runs last measures up to 17% less. `record_key` measured 28,556 and 30,762 tps with `set_config` when last, and 34,025 when first. Interleaved, `record_id_hash` and `record_key` are within 8% of each other, with neither ahead in both rounds.
+
+### Decision
+
+Chosen: **`record_key`**, created as `changes_record_idx`, because:
+
+* **Same write cost as Option 4.** Each insert compares 8-byte integers, not `jsonb`, so it costs within 4% of the hash index on 10,000-row inserts. `table_record` costs 23% to 30% more.
+* **Hot rows stay cheap.** B-tree deduplication keeps the events of one row in one posting list, so a key with 300,000 events is no slower to insert than a new one.
+* **No collisions between tables.** Seeding the hash with the table name separates equal keys of different tables. `schema_name`, the second key, separates tables of the same name in different schemas.
+
+### Consequences
+
+* Good, because a lookup of one row reads its own events only. `tests/it/record_index.rs` checks it on PostgreSQL 15 to 19: 3 events found through `Index Cond` on the hash and the schema, under 50 buffers, with 200,000 events of other tables under the same key.
+* Good, because the refresh migration replaces the index in place. It drops `changes_lookup_idx` and builds `changes_record_idx` after the trigger statements, keeping the `audited_table -> changes` lock order. Audited writes wait until it commits.
+* Bad, because PostgreSQL uses the index only when a query repeats the expression: `pg_catalog.jsonb_hash_extended(record_id, pg_catalog.hashtext(table_name)) = pg_catalog.jsonb_hash_extended($key::jsonb, pg_catalog.hashtext($table))`.
+  * `auditstream history` (`reader::lookup`) and the SDK's `audit.history()` and `audit.query()` repeat it; the [multi-tenant guide](../how-to/multi-tenant-rls.md) shows it.
+  * Hand-written SQL that filters only on `record_id`, as the hash index allowed, now scans the pruned partitions.
+  * The `table_name` and `record_id` equalities stay in every lookup to discard hash collisions.
+* Bad, because a lookup by key without a table can no longer use an index, for example of an application event's target in `audit.query({ recordId })`. It relies on the time bounds that `audit.query()` requires.
+* Neutral, because under Row-Level Security PostgreSQL still cannot push the condition below the policy barrier: `jsonb_hash_extended` and `hashtext` are not `LEAKPROOF`, just as `jsonb_eq` was not.
 
 ## More Information
 

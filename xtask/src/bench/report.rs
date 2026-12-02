@@ -79,6 +79,12 @@ pub(super) struct IndexVariantRow {
     pub(super) bulk_insert_10k_cost_us: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) bulk_insert_10k_stats: Option<SampleStats>,
+    /// Median ms to insert 20,000 history rows with new keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) hot_row_fresh_ms: Option<f64>,
+    /// Median ms to insert 20,000 history rows with the key of a row that has 300,000 events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) hot_row_same_key_ms: Option<f64>,
 }
 
 /// `auditstream export` throughput benchmark row (plain JSONL vs redacted JSONL).
@@ -278,13 +284,19 @@ fn render_index_table(out: &mut String, variants: &[IndexVariantRow]) {
     let _ = writeln!(out, "\n## Lookup Index Variants\n");
     let _ = writeln!(
         out,
-        "| Variant | UPDATE comment (tps / cost) | UPDATE `set_config` (tps / cost) | 10k INSERT (ms / cost) |"
+        "| Variant | UPDATE comment (tps / cost) | UPDATE `set_config` (tps / cost) | 10k INSERT (ms / cost) | 20k history rows: new keys / key with 300k events |"
     );
-    let _ = writeln!(out, "| --- | ---: | ---: | ---: |");
+    let _ = writeln!(out, "| --- | ---: | ---: | ---: | ---: |");
     for row in variants {
+        let hot_row = match (row.hot_row_fresh_ms, row.hot_row_same_key_ms) {
+            (Some(fresh), Some(same)) => {
+                format!("{fresh:.1} / {same:.1} ms (×{:.2})", same / fresh)
+            }
+            _ => "–".to_owned(),
+        };
         let _ = writeln!(
             out,
-            "| `{}` — {} | {:.1} tps ({:+.1}%, {:+.1} µs/row) | {:.1} tps ({:+.1}%, {:+.1} µs/row) | {:.1} ms ({:+.1}%, {:+.1} µs/row) |",
+            "| `{}` — {} | {:.1} tps ({:+.1}%, {:+.1} µs/row) | {:.1} tps ({:+.1}%, {:+.1} µs/row) | {:.1} ms ({:+.1}%, {:+.1} µs/row) | {} |",
             row.variant,
             row.label,
             row.update_comment_tps,
@@ -296,6 +308,7 @@ fn render_index_table(out: &mut String, variants: &[IndexVariantRow]) {
             row.bulk_insert_10k_ms,
             row.bulk_insert_10k_cost_pct,
             row.bulk_insert_10k_cost_us,
+            hot_row,
         );
     }
 }
@@ -430,6 +443,8 @@ pub(super) mod tests {
                 bulk_insert_10k_cost_pct: ms_cost_pct(bulk_base_millis, bulk_cap.median),
                 bulk_insert_10k_cost_us: (bulk_cap.median * 1000.0 / 10_000.0) - bulk_base_micros,
                 bulk_insert_10k_stats: Some(bulk_cap),
+                hot_row_fresh_ms: Some(60.0),
+                hot_row_same_key_ms: Some(62.0),
             }],
             export_workloads: vec![
                 export_row(
