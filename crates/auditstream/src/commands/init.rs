@@ -626,16 +626,27 @@ fn detect_migration_format(dir: &Path) -> anyhow::Result<MigrationFormat> {
             .iter()
             .any(|name| dir.join(name).is_file());
 
-    match (has_prisma, has_drizzle) {
-        (true, true) => Err(anyhow!(
-            "multiple migration layouts detected (prisma and drizzle): pass --migrations prisma|drizzle|sql or set migrations.format in auditstream.toml"
+    // Alembic comes before `migrations/`: Flask-Migrate keeps `alembic.ini` in that directory.
+    let has_alembic = find_alembic_ini(dir).is_some();
+    let detected: Vec<MigrationFormat> = [
+        (MigrationFormat::Prisma, has_prisma),
+        (MigrationFormat::Drizzle, has_drizzle),
+        (MigrationFormat::Alembic, has_alembic),
+    ]
+    .into_iter()
+    .filter_map(|(format, found)| found.then_some(format))
+    .collect();
+
+    match detected.as_slice() {
+        [format] => Ok(*format),
+        [] if dir.join("migrations").is_dir() => Ok(MigrationFormat::Sql),
+        [] => Err(anyhow!(
+            "missing migration format: pass --migrations prisma|drizzle|sql|alembic or set migrations.format in auditstream.toml"
         ))
         .exit_code(Exit::Usage),
-        (true, false) => Ok(MigrationFormat::Prisma),
-        (false, true) => Ok(MigrationFormat::Drizzle),
-        (false, false) if dir.join("migrations").is_dir() => Ok(MigrationFormat::Sql),
-        (false, false) => Err(anyhow!(
-            "missing migration format: pass --migrations prisma|drizzle|sql or set migrations.format in auditstream.toml"
+        several => Err(anyhow!(
+            "multiple migration layouts detected ({}): pass --migrations prisma|drizzle|sql|alembic or set migrations.format in auditstream.toml",
+            several.iter().map(|f| format_name(*f)).collect::<Vec<_>>().join(" and ")
         ))
         .exit_code(Exit::Usage),
     }
@@ -696,6 +707,17 @@ mod tests {
             detect_migration_format(sql_dir.path()).unwrap(),
             MigrationFormat::Sql
         );
+
+        // Flask-Migrate's `migrations/alembic.ini`, which used to mean `sql`, and `alembic init`.
+        fs::write(sql_dir.path().join("migrations/alembic.ini"), "").unwrap();
+        let alembic_dir = tempdir().unwrap();
+        fs::write(alembic_dir.path().join("alembic.ini"), "").unwrap();
+        for dir in [sql_dir.path(), alembic_dir.path()] {
+            assert_eq!(
+                detect_migration_format(dir).unwrap(),
+                MigrationFormat::Alembic
+            );
+        }
     }
 
     #[test]
@@ -706,6 +728,14 @@ mod tests {
         let err = detect_migration_format(both.path()).unwrap_err();
         assert_eq!(exit_code_for(&err), Exit::Usage);
         assert!(err.to_string().contains("multiple migration layouts"));
+
+        fs::write(both.path().join("alembic.ini"), "").unwrap();
+        let err = detect_migration_format(both.path()).unwrap_err();
+        assert_eq!(exit_code_for(&err), Exit::Usage);
+        assert!(
+            err.to_string().contains("(prisma and drizzle and alembic)"),
+            "{err}"
+        );
 
         let empty = tempdir().unwrap();
         let err = detect_migration_format(empty.path()).unwrap_err();

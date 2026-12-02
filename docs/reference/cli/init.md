@@ -34,9 +34,15 @@ When neither `--migrations` nor `migrations.format` in `auditstream.toml` is set
 
 - `prisma/` directory or `prisma.config.{ts,js,mjs,cjs,mts,cts}` -> `prisma`
 - `drizzle/` directory or `drizzle.config.{ts,js,mjs,cjs,mts,cts,json}` -> `drizzle`
-- `migrations/` directory (when neither Prisma nor Drizzle markers exist) -> `sql`
+- `alembic.ini` or `migrations/alembic.ini` (Flask-Migrate) -> `alembic`
+- `migrations/` directory (when no Prisma, Drizzle or Alembic markers exist) -> `sql`
 
-If both Prisma and Drizzle markers exist, or if no layout is detected, `init` exits with code `2` and prompts you to pass `--migrations prisma|drizzle|sql`.
+If markers of more than one of Prisma, Drizzle and Alembic exist, or if no layout is detected, `init` exits with code `2` and prompts you to pass `--migrations prisma|drizzle|sql|alembic`.
+
+**Changed (CLI contract):** a `migrations/` directory that holds `alembic.ini`, as Flask-Migrate creates it, used to be detected as `sql` and got a plain SQL file in `migrations/` that nothing applied.
+It is now detected as `alembic` and gets an Alembic revision in `migrations/versions`.
+`alembic.ini` with Prisma or Drizzle markers, which used to give `prisma` or `drizzle`, now exits with code `2` as ambiguous.
+Pass `--migrations sql` (or set `migrations.format = "sql"`) to keep the old behavior.
 
 ## Default directories and file layouts
 
