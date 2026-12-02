@@ -42,7 +42,7 @@ v0.1 captures with generated triggers that write to a partitioned `auditstream.c
 | `schema_version` | smallint | Version of this layout |
 
 - **Partitioned by month** on `occurred_at`; the primary key includes it, and a DEFAULT partition always exists. Once a row lands in DEFAULT, PostgreSQL refuses to create that month's partition until the row is moved, which takes a detach, move and re-attach under lock. So the CLI creates partitions three months ahead, and `verify` fails when DEFAULT holds rows.
-- **Indexes.** BRIN on `occurred_at`, B-tree on `(xact_id, id)` for export cursors, and a partial hash lookup index `USING hash (record_id) WHERE record_id IS NOT NULL` selected by [ADR-0008](../decisions/0008-history-lookup-index.md) (cutting bulk-insert index maintenance overhead by ~65% compared to the provisional `(table_name, record_id, occurred_at)` B-tree).
+- **Indexes.** BRIN on `occurred_at`, B-tree on `(xact_id, id)` for export cursors, and the lookup index `changes_record_idx` of [ADR-0008](../decisions/0008-history-lookup-index.md): a B-tree on a 64-bit hash of `record_id` seeded with the table name, then `schema_name`, for rows with a `record_id`. The same key in another table hashes apart, and the events of one hot row share one posting list. Lookups repeat the hash expression so PostgreSQL can use it.
 - **The export cursor is an xid8 window.** Each export reads rows where `xact_id >= cursor` and `xact_id < pg_snapshot_xmin(pg_current_snapshot())`, ordered by `xact_id` then `id`, and stores that xmin as the next cursor. A cursor on `id` lost a row in testing when an earlier transaction committed after a later one.
 - **App events** go through `auditstream.log_event(action, target, data)`, so adapters never depend on the table layout.
 

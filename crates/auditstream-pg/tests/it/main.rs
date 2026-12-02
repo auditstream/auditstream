@@ -7,6 +7,7 @@ mod migrations;
 mod owner_role;
 mod partitions;
 mod reader;
+mod record_index;
 mod reference_ddl;
 mod search_path;
 mod tls;

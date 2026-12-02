@@ -965,16 +965,6 @@ BEGIN
 END
 $$;
 
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                 WHERE n.nspname = 'auditstream' AND c.relname = 'changes_lookup_idx') THEN
-    CREATE INDEX IF NOT EXISTS changes_lookup_idx ON "auditstream".changes USING hash (record_id) WHERE record_id IS NOT NULL;
-  END IF;
-END
-$$;
-
 CREATE OR REPLACE FUNCTION "auditstream".log_event(
   action text,
   target jsonb DEFAULT NULL,
@@ -1608,6 +1598,41 @@ BEGIN
   END LOOP;
 
   IF switched_role THEN
+    SET LOCAL ROLE NONE;
+    IF prev_role <> current_user THEN
+      EXECUTE pg_catalog.format('SET LOCAL ROLE %I', prev_role);
+    END IF;
+  END IF;
+END
+$$;
+
+DO $$
+DECLARE
+  prev_role name := current_user;
+  has_new boolean;
+  has_old boolean;
+BEGIN
+  SELECT COALESCE(pg_catalog.bool_or(c.relname = 'changes_record_idx'), false),
+         COALESCE(pg_catalog.bool_or(c.relname = 'changes_lookup_idx'), false)
+    INTO has_new, has_old
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'auditstream'
+     AND c.relname IN ('changes_record_idx', 'changes_lookup_idx');
+  IF has_new AND NOT has_old THEN
+    RETURN;
+  END IF;
+  IF prev_role <> pg_catalog.current_setting('auditstream._owner_role') THEN
+    EXECUTE pg_catalog.format('SET LOCAL ROLE %I', pg_catalog.current_setting('auditstream._owner_role'));
+  END IF;
+  IF has_old THEN
+    DROP INDEX "auditstream".changes_lookup_idx;
+  END IF;
+  IF NOT has_new THEN
+    CREATE INDEX changes_record_idx ON "auditstream".changes ((pg_catalog.jsonb_hash_extended(record_id, pg_catalog.hashtext(table_name))), schema_name)
+      WHERE record_id IS NOT NULL;
+  END IF;
+  IF prev_role <> pg_catalog.current_setting('auditstream._owner_role') THEN
     SET LOCAL ROLE NONE;
     IF prev_role <> current_user THEN
       EXECUTE pg_catalog.format('SET LOCAL ROLE %I', prev_role);

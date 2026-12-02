@@ -890,6 +890,7 @@ pub(crate) struct GeneratedDdl {
     pub(crate) toast_compression: String,
     pub(crate) future_partitions: String,
     pub(crate) brin_autosummarize: String,
+    pub(crate) record_index: String,
     pub(crate) history_definition: String,
     pub(crate) owner_recheck: String,
     pub(crate) role_cleanup: String,
@@ -913,8 +914,9 @@ pub(crate) struct GeneratedDdl {
 /// output with [`crate::triggers::generate`].
 ///
 /// The statements before role cleanup enable `COMPRESSION lz4` on `before`/`after` (when the
-/// PostgreSQL server supports LZ4), create the next three monthly partitions, and ensure
-/// `autosummarize = on` on `changes_default` and current/future leaf BRIN indexes. These
+/// PostgreSQL server supports LZ4), create the next three monthly partitions, ensure
+/// `autosummarize = on` on `changes_default` and current/future leaf BRIN indexes, and create the
+/// record lookup index (`changes_record_idx`). These
 /// operations can lock `changes` until commit, so migrations run them after trigger statements to
 /// preserve `audited_table -> changes` lock ordering.
 pub fn generate(options: &DdlOptions) -> Vec<String> {
@@ -927,6 +929,7 @@ pub fn generate(options: &DdlOptions) -> Vec<String> {
     stmts.push(parts.toast_compression);
     stmts.push(parts.future_partitions);
     stmts.push(parts.brin_autosummarize);
+    stmts.push(parts.record_index);
     stmts.push(parts.history_definition);
     stmts.push(parts.owner_recheck);
     stmts.push(parts.role_cleanup);
@@ -969,9 +972,9 @@ pub(crate) fn generate_parts(options: &DdlOptions) -> GeneratedDdl {
         changes_table_sql(&schema_q),
         partitions_sql(&schema_lit, owner_lit, 0, 0),
         // Named indexes: BRIN on occurred_at with autosummarize = on (so autovacuum summarizes
-        // newly filled 128-page ranges without waiting for a table VACUUM), B-tree on (xact_id, id)
-        // for export cursor reads (PostgreSQL 15-19 has no BRIN operator class for xid8), and
-        // partial hash on record_id per ADR-0008 (`docs/decisions/0008-history-lookup-index.md`).
+        // newly filled 128-page ranges without waiting for a table VACUUM) and B-tree on
+        // (xact_id, id) for export cursor reads (PostgreSQL 15-19 has no BRIN operator class for
+        // xid8). The record lookup index comes after the triggers (`record_index_sql`).
         history_index_sql(
             &schema_q,
             &schema_lit,
@@ -984,12 +987,6 @@ pub(crate) fn generate_parts(options: &DdlOptions) -> GeneratedDdl {
             "changes_xact_id_idx",
             "(xact_id, id)",
         ),
-        history_index_sql(
-            &schema_q,
-            &schema_lit,
-            "changes_lookup_idx",
-            "USING hash (record_id) WHERE record_id IS NOT NULL",
-        ),
         log_event_sql(&schema_q),
         harden_ddl_acls_sql(&schema_lit, &app_roles, &reader_roles),
         restore_prev_role_sql(),
@@ -1000,6 +997,7 @@ pub(crate) fn generate_parts(options: &DdlOptions) -> GeneratedDdl {
         toast_compression: toast_compression_sql(&schema_lit, owner_lit),
         future_partitions: partitions_sql(&schema_lit, owner_lit, 1, 3),
         brin_autosummarize: brin_autosummarize_sql(&schema_lit, owner_lit),
+        record_index: record_index_sql(&schema_q, &schema_lit, owner_lit),
         history_definition: history_definition_sql(&schema_lit, owner_lit),
         owner_recheck: owner_role_recheck_sql(&schema_lit, migrator_roles),
         role_cleanup: role_grant_cleanup_sql("auditstream._granted_self"),
@@ -2456,6 +2454,60 @@ BEGIN
   END LOOP;
 
   IF switched_role THEN
+    SET LOCAL ROLE NONE;
+    IF prev_role <> current_user THEN
+      EXECUTE pg_catalog.format('SET LOCAL ROLE %I', prev_role);
+    END IF;
+  END IF;
+END"
+    ))
+}
+
+/// Name of the index that `auditstream history` and the adapters use to find the events of one
+/// row (ADR-0008).
+pub(crate) const RECORD_INDEX: &str = "changes_record_idx";
+
+/// First key of [`RECORD_INDEX`]: a 64-bit hash of `record_id` seeded with the hash of
+/// `table_name`. Equal keys of different tables hash apart, and the events of one row share one
+/// B-tree posting list however many there are. The second key is `schema_name`. A lookup repeats
+/// this expression with its own table and key (see `reader::lookup`) so PostgreSQL can use the
+/// index; the plain `table_name` and `record_id` conditions stay to discard hash collisions.
+pub(crate) const RECORD_KEY_SQL: &str =
+    "pg_catalog.jsonb_hash_extended(record_id, pg_catalog.hashtext(table_name))";
+
+/// Creates [`RECORD_INDEX`] and drops `changes_lookup_idx`, the hash index on `record_id` that
+/// releases up to 0.2 created, as the owner role. Building the index locks `changes` and its
+/// partitions until commit, so migrations run this after the trigger statements to keep the
+/// `audited_table -> changes` lock order. A lock-free no-op once the index exists and the old one
+/// is gone.
+fn record_index_sql(schema_q: &str, schema_lit: &str, owner_lit: &str) -> String {
+    do_block(&format!(
+        "DECLARE
+  prev_role name := current_user;
+  has_new boolean;
+  has_old boolean;
+BEGIN
+  SELECT COALESCE(pg_catalog.bool_or(c.relname = '{RECORD_INDEX}'), false),
+         COALESCE(pg_catalog.bool_or(c.relname = 'changes_lookup_idx'), false)
+    INTO has_new, has_old
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = {schema_lit}
+     AND c.relname IN ('{RECORD_INDEX}', 'changes_lookup_idx');
+  IF has_new AND NOT has_old THEN
+    RETURN;
+  END IF;
+  IF prev_role <> {owner_lit} THEN
+    EXECUTE pg_catalog.format('SET LOCAL ROLE %I', {owner_lit});
+  END IF;
+  IF has_old THEN
+    DROP INDEX {schema_q}.changes_lookup_idx;
+  END IF;
+  IF NOT has_new THEN
+    CREATE INDEX {RECORD_INDEX} ON {schema_q}.changes (({RECORD_KEY_SQL}), schema_name)
+      WHERE record_id IS NOT NULL;
+  END IF;
+  IF prev_role <> {owner_lit} THEN
     SET LOCAL ROLE NONE;
     IF prev_role <> current_user THEN
       EXECUTE pg_catalog.format('SET LOCAL ROLE %I', prev_role);

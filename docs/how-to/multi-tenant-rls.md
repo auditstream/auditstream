@@ -258,10 +258,10 @@ Look for `Merge Append` over per-partition `Index Scan using ..._tenant_feed_idx
 On tiny staging tables, PostgreSQL may still pick `Seq Scan`; test with realistic row counts (or run `SET LOCAL enable_seqscan = off;` inside the test transaction) to confirm the AST matches.
 If `Seq Scan` persists, confirm `indisvalid = true`, run `ANALYZE auditstream.changes;` as `owner_role` (or database owner/superuser), and compare PostgreSQL's deparsed `pg_get_expr(polqual, polrelid)` in `pg_catalog.pg_policy` against `pg_get_indexdef(indexrelid)` in `pg_catalog.pg_index`.
 
-### Why `record_id` lookups bypass `changes_lookup_idx` under RLS
+### Why `record_id` lookups bypass `changes_record_idx` under RLS
 
-In PostgreSQL 15–19, `jsonb_eq`, `jsonb_contains`, and `jsonb_object_field_text` all have `proleakproof = false`.
-Because RLS wraps `auditstream.changes` in a security barrier, PostgreSQL refuses to push a caller-supplied `WHERE record_id = $1::jsonb` predicate below the RLS barrier — bypassing the built-in partial hash index `changes_lookup_idx` (`USING hash (record_id) WHERE record_id IS NOT NULL`; see [ADR-0008](../decisions/0008-history-lookup-index.md)).
+In PostgreSQL 15–19, `jsonb_eq`, `jsonb_contains`, `jsonb_object_field_text`, `jsonb_hash_extended`, and `hashtext` all have `proleakproof = false`.
+Because RLS wraps `auditstream.changes` in a security barrier, PostgreSQL refuses to push a caller-supplied `WHERE record_id = $1::jsonb` predicate, or the hash key below, below the RLS barrier — bypassing the built-in lookup index `changes_record_idx` (a B-tree on `pg_catalog.jsonb_hash_extended(record_id, pg_catalog.hashtext(table_name))` and `schema_name`; see [ADR-0008](../decisions/0008-history-lookup-index.md)).
 Marking a custom wrapper function `LEAKPROOF` is unavailable on managed PostgreSQL (RDS, Neon, Supabase) because `CREATE FUNCTION ... LEAKPROOF` requires true `SUPERUSER`.
 
 Choose one of two v0.2.x workarounds depending on per-tenant history volume:
@@ -303,7 +303,7 @@ Choose one of two v0.2.x workarounds depending on per-tenant history volume:
    Prefer `audit.query()` or time-bounded SQL with constant `occurred_at` bounds whenever possible so PostgreSQL also prunes monthly partitions.
 
 2. **High per-tenant volume — fail-closed `SECURITY DEFINER` lookup wrapper owned by `owner_role`:**
-   Because the function runs as `owner_role` (and `FORCE ROW LEVEL SECURITY` is disabled), PostgreSQL can hit `changes_lookup_idx` directly while the function enforces the exact same fail-closed allowlist, `app.tenant`, and cross-tenant `UPDATE` rules.
+   Because the function runs as `owner_role` (and `FORCE ROW LEVEL SECURITY` is disabled), PostgreSQL can hit `changes_record_idx` directly, through the hash key the query repeats, while the function enforces the exact same fail-closed allowlist, `app.tenant`, and cross-tenant `UPDATE` rules.
    Setting `plan_cache_mode = force_custom_plan` prevents PL/pgSQL generic-plan caching from disabling plan-time partition pruning on call 6+:
 
    ```sql
@@ -355,6 +355,9 @@ Choose one of two v0.2.x workarounds depending on per-tenant history volume:
           AND c.schema_name = p_schema
           AND c.table_name = p_table
           AND c.record_id = p_record_id
+          -- The key of changes_record_idx, so PostgreSQL can use it.
+          AND pg_catalog.jsonb_hash_extended(c.record_id, pg_catalog.hashtext(c.table_name))
+              = pg_catalog.jsonb_hash_extended(p_record_id, pg_catalog.hashtext(p_table))
           AND c.occurred_at >= v_since
           AND c.occurred_at < v_until
           AND (
