@@ -712,6 +712,7 @@ mod tests {
         fs::write(sql_dir.path().join("migrations/alembic.ini"), "").unwrap();
         let alembic_dir = tempdir().unwrap();
         fs::write(alembic_dir.path().join("alembic.ini"), "").unwrap();
+        fs::create_dir(alembic_dir.path().join("migrations")).unwrap(); // `alembic init migrations`
         for dir in [sql_dir.path(), alembic_dir.path()] {
             assert_eq!(
                 detect_migration_format(dir).unwrap(),

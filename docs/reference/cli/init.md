@@ -41,6 +41,7 @@ If markers of more than one of Prisma, Drizzle and Alembic exist, or if no layou
 
 **Changed (CLI contract):** a `migrations/` directory that holds `alembic.ini`, as Flask-Migrate creates it, used to be detected as `sql` and got a plain SQL file in `migrations/` that nothing applied.
 It is now detected as `alembic` and gets an Alembic revision in `migrations/versions`.
+A root `alembic.ini` next to a `migrations/` directory (as `alembic init migrations` creates it), which used to give `sql` (a plain SQL file in Alembic's script directory), now gives `alembic`.
 `alembic.ini` with Prisma or Drizzle markers, which used to give `prisma` or `drizzle`, now exits with code `2` as ambiguous.
 Pass `--migrations sql` (or set `migrations.format = "sql"`) to keep the old behavior.
 
