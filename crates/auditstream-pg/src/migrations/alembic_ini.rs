@@ -1,0 +1,201 @@
+//! Reads where an Alembic project keeps its revisions from its `alembic.ini`, statically.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use super::MigrationError;
+
+/// The `[alembic]` settings of an `alembic.ini` that locate its revisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlembicConfig {
+    ini: PathBuf,
+    /// Version locations, with `%(here)s` replaced by the directory of the ini file.
+    locations: Vec<String>,
+    /// `recursive_version_locations = true`.
+    pub recursive: bool,
+}
+
+impl AlembicConfig {
+    /// Reads the `[alembic]` section of `ini`.
+    ///
+    /// The versions directory is the single `version_locations` entry when there is one, otherwise
+    /// `<script_location>/versions`. Without `script_location`, the script location is the ini's
+    /// directory, as with Flask-Migrate, whose `migrations/alembic.ini` has none.
+    /// `%(here)s` is the ini's directory as given in `ini`, so relative paths stay relative.
+    ///
+    /// # Errors
+    ///
+    /// [`MigrationError::Io`] when the file cannot be read, [`MigrationError::InvalidMetadata`]
+    /// when a value uses an interpolation other than `%(here)s` and `%%`.
+    pub fn read(ini: &Path) -> Result<Self, MigrationError> {
+        let text = fs::read_to_string(ini).map_err(|err| {
+            MigrationError::Io(std::io::Error::new(
+                err.kind(),
+                format!("{}: {err}", ini.display()),
+            ))
+        })?;
+        Self::parse(ini, &text)
+    }
+
+    fn parse(ini: &Path, text: &str) -> Result<Self, MigrationError> {
+        let here_str = ini
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| ".".to_owned(), |p| p.to_string_lossy().into_owned());
+        let section = alembic_section(text);
+        let get = |key: &str| -> Result<Option<String>, MigrationError> {
+            section
+                .get(key)
+                .map(|raw| interpolate(raw, &here_str, ini))
+                .transpose()
+                .map(|v| v.filter(|v| !v.is_empty()))
+        };
+        let recursive = get("recursive_version_locations")?
+            .is_some_and(|v| ["true", "yes", "on", "1"].contains(&v.to_lowercase().as_str()));
+        // Split on every separator Alembic's `path_separator` may name: an entry that needs one of
+        // them inside a path is reported as several locations and asks for `--out`.
+        let locations = if let Some(list) = get("version_locations")? {
+            list.split([',', ' ', '\n', ':', ';'])
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            let script = get("script_location")?.unwrap_or_else(|| here_str.clone());
+            vec![format!("{script}/versions")]
+        };
+        Ok(Self {
+            ini: ini.to_path_buf(),
+            locations,
+            recursive,
+        })
+    }
+
+    /// The single versions directory, `./` components removed.
+    ///
+    /// # Errors
+    ///
+    /// [`MigrationError::InvalidMetadata`] when there are several locations or a
+    /// `package:resource` location.
+    pub fn versions_dir(&self) -> Result<PathBuf, MigrationError> {
+        let ini = self.ini.display();
+        let location = match self.locations.as_slice() {
+            [one] => one,
+            several => {
+                return Err(MigrationError::InvalidMetadata(format!(
+                    "{ini} names several version locations ({}); pass --out <versions directory>",
+                    several.join(", ")
+                )));
+            }
+        };
+        if location.contains(':') && !Path::new(location).is_absolute() {
+            return Err(MigrationError::InvalidMetadata(format!(
+                "{ini} names the package resource `{location}`; pass --out <versions directory>"
+            )));
+        }
+        let dir: PathBuf = Path::new(location)
+            .components()
+            .filter(|c| *c != Component::CurDir)
+            .collect();
+        Ok(if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir
+        })
+    }
+}
+
+/// The keys of the `[alembic]` section, as Python's `configparser` reads them: lowercase keys,
+/// `=` or `:` delimiters, full-line `#` and `;` comments, indented continuation lines.
+fn alembic_section(text: &str) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    let mut in_section = false;
+    let mut last: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            if let Some(value) = last.as_ref().and_then(|key| values.get_mut(key)) {
+                let value: &mut String = value;
+                value.push('\n');
+                value.push_str(trimmed);
+            }
+            continue;
+        }
+        last = None;
+        if let Some(name) = trimmed.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            in_section = name == "alembic";
+        } else if in_section && let Some(at) = trimmed.find(['=', ':']) {
+            let key = trimmed[..at].trim().to_lowercase();
+            values.insert(key.clone(), trimmed[at + 1..].trim().to_owned());
+            last = Some(key);
+        }
+    }
+    values
+}
+
+fn interpolate(raw: &str, here: &str, ini: &Path) -> Result<String, MigrationError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(tail) = rest.strip_prefix("%%") {
+            out.push('%');
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("%(here)s") {
+            out.push_str(here);
+            rest = tail;
+        } else {
+            return Err(MigrationError::InvalidMetadata(format!(
+                "{}: unsupported interpolation in `{raw}`; pass --out <versions directory>",
+                ini.display()
+            )));
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::AlembicConfig;
+
+    /// `ini path | [alembic] keys (\n for a newline) | versions directory or part of the error`
+    const CASES: &str = r"
+        alembic.ini | script_location = %(here)s/alembic | alembic/versions
+        alembic.ini | script_location: db\n[x]\nscript_location = x | db/versions
+        alembic.ini | script_location = a\nversion_locations = %(here)s/v | v
+        migrations/alembic.ini | # Flask-Migrate has no script_location | migrations/versions
+        app/alembic.ini | script_location = %(here)s/db | app/db/versions
+        alembic.ini | script_location = 100%%/a | 100%/a/versions
+        alembic.ini | version_locations = a b,c | several version locations (a, b, c)
+        alembic.ini | version_locations =\n  x\n  y:z | several version locations (x, y, z)
+        alembic.ini | script_location = app:db | package resource `app:db/versions`
+        alembic.ini | script_location = %(root)s/a | unsupported interpolation";
+
+    #[test]
+    fn reads_the_versions_directory_like_alembic() {
+        for case in CASES.lines().filter(|l| !l.trim().is_empty()) {
+            let [ini, keys, expected] = [0, 1, 2].map(|i| case.split(" | ").nth(i).unwrap().trim());
+            let text = format!("[alembic]\n{}\n", keys.replace(r"\n", "\n"));
+            match AlembicConfig::parse(Path::new(ini), &text).and_then(|c| c.versions_dir()) {
+                Ok(dir) => assert_eq!(dir, Path::new(expected), "{case}"),
+                Err(err) => assert!(err.to_string().contains(expected), "{case}: {err}"),
+            }
+        }
+
+        let recursive = |text| {
+            AlembicConfig::parse(Path::new("a.ini"), text)
+                .unwrap()
+                .recursive
+        };
+        assert!(recursive("[alembic]\nrecursive_version_locations = TRUE"));
+        assert!(!recursive("[alembic]\nscript_location = alembic"));
+        assert!(!recursive("[x]\nrecursive_version_locations = yes"));
+    }
+}
