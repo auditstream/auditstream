@@ -1,5 +1,7 @@
 // Makes the npm package and the PowerShell installer that dist generates check the SHA-256 of the
 // archive they download. dist 0.34.0 only does so in the shell installer and the Homebrew formula.
+// Also adds a test block to the Homebrew formula, which dist 0.34.0 leaves out: `brew test` and
+// the CI of auditstream/homebrew-tap run it.
 //
 // Usage: node harden-installers.mjs <distrib directory> <dist-manifest.json>
 //
@@ -157,4 +159,25 @@ ps1 = replaceOnce(
 );
 writeFileSync(powershell, ps1);
 
-console.log(`${NPM_TARBALL}: ${tarballSha256}; auditstream-installer.ps1: ${embedded} platforms`);
+// No checksum covers the formula, so it changes alone.
+const formula = join(distrib, "auditstream.rb");
+writeFileSync(
+  formula,
+  replaceOnce(
+    readFileSync(formula, "utf8"),
+    "    pkgshare.install(*leftover_contents) unless leftover_contents.empty?\n  end\nend\n",
+    `    pkgshare.install(*leftover_contents) unless leftover_contents.empty?
+  end
+
+  test do
+    assert_match "auditstream #{version}", shell_output("#{bin}/auditstream --version")
+  end
+end
+`,
+    "auditstream.rb test",
+  ),
+);
+
+console.log(
+  `${NPM_TARBALL}: ${tarballSha256}; auditstream-installer.ps1: ${embedded} platforms; auditstream.rb: test block`,
+);
