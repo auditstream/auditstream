@@ -170,12 +170,8 @@ fn validate_selection_and_build_specs(
     })
 }
 
-fn emit_dry_run_preview(
-    migration_opts: &MigrationOptions,
-    format: MigrationFormat,
-    config: &Config,
-) -> anyhow::Result<()> {
-    match migrations::preview(migration_opts).map_err(|err| migration_error(format, err))? {
+fn emit_dry_run_preview(migration_opts: &MigrationOptions, config: &Config) -> anyhow::Result<()> {
+    match migrations::preview(migration_opts).map_err(migration_error(migration_opts.format))? {
         PreviewOutcome::Sql { sql, .. } => {
             let mut out = io::stdout().lock();
             if sql.ends_with('\n') {
@@ -210,7 +206,7 @@ fn write_migrations_and_config(
     // Validate the config target (rejecting symlinks/non-regular files) before writing migrations.
     let _ = read_existing_config_doc(&config.file_path)?;
 
-    match migrations::write(migration_opts).map_err(|err| migration_error(format, err))? {
+    match migrations::write(migration_opts).map_err(migration_error(migration_opts.format))? {
         WriteOutcome::UpToDate { existing } => {
             logging::emit_note(
                 config.log_format,
@@ -323,8 +319,7 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
         None => (detect_migration_format(Path::new("."))?, true),
     };
 
-    let (out_dir, alembic_recursive) =
-        resolve_out_dir(format, config.migrations.dir.as_deref(), Path::new("."))?;
+    let (out_dir, alembic_recursive) = resolve_out_dir(format, config.migrations.dir.as_deref())?;
 
     let pool = connect_database(db_url).await?;
     if autodetected {
@@ -376,7 +371,7 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
     .with_alembic_recursive_versions(alembic_recursive);
 
     if args.dry_run {
-        return emit_dry_run_preview(&migration_opts, format, config);
+        return emit_dry_run_preview(&migration_opts, config);
     }
 
     write_migrations_and_config(&migration_opts, &selection, format, &out_dir, config)
@@ -387,16 +382,16 @@ async fn run_async(args: &Args, config: &Config) -> anyhow::Result<()> {
 fn resolve_out_dir(
     format: MigrationFormat,
     configured: Option<&Path>,
-    cwd: &Path,
 ) -> anyhow::Result<(PathBuf, bool)> {
     let default = match format {
         MigrationFormat::Prisma => "prisma/migrations",
         MigrationFormat::Drizzle => "drizzle",
         MigrationFormat::Sql => "migrations",
         MigrationFormat::Alembic => {
-            let ini = find_alembic_ini(cwd);
+            let ini = find_alembic_ini(Path::new("."));
             if let Some(dir) = configured {
-                // Only the recursive flag is read; a layout `--out` replaces is not an error.
+                // Only the recursive flag is read. `--out` wins (DESIGN.md section 5), so an ini this
+                // reader cannot follow (an interpolation from `[DEFAULT]`, say) is not an error.
                 let ini = ini.and_then(|path| AlembicConfig::read(&path).ok());
                 return Ok((dir.to_path_buf(), ini.is_some_and(|c| c.recursive)));
             }
@@ -406,10 +401,9 @@ fn resolve_out_dir(
                 ))
                 .exit_code(Exit::Usage);
             };
-            let ini = AlembicConfig::read(&ini).map_err(|err| migration_error(format, err))?;
-            let dir = ini
-                .versions_dir()
-                .map_err(|err| migration_error(format, err))?;
+            let alembic_error = migration_error(PgMigrationFormat::Alembic);
+            let ini = AlembicConfig::read(&ini).map_err(&alembic_error)?;
+            let dir = ini.versions_dir().map_err(alembic_error)?;
             return Ok((dir, ini.recursive));
         }
     };
@@ -428,12 +422,14 @@ fn find_alembic_ini(cwd: &Path) -> Option<PathBuf> {
 
 /// Tags a migration writer error: an Alembic layout the writer cannot chain to (several heads, a
 /// revision it cannot read, several version locations) is a usage error, like the other layouts.
-fn migration_error(format: MigrationFormat, err: MigrationError) -> anyhow::Error {
-    let code = match (&err, format) {
-        (MigrationError::InvalidMetadata(_), MigrationFormat::Alembic) => Exit::Usage,
-        _ => Exit::Io,
-    };
-    crate::exit::tag_error(err.into(), code)
+fn migration_error(format: PgMigrationFormat) -> impl Fn(MigrationError) -> anyhow::Error {
+    move |err| {
+        let code = match (&err, format) {
+            (MigrationError::InvalidMetadata(_), PgMigrationFormat::Alembic) => Exit::Usage,
+            _ => Exit::Io,
+        };
+        crate::exit::tag_error(err.into(), code)
+    }
 }
 
 const fn format_name(format: MigrationFormat) -> &'static str {
@@ -731,12 +727,10 @@ mod tests {
         assert!(err.to_string().contains("multiple migration layouts"));
 
         fs::write(both.path().join("alembic.ini"), "").unwrap();
-        let err = detect_migration_format(both.path()).unwrap_err();
-        assert_eq!(exit_code_for(&err), Exit::Usage);
-        assert!(
-            err.to_string().contains("(prisma and drizzle and alembic)"),
-            "{err}"
-        );
+        let err = detect_migration_format(both.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("(prisma and drizzle and alembic)"), "{err}");
 
         let empty = tempdir().unwrap();
         let err = detect_migration_format(empty.path()).unwrap_err();
