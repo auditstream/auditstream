@@ -913,6 +913,7 @@ async fn assert_loose_runner_stays_pinned(trigger: &str) {
 /// keeps no membership in the owner role, and an `env.py` that autocommits each statement stops
 /// at the pin check before any change.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn alembic_revision_applies_as_a_non_superuser_migrator_and_stops_in_autocommit() {
     let _lock = TestDb::cluster_lock().await.expect("cluster lock");
     let mut db = TestDb::non_superuser().await.expect("create TestDb");
@@ -1014,6 +1015,25 @@ async fn alembic_revision_applies_as_a_non_superuser_migrator_and_stops_in_autoc
     .await
     .expect("read the capture triggers");
     assert_eq!(triggered, ["invoice", "line_item"]);
+    // The history, read as the superuser on the same database.
+    let (server, query) = db
+        .admin_url()
+        .split_once('?')
+        .map_or((db.admin_url(), None), |(s, q)| (s, Some(q)));
+    let (server, _) = server.rsplit_once('/').expect("database in the admin URL");
+    let query = query.map(|q| format!("?{q}")).unwrap_or_default();
+    let admin_url = format!("{server}/{}{query}", db.database_name());
+    let mut admin = PgConnection::connect(&admin_url)
+        .await
+        .expect("connect as admin");
+    let recorded: Vec<String> = sqlx::query_scalar(
+        "SELECT (actor->>'id') || ' ' || actor_source || ' ' || table_name FROM auditstream.changes",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .expect("read the history");
+    assert_eq!(recorded, ["usr_1 comment invoice"]);
+    admin.close().await.expect("close admin");
 }
 
 /// Prisma's schema engine sends each migration file as one script, then records the outcome
