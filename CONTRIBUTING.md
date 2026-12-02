@@ -25,7 +25,7 @@ Thank you for contributing to Auditstream. This repository follows the engineeri
 - Link the matching issue with `Closes #N` when one exists (small standalone docs or typo fixes do not require a separate issue).
 - Aim for **400 changed lines or fewer**, excluding lockfiles and generated files. Put refactors in their own pull request and stack dependent changes; see [Workflow: Pull requests](docs/handbook/workflow.md#pull-requests).
 - For larger changes, open work in progress as a draft pull request and mark it ready once `cargo xtask ci` and the issue's verification commands pass; see [Engineering standards](docs/handbook/engineering-standards.md). Docs-only pull requests run a fast path in CI and do not need a local Rust toolchain.
-- Fill in every section of the pull request template, including **Spec impact**, **How it was tested** (exact commands run for code changes, or `N/A — docs-only` for pure documentation edits) and **AI disclosure**.
+- Fill in every section of the pull request template, including **Spec impact**, **Engine contract impact**, **How it was tested** (exact commands run for code changes, or `N/A — docs-only` for pure documentation edits) and **AI disclosure**.
 
 ## AI usage policy
 

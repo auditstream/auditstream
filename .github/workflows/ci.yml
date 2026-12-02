@@ -533,10 +533,35 @@ jobs:
       - name: Run PostgreSQL-independent crate tests
         run: cargo nextest run --locked --profile ci -p auditstream-core -p auditstream-export
 
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Compare the CLI contract with the target branch
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # Not from the event, so that a new run sees an edited description.
+          TITLE="$(gh api "$PR" --jq .title)" BODY="$(gh api "$PR" --jq '.body // ""')"
+          export TITLE BODY
+          node .github/scripts/check-contract.mjs HEAD^1
+
   ci-ok:
     if: always()
     needs:
       - changes
+      - contract
       - fmt
       - clippy
       - build-tests

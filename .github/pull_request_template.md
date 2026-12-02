@@ -15,6 +15,13 @@ Closes #
 
 Spec version: N/A
 
+## Engine contract impact
+
+<!-- The CLI flags and exit codes, auditstream.toml, the history table, the SQL functions and the export record. Breaking needs "!" in the title and the breaking-change label. -->
+- [ ] none
+- [ ] additive
+- [ ] breaking
+
 ## How it was tested
 
 <!-- Paste the exact verification commands you ran and their output. Show new tests failing without the change. -->
