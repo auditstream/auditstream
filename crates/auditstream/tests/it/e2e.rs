@@ -15,7 +15,10 @@ use predicates::prelude::*;
 use serde_json::Value;
 use tempfile::tempdir;
 
-use crate::support::{apply_generated_migration, auditstream_cmd, auditstream_std_cmd};
+use crate::support::{
+    alembic_init_layout, apply_generated_migration, auditstream_cmd, auditstream_std_cmd,
+    generated_migration,
+};
 
 const FIXTURE_SCHEMA_SQL: &str = include_str!("e2e/fixture_schema.sql");
 
@@ -191,6 +194,126 @@ async fn init_apply_and_verify_succeeds_for_prisma_drizzle_and_sql() {
             .stdout(predicate::str::contains("public.invoice"))
             .stdout(predicate::str::contains("public.line_item"))
             .stderr(predicate::str::is_empty());
+    }
+}
+
+/// Base64url-unpadded `{"type":"user","id":"usr_42"}`, the `minimal-user` encode case.
+const MINIMAL_USER_SQL: &str = "/*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/";
+
+/// The first revision of an application, as `alembic revision` writes it.
+const REVISION_0001: &str = "\"\"\"invoice and line_item\n\nRevision ID: 0001\nRevises:\n\"\"\"\n\
+    from typing import Sequence, Union\n\n\
+    revision: str = '0001'\n\
+    down_revision: Union[str, Sequence[str], None] = None\n\
+    branch_labels: Union[str, Sequence[str], None] = None\n\
+    depends_on: Union[str, Sequence[str], None] = None\n";
+
+/// `auditstream init --migrations alembic` in the project of `alembic init` (found from
+/// `alembic.ini`) and in a Flask-Migrate project (`--out migrations/versions`, which wins over an
+/// `alembic.ini` that points elsewhere): one new revision chained to `0001`, so a single head,
+/// with the pin; applied as Alembic does, it verifies clean and records a tagged insert.
+#[tokio::test]
+async fn init_chains_an_alembic_revision_in_alembic_and_flask_migrate_projects() {
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+
+    for (project, versions, out) in [
+        ("alembic init", "alembic/versions", None),
+        (
+            "Flask-Migrate",
+            "migrations/versions",
+            Some("migrations/versions"),
+        ),
+    ] {
+        let db = TestDb::new().await.expect("create TestDb");
+        db.execute_batch(FIXTURE_SCHEMA_SQL)
+            .await
+            .expect("apply fixture app schema");
+        let dir = tempdir().expect("tempdir");
+        alembic_init_layout(dir.path());
+        if out.is_some() {
+            fs::create_dir_all(dir.path().join(versions)).expect("create versions");
+            fs::write(dir.path().join("migrations/alembic.ini"), "[alembic]\n")
+                .expect("write Flask-Migrate's alembic.ini");
+        }
+        fs::write(
+            dir.path().join(versions).join("0001_init.py"),
+            REVISION_0001,
+        )
+        .expect("write revision 0001");
+
+        let mut args = vec![
+            "init",
+            "--migrations",
+            "alembic",
+            "--table",
+            "public.invoice",
+        ];
+        args.extend(["--table", "public.line_item"]);
+        args.extend(out.iter().flat_map(|o| ["--out", *o]));
+        let init = || {
+            let out = auditstream_cmd()
+                .current_dir(dir.path())
+                .env("AUDITSTREAM_DATABASE_URL", db.url())
+                .args(&args)
+                .output()
+                .expect("run auditstream init");
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{project}: {stderr}");
+            (String::from_utf8_lossy(&out.stdout).into_owned(), stderr)
+        };
+        let (stdout, _) = init();
+        let revision_file = generated_migration(dir.path(), &stdout);
+        assert!(
+            revision_file.starts_with(dir.path().join(versions)),
+            "{project}: {revision_file:?}"
+        );
+        let revisions: Vec<_> = fs::read_dir(dir.path().join(versions))
+            .expect("read versions")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(revisions.len(), 2, "{project}: {revisions:?}");
+        let revision = fs::read_to_string(&revision_file).expect("read revision");
+        assert!(
+            revision.contains("\ndown_revision = \"0001\"\n"),
+            "{project}: {revision}"
+        );
+        assert!(
+            revision.contains("set_config('search_path', 'pg_catalog, pg_temp', true)"),
+            "{project}: the revision must pin search_path"
+        );
+
+        apply_generated_migration(&db, "alembic", &revision_file).await;
+        auditstream_cmd()
+            .current_dir(dir.path())
+            .env("AUDITSTREAM_DATABASE_URL", db.url())
+            .arg("verify")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("ok: no findings"));
+        db.execute(&format!(
+            "INSERT INTO public.invoice (id, status, amount) VALUES (1, 'open', 1) {MINIMAL_USER_SQL}"
+        ))
+        .await
+        .expect("tagged insert");
+        assert_eq!(
+            db.query_strings(
+                "SELECT (actor->>'id') || ' ' || actor_source FROM auditstream.changes"
+            )
+            .await
+            .expect("read the recorded actor"),
+            ["usr_42 comment"],
+            "{project}"
+        );
+
+        let (stdout, stderr) = init();
+        assert_eq!(stdout, "", "{project}: {stderr}");
+        assert_eq!(
+            fs::read_dir(dir.path().join(versions))
+                .expect("read versions")
+                .count(),
+            2,
+            "{project}: the same selection is up to date"
+        );
     }
 }
 
