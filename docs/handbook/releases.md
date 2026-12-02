@@ -4,7 +4,7 @@ The engine releases with release-plz and dist, the adapters with Changesets, and
 
 ## Engine
 
-1. release-plz opens a release pull request with the version bump and a changelog written by git-cliff from the squashed commit titles.
+1. release-plz opens a release pull request with the version bump and a changelog written by git-cliff from the squashed commit titles. It opens one only when a change to the released crates has a type the changelog lists (`feat`, `fix`, `perf`, `refactor`, `docs` or `revert`), so tests and CI alone release nothing.
 2. Merging it makes release-plz push the tag. It uses a GitHub App token, because tags pushed with the default `GITHUB_TOKEN` do not start other workflows.
 3. The tag starts the dist workflow: GitHub Release, shell and PowerShell installers, the npm package `auditstream`, and the Homebrew formula in `auditstream/homebrew-tap`.
 4. A custom dist publish job builds a multi-architecture image from the musl binaries and pushes it to `ghcr.io/auditstream/auditstream`.
