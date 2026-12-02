@@ -17,6 +17,7 @@ This index lists the architecture decisions recorded for Auditstream, starting w
 | 0009 | [Do not ship an official React UI package or in-database partition sealing](0009-no-ui-package-or-in-db-partition-sealing.md) | accepted | 2026-11-27 |
 | 0010 | [Do not use GUC-based actor caching or statement-level `AFTER UPDATE` in `auditstream.capture()`](0010-no-guc-actor-caching-in-capture-trigger.md) | accepted (amended by 0011 once accepted) | 2026-11-27 |
 | 0011 | [Capture partition row movement as one `UPDATE` event](0011-capture-partition-row-movement-as-one-update-event.md) | proposed | 2026-11-28 |
+| 0012 | [Keep PL/pgSQL capture by default, offer native capture as an extension, and take trigger-less capture to an RFC](0012-capture-cost-native-trigger-and-trigger-less-capture.md) | proposed | 2026-12-02 |
 
 ## How to add a decision
 

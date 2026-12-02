@@ -1,0 +1,12 @@
+CREATE FUNCTION rx_empty() RETURNS trigger AS 'MODULE_PATHNAME' LANGUAGE C;
+CREATE FUNCTION rx_actor() RETURNS trigger AS 'MODULE_PATHNAME' LANGUAGE C;
+CREATE FUNCTION rx_msg() RETURNS trigger AS 'MODULE_PATHNAME' LANGUAGE C;
+CREATE FUNCTION rx_insert() RETURNS trigger AS 'MODULE_PATHNAME' LANGUAGE C;
+CREATE FUNCTION rx_insert_simple() RETURNS trigger AS 'MODULE_PATHNAME' LANGUAGE C;
+CREATE FUNCTION rx_insert_cached() RETURNS trigger AS 'MODULE_PATHNAME' LANGUAGE C;
+CREATE FUNCTION rx_capture() RETURNS trigger AS 'MODULE_PATHNAME' LANGUAGE C;
+-- rx_capture() with the leaf's parent locked first (E020).
+CREATE FUNCTION rx_capture_lp() RETURNS trigger AS 'MODULE_PATHNAME' LANGUAGE C;
+CREATE FUNCTION rx_capture_msg() RETURNS trigger AS 'MODULE_PATHNAME' LANGUAGE C;
+-- The actor the last rx_actor() call resolved, to check it: type, id, source.
+CREATE FUNCTION rx_last_actor() RETURNS text AS 'MODULE_PATHNAME' LANGUAGE C;

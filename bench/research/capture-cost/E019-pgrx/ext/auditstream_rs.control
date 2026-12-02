@@ -1,0 +1,6 @@
+comment = 'auditstream research: E009/E010 trigger functions in Rust (pgrx), for #319. Not for production.'
+default_version = '@CARGO_VERSION@'
+module_pathname = 'auditstream_rs'
+relocatable = false
+superuser = true
+trusted = false

@@ -1,0 +1,24 @@
+[package]
+name = "auditstream_rs"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["pg19"]
+pg19 = ["pgrx/pg19"]
+
+[dependencies]
+pgrx = "=0.20.1"
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+# Not a member of the repository's workspace: built on its own (Dockerfile).
+[workspace]

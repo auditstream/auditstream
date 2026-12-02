@@ -1,0 +1,4 @@
+comment = 'Research prototypes of native capture (#319); not for production'
+default_version = '1.0'
+module_pathname = '$libdir/auditstream_research'
+relocatable = false
