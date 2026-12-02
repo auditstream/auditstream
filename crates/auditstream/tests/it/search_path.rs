@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use auditstream_testkit::TestDb;
+use auditstream_testkit::{TestDb, alembic};
 use serde_json::Value;
 use tempfile::tempdir;
 
-use crate::support::{apply_generated_migration, auditstream_cmd};
+use crate::support::{
+    alembic_init_layout, apply_generated_migration, auditstream_cmd, generated_migration,
+};
 
 /// Audited tables `public.invoice` (named bare on the command line) and the partitioned
 /// `shop.orders` (named qualified), each with a same-name table in the other schema:
@@ -92,7 +94,7 @@ fn history_tables(stdout: &str) -> Vec<String> {
 async fn cli_resolves_bare_tables_in_public_and_binds_no_planted_object() {
     let _lock = TestDb::cluster_lock().await.expect("cluster lock");
 
-    for format in ["sql", "prisma", "drizzle"] {
+    for format in ["sql", "prisma", "drizzle", "alembic"] {
         let mut db = TestDb::new().await.expect("create TestDb");
         db.execute_batch(TABLES).await.expect("create tables");
         db.plant_search_path_hijacks()
@@ -102,6 +104,9 @@ async fn cli_resolves_bare_tables_in_public_and_binds_no_planted_object() {
             .await
             .expect("set the owner's database search_path");
         let dir = tempdir().expect("tempdir");
+        if format == "alembic" {
+            alembic_init_layout(dir.path());
+        }
 
         let stdout = run_ok(
             dir.path(),
@@ -117,16 +122,14 @@ async fn cli_resolves_bare_tables_in_public_and_binds_no_planted_object() {
             ],
         );
         assert_no_hits(&db, &format!("{format}: init")).await;
-        let sql_file = stdout
-            .lines()
-            .map(str::trim)
-            .map(|l| dir.path().join(l))
-            .find(|p| p.extension().is_some_and(|e| e == "sql"))
-            .expect("generated SQL path");
+        let sql_file = generated_migration(dir.path(), &stdout);
         let sql = fs::read_to_string(&sql_file).expect("read generated migration");
         let manifest = sql
             .lines()
-            .find_map(|l| l.strip_prefix("-- auditstream:manifest "))
+            .find_map(|l| {
+                l.strip_prefix("-- auditstream:manifest ")
+                    .or_else(|| l.strip_prefix("# auditstream:manifest "))
+            })
             .expect("manifest line");
         let manifest: Value = serde_json::from_str(manifest).expect("manifest JSON");
         let selected: Vec<String> = manifest["tables"]
@@ -240,9 +243,10 @@ fn psql_binary() -> Option<PathBuf> {
 
 /// `psql -f` without `-1` or `ON_ERROR_STOP`, which runs each statement on its own and ignores
 /// errors, on each generated file in a database whose owner planted objects and set a hostile
-/// `search_path`: the Prisma and Drizzle files end the session at the pin check before any
-/// change, so psql exits with status 2, and then apply with `psql -1 -v ON_ERROR_STOP=1`; the sql
-/// file opens its own transaction and applies either way. No planted object runs.
+/// `search_path`: the Prisma and Drizzle files, and the statements of the Alembic revision, end
+/// the session at the pin check before any change, so psql exits with status 2, and then apply
+/// with `psql -1 -v ON_ERROR_STOP=1`; the sql file opens its own transaction and applies either
+/// way. No planted object runs.
 #[tokio::test]
 async fn psql_without_a_transaction_stops_before_any_change() {
     let Some(psql) = psql_binary() else {
@@ -250,7 +254,7 @@ async fn psql_without_a_transaction_stops_before_any_change() {
     };
     let _lock = TestDb::cluster_lock().await.expect("cluster lock");
 
-    for format in ["prisma", "drizzle", "sql"] {
+    for format in ["prisma", "drizzle", "sql", "alembic"] {
         let mut db = TestDb::new().await.expect("create TestDb");
         db.execute_batch("CREATE TABLE public.invoice (id int PRIMARY KEY, status text NOT NULL);")
             .await
@@ -262,17 +266,23 @@ async fn psql_without_a_transaction_stops_before_any_change() {
             .await
             .expect("set the owner's database search_path");
         let dir = tempdir().expect("tempdir");
+        if format == "alembic" {
+            alembic_init_layout(dir.path());
+        }
         let stdout = run_ok(
             dir.path(),
             &db,
             &["init", "--migrations", format, "--table", "invoice"],
         );
-        let sql_file = stdout
-            .lines()
-            .map(str::trim)
-            .map(|l| dir.path().join(l))
-            .find(|p| p.extension().is_some_and(|e| e == "sql"))
-            .expect("generated SQL path");
+        let mut sql_file = generated_migration(dir.path(), &stdout);
+        if format == "alembic" {
+            // The revision's statements, one per `psql` statement: an `env.py` that autocommits
+            // sends each of them on its own.
+            let revision = fs::read_to_string(&sql_file).expect("read revision");
+            sql_file = dir.path().join("revision_statements.sql");
+            let script = alembic::statement_sql(&revision).join(";\n");
+            fs::write(&sql_file, script + ";\n").expect("write the statements");
+        }
         let audit_schema = || async {
             db.query_strings(
                 "SELECT COALESCE(pg_catalog.to_regnamespace('auditstream')::pg_catalog.text, 'none')",
