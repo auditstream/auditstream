@@ -132,7 +132,12 @@ fn json_events(raw: &[u8]) -> Vec<Value> {
 
 async fn export_file_until(db: &TestDb, dir: &Path, args: &[&str], count: usize) -> Vec<Value> {
     let deadline = Instant::now() + Duration::from_secs(15);
+    // Without a cursor each run exports the whole window again, and file output appends.
+    let fresh = !args.contains(&"--cursor-file");
     loop {
+        if fresh {
+            let _ = fs::remove_file(dir.join("events.jsonl"));
+        }
         let output = run_export(db, dir, args);
         assert!(
             output.stdout.is_empty(),
@@ -738,6 +743,9 @@ async fn server_side_database_identity_handles_endpoint_aliases_and_rejects_recr
 async fn date_only_filters_use_utc_midnight_bounds() {
     let db = export_db().await;
     seed_events(&db).await;
+    // An open transaction holds the late-day event back from the first export, as any
+    // transaction of a concurrent test can; the retries must not count that export's output.
+    let (_, holder) = db.hold_snapshot_xmin().await.expect("hold the window");
     db.execute(
         "INSERT INTO auditstream.changes (occurred_at, source, op) VALUES \
          ('2020-01-02T23:59:59Z', 'app', 'invoice.late')",
@@ -754,6 +762,8 @@ async fn date_only_filters_use_utc_midnight_bounds() {
         "--until",
         "2020-01-03",
     ];
+    run_export(&db, dir.path(), &args);
+    holder.rollback().await.expect("release the window");
     let events = export_file_until(&db, dir.path(), &args, 2).await;
     let ops: BTreeSet<_> = events
         .iter()
