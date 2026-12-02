@@ -132,7 +132,7 @@ Capture runs in the writing transaction, so its cost depends on what limits your
 
 When commits wait for the disk, the wait hides most of that. On the disk of this machine the time of a commit changes more from run to run than with capture: the medians of 12 alternating pairs are −1.4 % (`UPDATE`) and −3.5 % (`INSERT`), with single pairs from −72 % to +106 %.
 
-- **PgBouncer 1.26.1, 64 clients on 8 server connections:** 4,507,076 transactions, 0 failed, 0 with a wrong actor. Comments run 2.3 times as many transactions as `set_config`.
+- **PgBouncer 1.26.1, 64 clients on 8 server connections:** 4,507,076 transactions, 0 failed, each recorded with its transport. In the 499,749 that mix `set_config` and no actor on the same connections, 0 leaks. Comments run 2.3 times as many transactions as `set_config`.
 - **500,000 events in 3 partitions:** `export` writes 223,132 events per second as JSON Lines (185,670 with two redacted columns). A lookup by record takes 0.054 ms in the database, and `history --record-id` takes 5.4 ms (p50).
 
 ## Supported versions

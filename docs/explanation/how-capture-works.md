@@ -70,7 +70,7 @@ Run [`auditstream verify`](../reference/cli/verify.md) in CI and on a schedule t
 
 - **Single-row writes:** with the CPU as the limit (`tmpfs`, 4 clients) capture takes 73 % of the `UPDATE` throughput and 71 % of the `INSERT` throughput; 81 % of the `UPDATE` throughput with 15 columns, a 368-byte actor and 32 clients. An `UPDATE` of an excluded column only writes no event and costs 41 %. When commits wait for the disk, the disk of the machine varies more than capture costs: 12 alternating pairs have a median of −1.4 % (`UPDATE`) and −3.5 % (`INSERT`), and single pairs go from −72 % to +106 %.
 - **Many rows in one statement:** statement-level `INSERT` and `DELETE` capture 242,000 and 262,000 rows per second (+3.5 and +3.7 µs per row). `UPDATE` is captured row by row by design, because statement-level transition tables split primary-key changes into two half-events and can mispair `OLD` and `NEW` rows across partitioned-table row movement ([ADR-0010](../decisions/0010-no-guc-actor-caching-in-capture-trigger.md)): about 25,000 rows per second with a 368-byte actor in a comment and 51,000 in `set_config` (+39 and +18 µs per row).
-- **PgBouncer 1.26.1:** with 64 clients on 8 server connections, comments run 2.3 times as many transactions as `set_config`. 4,507,076 transactions, 0 failed, 0 with a wrong actor.
+- **PgBouncer 1.26.1:** with 64 clients on 8 server connections, comments run 2.3 times as many transactions as `set_config`. 4,507,076 transactions, 0 failed, each recorded with its transport; 0 leaks in the 499,749 that mix `set_config` and no actor on the same connections.
 
 ## Bulk operations, wide-row trade-offs, and partition scaling
 
