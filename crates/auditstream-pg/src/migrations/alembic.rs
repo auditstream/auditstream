@@ -562,7 +562,7 @@ mod tests {
         let pin = crate::ddl::pin_search_path_sql();
         assert!(pin.contains("set_config('search_path', 'pg_catalog, pg_temp', true)"));
         assert_eq!(escape_triple_quoted(&pin), pin);
-        assert_eq!(py_string("a\"b\nc"), "\"a\\\"b\\nc\"");
+        assert_eq!(py_string("a\"b\nc\td"), "\"a\\\"b\\nc\\td\"");
     }
 
     fn header(revision: &str, down: &[&str]) -> RevisionHeader {
@@ -764,6 +764,70 @@ mod tests {
         assert!(
             err.contains("cannot parse the value of `revision`"),
             "{err}"
+        );
+    }
+
+    /// F-047 (b): two revisions naming each other have no head; init must refuse, not chain to None.
+    #[test]
+    fn reports_a_cycle_with_no_head() {
+        let dir = Scratch::new("cycle");
+        dir.file("0001_a.py", "a", "'b'")
+            .file("0002_b.py", "b", "'a'");
+        let err = dir.head(false).expect_err("cycle");
+        assert!(err.contains("form a cycle"), "{err}");
+    }
+
+    /// F-047 (d): `revision` must be one string, not a tuple of several.
+    #[test]
+    fn rejects_a_tuple_of_several_revision_ids() {
+        let err = parse_revision("revision = ('a', 'b')\ndown_revision = None\n")
+            .expect_err("two revision ids");
+        assert!(err.contains("single string"), "{err}");
+    }
+
+    /// F-047: an `=` inside the brackets of an annotation is not the assignment's.
+    #[test]
+    fn skips_an_equals_sign_inside_an_annotation() {
+        let source = "revision: Annotated[str, \"a=b\"] = 'r'\ndown_revision = 'p'\n";
+        assert_eq!(parse_revision(source), Ok(header("r", &["p"])));
+    }
+
+    /// F-047 (c): a user revision whose id is `auditstream_<now>` in a file with another name must
+    /// make the writer pick another timestamp, or Alembic sees the id twice.
+    #[test]
+    fn avoids_a_user_revision_id_with_the_same_timestamp() {
+        use time::{Date, Month, PrimitiveDateTime, Time};
+        let now = PrimitiveDateTime::new(
+            Date::from_calendar_date(2026, Month::November, 26).expect("date"),
+            Time::from_hms(12, 0, 0).expect("time"),
+        )
+        .assume_utc();
+        let dir = Scratch::new("same_timestamp");
+        dir.file("0001_user.py", "auditstream_20261126120000", "None");
+        let options = MigrationOptions::new(
+            super::super::MigrationFormat::Alembic,
+            dir.0.clone(),
+            now,
+            crate::ddl::DdlOptions::default(),
+            vec![crate::triggers::TableTriggerSpec::new(
+                "public",
+                "invoice",
+                vec!["id".to_owned()],
+                Vec::new(),
+            )],
+        );
+        let Ok(Plan::New { path, rendered, .. }) = plan(&options) else {
+            panic!("expected a new revision");
+        };
+        assert!(
+            rendered.contains("\nrevision = \"auditstream_20261126120001\"\n"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("\ndown_revision = \"auditstream_20261126120000\"\n"));
+        assert!(
+            path.ends_with("20261126120001_auditstream.py"),
+            "{}",
+            path.display()
         );
     }
 }
