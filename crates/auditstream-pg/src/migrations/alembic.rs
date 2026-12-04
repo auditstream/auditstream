@@ -610,16 +610,25 @@ fn assignment_value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     // A longer name (`revisions`, `revision_id`) fails below: no `:` or `=` follows it directly.
     let rest = line.strip_prefix(name)?.trim_start_matches(PY_BLANK);
     let rest = if let Some(annotation) = rest.strip_prefix(':') {
+        // The `=` after the annotation: not one inside its brackets or strings, and none after a
+        // comment (a bare annotation assigns nothing).
+        let bytes = annotation.as_bytes();
         let mut depth = 0_i32;
-        let at = annotation.char_indices().find_map(|(i, c)| {
-            match c {
-                '[' | '(' => depth += 1,
-                ']' | ')' => depth -= 1,
-                '=' if depth == 0 => return Some(i),
+        let mut i = 0;
+        let at = loop {
+            match *bytes.get(i)? {
+                b'\'' | b'"' => {
+                    i = string_end(bytes, i, 0)?;
+                    continue;
+                }
+                b'#' => return None,
+                b'[' | b'(' => depth += 1,
+                b']' | b')' => depth -= 1,
+                b'=' if depth == 0 => break i,
                 _ => {}
             }
-            None
-        })?;
+            i += 1;
+        };
         &annotation[at..]
     } else {
         rest
@@ -1280,6 +1289,19 @@ mod tests {
     fn skips_an_equals_sign_inside_an_annotation() {
         let source = "revision: Annotated[str, \"a=b\"] = 'r'\ndown_revision = 'p'\n";
         assert_eq!(parse_revision(source), Ok(header("r", &["p"])));
+        // Nor one inside a string annotation, or after a bare annotation's comment; a bracket in
+        // a string does not count. Python reads `r` and `p` from each.
+        for source in [
+            "revision: \"#='evil'#\" = 'r'\ndown_revision = 'p'\n",
+            "revision = 'r'\ndown_revision = 'p'\nrevision: str  # = 'evil'\n",
+            "revision: Annotated[str, ']=('] = 'r'\ndown_revision = 'p'\n",
+        ] {
+            assert_eq!(
+                parse_revision(source),
+                Ok(header("r", &["p"])),
+                "{source:?}"
+            );
+        }
     }
 
     /// F-047 (c): a user revision whose id is `auditstream_<now>` in a file with another name must
