@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use auditstream_core::CURRENT_SCHEMA_VERSION;
@@ -331,7 +332,7 @@ const PY_BLANK: [char; 3] = [' ', '\t', '\x0c'];
 /// `None`, or a tuple or list of strings that may span lines, with an optional annotation.
 fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     // Python's tokenizer skips a UTF-8 byte order mark.
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let original = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut revision = None;
     let mut down_revision = None;
     // Whether the line holding the current statement is indented (in a block), and whether the
@@ -339,13 +340,29 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     // the body of a `def` or a `class`.
     let mut indented = false;
     let mut module_block = false;
-    for (start, kind) in statement_starts(source)? {
-        // A form feed resets the indentation column, as in Python's tokenizer.
+    // Python joins the lines of a backslash continuation into one logical line; `joined` is the
+    // source with each continuation outside strings replaced by spaces, at the same offsets.
+    let (_, continuations) = statement_starts(original)?;
+    let mut joined = String::with_capacity(original.len());
+    let mut copied = 0;
+    for continuation in continuations {
+        joined.push_str(&original[copied..continuation.start]);
+        joined.extend(std::iter::repeat_n(' ', continuation.len()));
+        copied = continuation.end;
+    }
+    joined.push_str(&original[copied..]);
+    let source = joined.as_str();
+    let (starts, _) = statement_starts(source)?;
+    for (start, kind) in starts {
         let line = &source[start..];
         let code = line.trim_start_matches(PY_BLANK);
         if kind == Start::Line {
-            indented =
-                !(code.len() == line.len() || line[..line.len() - code.len()].ends_with('\x0c'));
+            // The indentation is the physical line's (a continuation is not indentation); a form
+            // feed resets its column, as in Python's tokenizer.
+            let physical = &original[start..];
+            let first = physical.trim_start_matches(PY_BLANK);
+            indented = !(first.len() == physical.len()
+                || physical[..physical.len() - first.len()].ends_with('\x0c'));
             if !indented && !code.starts_with(['#', '\r', '\n']) && !code.is_empty() {
                 module_block = compound_keyword(code.as_bytes())
                     .is_some_and(|k| !matches!(k, b"def" | b"class" | b"async"));
@@ -389,6 +406,9 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     })
 }
 
+/// What [`statement_starts`] finds: where statements start, and the continuations.
+type Scan = (Vec<(usize, Start)>, Vec<Range<usize>>);
+
 /// Where a statement starts, in [`statement_starts`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Start {
@@ -406,10 +426,12 @@ enum Start {
 /// string), not inside brackets and not after a backslash continuation, and the text after a
 /// `;` or a `:` outside brackets. Lines end at CR, CRLF or LF. The `{...}` fields of f-strings
 /// are read as code (see [`string_end`]). Brackets that do not balance or a string that does not
-/// close are an error: Python rejects such a file, and the reader does not guess.
-fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
+/// close are an error: Python rejects such a file, and the reader does not guess. Also returns
+/// the byte ranges of the backslash continuations outside strings (`\` and its line break).
+fn statement_starts(source: &str) -> Result<Scan, String> {
     let bytes = source.as_bytes();
     let mut starts = vec![(0, Start::Line)];
+    let mut continuations = Vec::new();
     let mut depth = 0_usize;
     let mut colon = false;
     let mut compound = compound_keyword(bytes).is_some();
@@ -447,7 +469,13 @@ fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
                 starts.push((i, Start::AfterColon));
             }
             // A continuation: the next line belongs to this statement.
-            b'\\' => i += line_break_len(bytes, i).max(1),
+            b'\\' => {
+                let line_break = line_break_len(bytes, i);
+                if line_break > 0 {
+                    continuations.push(i - 1..i + line_break);
+                }
+                i += line_break.max(1);
+            }
             b'\r' | b'\n' => {
                 i += line_break_len(bytes, i - 1) - 1;
                 if depth == 0 {
@@ -460,7 +488,7 @@ fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
         }
     }
     if depth == 0 {
-        Ok(starts)
+        Ok((starts, continuations))
     } else {
         Err("a bracket is not closed at the end of the file".to_owned())
     }
@@ -859,6 +887,27 @@ mod tests {
                  Y = 1 + \\\r\n2\r\ndef f():\r\n\x0c  revision = 'no'\r\n",
                 header("r", &["p"]),
             ),
+            // A backslash continuation joins lines into one logical line.
+            (
+                "revision = 'old'\ndown_revision = 'p'\nrevision \\\n    = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'old'\ndown_revision = 'p'\nX = 1; \\\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'old'\ndown_revision = 'p'\n\\\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'old'\ndown_revision = \\\r\n  'p'\r\n",
+                header("old", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\ndef f():\n    \\\nrevision = 'no'\n",
+                header("r", &["p"]),
+            ),
             // Python skips a UTF-8 byte order mark at the start of the file.
             (
                 "\u{feff}revision = 'r'\ndown_revision = 'p'\n",
@@ -926,6 +975,10 @@ mod tests {
             (
                 "revision = 'r'\ndown_revision = 'p'\nif X: pass; down_revision = 'z'\n",
                 "`down_revision` is assigned in the body of",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = 1\n\\\nif X: revision = 'no'\n",
+                "`revision` is assigned in the body of",
             ),
             // The block form: Python runs the body at module level.
             (
