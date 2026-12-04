@@ -433,11 +433,12 @@ enum Start {
 
 /// Byte offsets where a statement may start, as Python's tokenizer sees them: lines not inside
 /// a string (triple-quoted strings span lines, and a backslash escapes a quote even in a raw
-/// string), not inside brackets and not after a backslash continuation, and the text after a
-/// `;` or a `:` outside brackets. Lines end at CR, CRLF or LF. The `{...}` fields of f-strings
-/// are read as code (see [`string_end`]). Brackets that do not balance or a string that does not
+/// string) and not inside brackets, and the text after a `;` or a `:` outside brackets. Lines
+/// end at CR, CRLF or LF. The `{...}` fields of f-strings are read as code (see [`string_end`]). Brackets that do not balance or a string that does not
 /// close are an error: Python rejects such a file, and the reader does not guess. Also returns
-/// the byte ranges of the backslash continuations outside strings (`\` and its line break).
+/// the byte ranges of the backslash continuations outside strings (`\` and its line break):
+/// [`parse_revision`] blanks them out and scans again, so the starts that count never follow
+/// one.
 fn statement_starts(source: &str) -> Result<Scan, String> {
     let bytes = source.as_bytes();
     let mut starts = vec![(0, Start::Line)];
@@ -479,13 +480,8 @@ fn statement_starts(source: &str) -> Result<Scan, String> {
                 starts.push((i, Start::AfterColon));
             }
             // A continuation: the next line belongs to this statement.
-            b'\\' => {
-                let line_break = line_break_len(bytes, i);
-                if line_break > 0 {
-                    continuations.push(i - 1..i + line_break);
-                }
-                i += line_break.max(1);
-            }
+            // (Out of a string, Python accepts a backslash only before a line break.)
+            b'\\' => continuations.push(i - 1..i + line_break_len(bytes, i)),
             b'\r' | b'\n' => {
                 i += line_break_len(bytes, i - 1) - 1;
                 if depth == 0 {
