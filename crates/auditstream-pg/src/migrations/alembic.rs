@@ -875,11 +875,6 @@ mod tests {
         // After a closed bracket or string, assignments count again.
         let later = "X = (\n1)\nY = '''\n'''\nrevision = 'r'\ndown_revision = 'p'\n";
         assert_eq!(parse_revision(later), Ok(header("r", &["p"])));
-        // Python 3.12 f-strings may reuse their quote inside (PEP 701), which this reader does
-        // not tokenize: a one-line string that seems open ends at its line end, so the next lines
-        // still count; brackets misread inside one are refused (see the test below).
-        let nested = "X = f\"{'\"'}\"\nrevision = 'r'\ndown_revision = 'p'\n";
-        assert_eq!(parse_revision(nested), Ok(header("r", &["p"])));
     }
 
     /// F-045: Python's tokenizer ends a line at CR, CRLF or LF, and a form feed resets the
@@ -1075,6 +1070,10 @@ mod tests {
             (
                 "X = f\"{d[\"(\"]}\"\nrevision = 'r2'\ndown_revision = 'p'\n",
                 header("r2", &["p"]),
+            ),
+            (
+                "X = f\"{'\"'}\"\nrevision = 'r'\ndown_revision = 'p'\n",
+                header("r", &["p"]),
             ),
             (
                 "x = 1\nrevision = 'r'\ndown_revision = 'p'\nX = f\"{x:{'('}>10}\"\nrevision = 'new'\n",
