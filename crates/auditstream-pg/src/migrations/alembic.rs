@@ -433,11 +433,8 @@ fn line_break_len(bytes: &[u8], at: usize) -> usize {
 /// When `line` assigns `name` at the top level (`name = ...` or `name: <annotation> = ...`),
 /// returns the text after the `=`.
 fn assignment_value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(name)?;
-    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
-        return None;
-    }
-    let rest = rest.trim_start_matches([' ', '\t']);
+    // A longer name (`revisions`, `revision_id`) fails below: no `:` or `=` follows it directly.
+    let rest = line.strip_prefix(name)?.trim_start_matches([' ', '\t']);
     let rest = if let Some(annotation) = rest.strip_prefix(':') {
         let mut depth = 0_i32;
         let at = annotation.char_indices().find_map(|(i, c)| {
