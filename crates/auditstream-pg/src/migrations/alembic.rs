@@ -332,11 +332,17 @@ const PY_BLANK: [char; 3] = [' ', '\t', '\x0c'];
 fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     let mut revision = None;
     let mut down_revision = None;
-    for start in statement_starts(source) {
+    // Whether the line holding the current statement is indented (in a block).
+    let mut indented = false;
+    for (start, kind) in statement_starts(source)? {
         // A form feed resets the indentation column, as in Python's tokenizer.
         let line = &source[start..];
         let code = line.trim_start_matches(PY_BLANK);
-        if !(code.len() == line.len() || line[..line.len() - code.len()].ends_with('\x0c')) {
+        if kind == Start::Line {
+            indented =
+                !(code.len() == line.len() || line[..line.len() - code.len()].ends_with('\x0c'));
+        }
+        if indented {
             continue;
         }
         let start = start + line.len() - code.len();
@@ -346,6 +352,12 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
             ("down_revision", &mut down_revision),
         ] {
             if let Some(rest) = assignment_value(line, name) {
+                if kind == Start::AfterColon {
+                    return Err(format!(
+                        "`{name}` is assigned after a `:` on the same line (a one-line `if` or \
+                         `def` body); put the assignment on a line of its own"
+                    ));
+                }
                 let value_start = start + line.len() - rest.len();
                 *slot = Some(
                     parse_value(&source[value_start..])
@@ -368,14 +380,29 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     })
 }
 
-/// Byte offsets of the lines that start a top-level statement, as Python's tokenizer sees them:
-/// not inside a string (triple-quoted strings span lines, and a backslash escapes a quote even in
-/// a raw string), not inside brackets and not after a backslash continuation. Lines end at CR,
-/// CRLF or LF.
-fn statement_starts(source: &str) -> Vec<usize> {
+/// Where a statement starts, in [`statement_starts`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// At the start of a line; indented, it is in a block.
+    Line,
+    /// After a `;` of a line with no `:` before it: at the line's level.
+    AfterSemicolon,
+    /// After a `:` (a one-line compound statement or an annotation): its level depends on what
+    /// precedes, which this reader does not follow.
+    AfterColon,
+}
+
+/// Byte offsets where a statement may start, as Python's tokenizer sees them: lines not inside
+/// a string (triple-quoted strings span lines, and a backslash escapes a quote even in a raw
+/// string), not inside brackets and not after a backslash continuation, and the text after a
+/// `;` or a `:` outside brackets. Lines end at CR, CRLF or LF. Brackets that do not balance or a
+/// triple-quoted string that does not close are an error: the reader has lost Python's view of
+/// the file (for example in an f-string that reuses its quote, PEP 701), so it does not guess.
+fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
     let bytes = source.as_bytes();
-    let mut starts = vec![0];
+    let mut starts = vec![(0, Start::Line)];
     let mut depth = 0_usize;
+    let mut colon = false;
     let mut i = 0;
     while let Some(&byte) = bytes.get(i) {
         i += 1;
@@ -386,42 +413,66 @@ fn statement_starts(source: &str) -> Vec<usize> {
                     .take_while(|b| !matches!(b, b'\r' | b'\n'))
                     .count();
             }
-            b'\'' | b'"' => i = string_end(bytes, i - 1),
+            b'\'' | b'"' => {
+                i = string_end(bytes, i - 1).ok_or("a triple-quoted string is not closed")?;
+            }
             b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b')' | b']' | b'}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or("a closing bracket has no opening one")?;
+            }
+            // Inside brackets, `;` is a syntax error and `:` a dict or slice colon.
+            b';' => {
+                let kind = if colon {
+                    Start::AfterColon
+                } else {
+                    Start::AfterSemicolon
+                };
+                starts.push((i, kind));
+            }
+            b':' if depth == 0 => {
+                colon = true;
+                starts.push((i, Start::AfterColon));
+            }
             // A continuation: the next line belongs to this statement.
             b'\\' => i += line_break_len(bytes, i).max(1),
             b'\r' | b'\n' => {
                 i += line_break_len(bytes, i - 1) - 1;
                 if depth == 0 {
-                    starts.push(i);
+                    colon = false;
+                    starts.push((i, Start::Line));
                 }
             }
             _ => {}
         }
     }
-    starts
+    if depth == 0 {
+        Ok(starts)
+    } else {
+        Err("a bracket is not closed at the end of the file".to_owned())
+    }
 }
 
 /// The offset just after the string literal whose opening quote is at `open`. An unterminated
-/// one-line string ends at its line end (Python rejects it anyway), a triple-quoted one at the
-/// end of the source.
-fn string_end(bytes: &[u8], open: usize) -> usize {
+/// one-line string ends at its line end (Python rejects it, unless it is the inner quote of an
+/// f-string, PEP 701); a triple-quoted one is `None`.
+fn string_end(bytes: &[u8], open: usize) -> Option<usize> {
     let quote = bytes[open];
     let triple = bytes[open..].starts_with(&[quote; 3]);
     let mut i = open + if triple { 3 } else { 1 };
     while let Some(&byte) = bytes.get(i) {
         match byte {
             b'\\' => i += line_break_len(bytes, i + 1).max(1),
-            b'\r' | b'\n' if !triple => return i,
+            b'\r' | b'\n' if !triple => return Some(i),
             b if b == quote && (!triple || bytes[i..].starts_with(&[quote; 3])) => {
-                return i + if triple { 3 } else { 1 };
+                return Some(i + if triple { 3 } else { 1 });
             }
             _ => {}
         }
         i += 1;
     }
-    bytes.len()
+    (!triple).then_some(bytes.len())
 }
 
 /// The length of the line break (CRLF, CR or LF) at `at`, or 0.
@@ -489,7 +540,7 @@ fn parse_value(text: &str) -> Result<Option<Vec<String>>, String> {
         (Some(vec![id]), rest)
     };
     let tail = rest.split(['\r', '\n']).next().unwrap_or_default().trim();
-    if tail.is_empty() || tail.starts_with('#') {
+    if tail.is_empty() || tail.starts_with(['#', ';']) {
         Ok(value)
     } else {
         Err(format!("unexpected `{tail}`"))
@@ -679,8 +730,9 @@ mod tests {
         // After a closed bracket or string, assignments count again.
         let later = "X = (\n1)\nY = '''\n'''\nrevision = 'r'\ndown_revision = 'p'\n";
         assert_eq!(parse_revision(later), Ok(header("r", &["p"])));
-        // Python 3.12 f-strings may reuse their quote inside (PEP 701); a one-line string that
-        // seems open ends at its line end, so the next lines still count.
+        // Python 3.12 f-strings may reuse their quote inside (PEP 701), which this reader does
+        // not tokenize: a one-line string that seems open ends at its line end, so the next lines
+        // still count; brackets misread inside one are refused (see the test below).
         let nested = "X = f\"{'\"'}\"\nrevision = 'r'\ndown_revision = 'p'\n";
         assert_eq!(parse_revision(nested), Ok(header("r", &["p"])));
     }
@@ -726,6 +778,63 @@ mod tests {
             ),
         ] {
             assert_eq!(parse_revision(source), Ok(expected), "{source:?}");
+        }
+    }
+
+    /// After a `;`, a statement is at the level of its line; after a `:` on the same line, or
+    /// once brackets or a triple-quoted string no longer balance (an f-string that reuses its
+    /// quote, PEP 701), the reader cannot tell what Alembic reads, so it refuses the file instead
+    /// of returning an older id. Python reads every source here (3.12 and later).
+    #[test]
+    fn reads_statements_after_a_semicolon_and_refuses_what_it_cannot_follow() {
+        for (source, expected) in [
+            (
+                "revision = '0002'\ndown_revision = '0001'\nX = 1; revision = '0003'\n",
+                header("0003", &["0001"]),
+            ),
+            (
+                "revision = 'r'; down_revision = 'p'  # c\n",
+                header("r", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\ndef f():\n    x = 1; revision = 'no'\n",
+                header("r", &["p"]),
+            ),
+            (
+                "revision: str = 'r0'\ndown_revision = 'p'\nX = {'a': 1}; revision = 'r'\nY = lambda: 0\n",
+                header("r", &["p"]),
+            ),
+        ] {
+            assert_eq!(parse_revision(source), Ok(expected), "{source:?}");
+        }
+        for (source, why) in [
+            (
+                "revision = '0002'\ndown_revision = '0001'\nif True: revision = '0003'\n",
+                "`revision` is assigned after a `:`",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nif X: pass; down_revision = 'z'\n",
+                "`down_revision` is assigned after a `:`",
+            ),
+            (
+                "X = f\"{d[\"(\"]}\"\nrevision = 'r2'\ndown_revision = 'p'\n",
+                "not closed at the end",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"{d[\"(\"]}\"\nrevision = 'r2'\n",
+                "not closed at the end",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"{d[\")\"]}\"\n",
+                "no opening one",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = '''open\n",
+                "triple-quoted string is not closed",
+            ),
+        ] {
+            let err = parse_revision(source).expect_err(source);
+            assert!(err.contains(why), "{source:?}: {err}");
         }
     }
 
