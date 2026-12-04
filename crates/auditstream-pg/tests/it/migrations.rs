@@ -2085,6 +2085,37 @@ fn snapshot_alembic_revision_chained_to_the_existing_head() {
     assert!(second.contains("down_revision = \"auditstream_20261124123000\"\n"));
 }
 
+/// F-074: what follows the header of the current head (a string that spans lines, a call over
+/// several lines) does not change the parent the generated revision chains to.
+#[test]
+fn alembic_chains_to_the_real_head_past_strings_and_brackets() {
+    let dir = ScratchDir::new("alembic_real_head");
+    fs::write(
+        dir.path().join("0001_a.py"),
+        "revision = \"a\"\ndown_revision = None\n",
+    )
+    .expect("seed revision a");
+    fs::write(
+        dir.path().join("0002_b.py"),
+        "revision = \"b\"\ndown_revision = \"a\"\nNOTE = \"\"\"\nrevision = \"c\"\n\"\"\"\n\
+         X = dict(\ndown_revision=\"a\",\n)\n",
+    )
+    .expect("seed revision b");
+    let options = MigrationOptions::new(
+        MigrationFormat::Alembic,
+        dir.path(),
+        fixed_time(),
+        DdlOptions::new(DEFAULT_SCHEMA, vec!["app_user".to_owned()]),
+        fixture_tables(),
+    );
+    let WriteOutcome::Written { files, .. } = migrations::write(&options).expect("write alembic")
+    else {
+        panic!("expected Written");
+    };
+    let revision = fs::read_to_string(&files[0]).expect("read revision");
+    assert!(revision.contains("\ndown_revision = \"b\"\n"), "{revision}");
+}
+
 #[test]
 fn rerunning_same_selection_is_up_to_date_and_changed_selection_adds_and_drops_without_editing_old_files()
  {

@@ -329,16 +329,9 @@ struct RevisionHeader {
 fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     let mut revision = None;
     let mut down_revision = None;
-    let mut in_string: Option<&str> = None;
-    let mut offset = 0;
-    for line in source.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
-        let continues_a_string = in_string.is_some();
-        in_string = scan_line(line, in_string);
-        if continues_a_string {
-            continue;
-        }
+    for start in statement_starts(source) {
+        let line = &source[start..];
+        let line = &line[..line.find('\n').unwrap_or(line.len())];
         for (name, slot) in [
             ("revision", &mut revision),
             ("down_revision", &mut down_revision),
@@ -366,46 +359,49 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     })
 }
 
-/// Follows Python's tokenizer over `line`, which starts inside the triple-quoted string closed by
-/// `open` if any, and returns the string the next line starts in. Comments and one-line strings
-/// are skipped, so quotes inside them (a JSON manifest, a `#` note) open nothing.
-fn scan_line(line: &str, mut open: Option<&'static str>) -> Option<&'static str> {
-    let mut rest = line;
-    loop {
-        if let Some(delimiter) = open {
-            let end = find_unescaped(rest, delimiter)?;
-            rest = &rest[end + delimiter.len()..];
-            open = None;
-        }
-        let at = rest.find(['#', '"', '\''])?;
-        rest = &rest[at..];
-        if rest.starts_with('#') {
-            return None;
-        }
-        if let Some(delimiter) = ["\"\"\"", "'''"].into_iter().find(|d| rest.starts_with(d)) {
-            open = Some(delimiter);
-            rest = &rest[3..];
-        } else {
-            let end = find_unescaped(&rest[1..], &rest[..1])?;
-            rest = &rest[end + 2..];
+/// Byte offsets of the lines that start a top-level statement, as Python's tokenizer sees them:
+/// not inside a string (triple-quoted strings span lines, and a backslash escapes a quote even in
+/// a raw string), not inside brackets, not after a backslash continuation, and not indented.
+fn statement_starts(source: &str) -> Vec<usize> {
+    let bytes = source.as_bytes();
+    let mut starts = vec![0];
+    let mut depth = 0_usize;
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        i += 1;
+        match byte {
+            b'#' => i += bytes[i..].iter().take_while(|b| **b != b'\n').count(),
+            b'\'' | b'"' => i = string_end(bytes, i - 1),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            // A continuation: the next line belongs to this statement.
+            b'\\' => i += 1,
+            b'\n' if depth == 0 => starts.push(i),
+            _ => {}
         }
     }
+    starts
 }
 
-/// Byte offset of the first `delimiter` in `text` that no backslash escapes.
-fn find_unescaped(text: &str, delimiter: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-        } else if bytes[i..].starts_with(delimiter.as_bytes()) {
-            return Some(i);
-        } else {
-            i += 1;
+/// The offset just after the string literal whose opening quote is at `open`. An unterminated
+/// one-line string ends at its line end (Python rejects it anyway), a triple-quoted one at the
+/// end of the source.
+fn string_end(bytes: &[u8], open: usize) -> usize {
+    let quote = bytes[open];
+    let triple = bytes[open..].starts_with(&[quote; 3]);
+    let mut i = open + if triple { 3 } else { 1 };
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            b'\\' => i += 1,
+            b'\n' if !triple => return i,
+            b if b == quote && (!triple || bytes[i..].starts_with(&[quote; 3])) => {
+                return i + if triple { 3 } else { 1 };
+            }
+            _ => {}
         }
+        i += 1;
     }
-    None
+    bytes.len()
 }
 
 /// When `line` assigns `name` at the top level (`name = ...` or `name: <annotation> = ...`),
@@ -625,6 +621,42 @@ mod tests {
             let err = parse_revision(source).expect_err(source);
             assert!(err.contains(why), "{source:?}: {err}");
         }
+    }
+
+    /// F-074 and F-047 (a): only top-level assignments count. Lines inside a string that spans
+    /// lines (with escaped delimiters) or inside brackets, after the header, are not; Python's
+    /// `ast` reads `r` and `p` from every source here.
+    #[test]
+    fn ignores_assignments_inside_strings_and_brackets_after_the_header() {
+        for tail in [
+            "NOTE = \"\"\"\nrevision = 'evil'\n\"\"\"\n",
+            "NOTE = '''\nrevision = 'evil2'\ndown_revision = 'evil3'\n'''\n",
+            "def upgrade():\n    \"\"\"\ndown_revision = 'zzz'\n\"\"\"\n    pass\n",
+            "def upgrade():\n    op.execute(\"\"\"\nUPDATE document SET\nrevision = revision + 1\n\"\"\")\n",
+            "X = \"\"\"a \\\"\"\" still open\nrevision = 'evil'\n\"\"\"\n",
+            "X = '''x\\''' still open\nrevision = 'evil'\n'''\n",
+            "X = r'''x\\''' still open\nrevision = 'evil'\n'''\n",
+            "X = 'one \\\nrevision = still the string'\n",
+            "X = dict(\nrevision='other'\n)\n",
+            "X = [\n    {'a': (\n1)},\nrevision := 'other',\n]\n",
+            "X = 1 + \\\n2\nY = f(\n'}',\ndown_revision = 2,\n)\n",
+            "# a comment with a bracket (\nrevision_note = 'x'  # ]\n",
+            "X = lambda \\\nrevision = 'evil': revision\n",
+        ] {
+            let source = format!("revision = 'r'\ndown_revision = 'p'\n{tail}");
+            assert_eq!(
+                parse_revision(&source),
+                Ok(header("r", &["p"])),
+                "{source:?}"
+            );
+        }
+        // After a closed bracket or string, assignments count again.
+        let later = "X = (\n1)\nY = '''\n'''\nrevision = 'r'\ndown_revision = 'p'\n";
+        assert_eq!(parse_revision(later), Ok(header("r", &["p"])));
+        // Python 3.12 f-strings may reuse their quote inside (PEP 701); a one-line string that
+        // seems open ends at its line end, so the next lines still count.
+        let nested = "X = f\"{'\"'}\"\nrevision = 'r'\ndown_revision = 'p'\n";
+        assert_eq!(parse_revision(nested), Ok(header("r", &["p"])));
     }
 
     #[test]
