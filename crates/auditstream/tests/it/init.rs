@@ -655,6 +655,41 @@ async fn alembic_revision_goes_to_the_versions_directory_of_alembic_ini_and_chai
     assert_eq!(fs::read_dir(&versions).expect("read versions").count(), 3);
 }
 
+/// F-046: configparser ends `[alembic]` at a header followed by a comment, so the
+/// `version_locations` below it belongs to `[post_write_hooks]` and Alembic reads
+/// `alembic/versions`; the revision must be written there, not in `other/`.
+#[tokio::test]
+async fn alembic_section_ends_at_a_header_followed_by_a_comment() {
+    let db = TestDb::new().await.expect("create TestDb");
+    create_fixture_tables(&db).await;
+    let dir = tempdir().expect("tempdir");
+    let ini = "[alembic]\nscript_location = %(here)s/alembic\n\
+               [post_write_hooks] ; formatting hooks\nversion_locations = %(here)s/other\n";
+    fs::write(dir.path().join("alembic.ini"), ini).expect("write alembic.ini");
+    let versions = dir.path().join("alembic/versions");
+    fs::create_dir_all(&versions).expect("create versions");
+    let first = "revision = \"0001\"\ndown_revision = None\n";
+    fs::write(versions.join("0001_init.py"), first).expect("write 0001");
+
+    let out = auditstream_cmd()
+        .current_dir(dir.path())
+        .env("AUDITSTREAM_DATABASE_URL", db.url())
+        .args(["init", "--migrations", "alembic", "--table", "invoice"])
+        .output()
+        .expect("run init");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let written = stdout.trim();
+    assert!(
+        written.starts_with("alembic/versions/") && written.ends_with("_auditstream.py"),
+        "{written}"
+    );
+    let text = fs::read_to_string(dir.path().join(written)).expect("read revision");
+    assert!(text.contains("down_revision = \"0001\""), "{text}");
+    assert!(!dir.path().join("other").exists());
+}
+
 #[tokio::test]
 async fn legacy_manifest_refreshes_outdated_functions_and_preserves_history() {
     let _lock = TestDb::cluster_lock().await.expect("cluster lock");
