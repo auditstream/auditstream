@@ -332,8 +332,11 @@ const PY_BLANK: [char; 3] = [' ', '\t', '\x0c'];
 fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     let mut revision = None;
     let mut down_revision = None;
-    // Whether the line holding the current statement is indented (in a block).
+    // Whether the line holding the current statement is indented (in a block), and whether the
+    // block of the last top-level statement runs at module level (`if`, `try`, `with`...), unlike
+    // the body of a `def` or a `class`.
     let mut indented = false;
+    let mut module_block = false;
     for (start, kind) in statement_starts(source)? {
         // A form feed resets the indentation column, as in Python's tokenizer.
         let line = &source[start..];
@@ -341,8 +344,12 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
         if kind == Start::Line {
             indented =
                 !(code.len() == line.len() || line[..line.len() - code.len()].ends_with('\x0c'));
+            if !indented && !code.starts_with(['#', '\r', '\n']) && !code.is_empty() {
+                module_block = compound_keyword(code.as_bytes())
+                    .is_some_and(|k| !matches!(k, b"def" | b"class" | b"async"));
+            }
         }
-        if indented {
+        if indented && !module_block {
             continue;
         }
         let start = start + line.len() - code.len();
@@ -352,10 +359,10 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
             ("down_revision", &mut down_revision),
         ] {
             if let Some(rest) = assignment_value(line, name) {
-                if kind == Start::AfterColon {
+                if kind == Start::AfterColon || indented {
                     return Err(format!(
-                        "`{name}` is assigned after a `:` on the same line (a one-line `if` or \
-                         `def` body); put the assignment on a line of its own"
+                        "`{name}` is assigned in the body of an `if`, `try` or other compound \
+                         statement, which this reader does not follow; assign it at the top level"
                     ));
                 }
                 let value_start = start + line.len() - rest.len();
@@ -850,7 +857,7 @@ mod tests {
             ),
             (
                 "revision = 'r'\r\ndown_revision = 'p'\r\nX = 'a \\\r\nrevision = b'\r\n\
-                 Y = 1 + \\\r\n2\r\nif Y:\r\n\x0c  revision = 'no'\r\n",
+                 Y = 1 + \\\r\n2\r\ndef f():\r\n\x0c  revision = 'no'\r\n",
                 header("r", &["p"]),
             ),
             // A form feed is whitespace between tokens too.
@@ -898,17 +905,33 @@ mod tests {
                 "revision = 'r'\ndown_revision = 'p'\nx: revision = 'a'\n",
                 header("r", &["p"]),
             ),
+            // Blocks of `def` and `class` do not set module names.
+            (
+                "revision = 'r'\ndown_revision = 'p'\nclass A:\n    revision = 'no'\n@dec\n\
+                 def f():\n    revision = 'no'\nasync def g():\n    down_revision = 'no'\n",
+                header("r", &["p"]),
+            ),
         ] {
             assert_eq!(parse_revision(source), Ok(expected), "{source:?}");
         }
         for (source, why) in [
             (
                 "revision = '0002'\ndown_revision = '0001'\nif True: revision = '0003'\n",
-                "`revision` is assigned after a `:`",
+                "`revision` is assigned in the body of",
             ),
             (
                 "revision = 'r'\ndown_revision = 'p'\nif X: pass; down_revision = 'z'\n",
-                "`down_revision` is assigned after a `:`",
+                "`down_revision` is assigned in the body of",
+            ),
+            // The block form: Python runs the body at module level.
+            (
+                "revision = 'r'\ndown_revision = 'p'\nif True:\n\n    # c\n    revision = 'evil'\n",
+                "`revision` is assigned in the body of",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\ntry:\n    pass\nexcept ImportError:\n\
+                 \x20   x = 1; down_revision = 'z'\n",
+                "`down_revision` is assigned in the body of",
             ),
             (
                 "revision = 'r'\ndown_revision = 'p'\nX = (\nrevision = 'r2'\n",

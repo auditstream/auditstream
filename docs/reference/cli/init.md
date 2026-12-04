@@ -71,6 +71,7 @@ Alembic settings in `pyproject.toml` are not read: pass `--out`.
 
 The revision's `down_revision` is the single head of the versions directory (`None` when it holds no revision).
 With several heads, `init` exits with code `2` and names them: run `alembic merge` first.
+The revisions are read statically too: `init` takes the top-level `revision` and `down_revision` assignments (a string, a tuple or list of strings, or `None`), and exits with code `2` when one of them is assigned in the body of an `if`, `try` or other compound statement.
 A revision file it cannot read also exits with code `2` and names the file.
 
 The revision embeds the same statements as the other formats, `search_path` pin and check first, and runs them one by one in the transaction Alembic opens around `upgrade()`.
