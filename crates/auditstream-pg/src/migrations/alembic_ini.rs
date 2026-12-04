@@ -118,7 +118,8 @@ impl AlembicConfig {
 }
 
 /// The keys of the `[alembic]` section, as Python's `configparser` reads them: lowercase keys,
-/// `=` or `:` delimiters, full-line `#` and `;` comments, indented continuation lines.
+/// `=` or `:` delimiters, full-line `#` and `;` comments, indented continuation lines, section
+/// headers followed by other text.
 fn alembic_section(text: &str) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     let mut in_section = false;
@@ -138,7 +139,7 @@ fn alembic_section(text: &str) -> BTreeMap<String, String> {
             continue;
         }
         last = None;
-        if let Some(name) = trimmed.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        if let Some(name) = section_header(trimmed) {
             in_section = name == "alembic";
         } else if in_section && let Some(at) = trimmed.find(['=', ':']) {
             let key = trimmed[..at].trim().to_lowercase();
@@ -147,6 +148,16 @@ fn alembic_section(text: &str) -> BTreeMap<String, String> {
         }
     }
     values
+}
+
+/// The name of the section a stripped line opens, as configparser's `SECTCRE`
+/// (`\[(?P<header>.+)\]`) matches it from the start of the line: the name runs to the last `]`
+/// and is not empty, and text after that `]`, such as a comment, does not stop the match (F-046).
+fn section_header(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('[')?;
+    rest.rfind(']')
+        .map(|end| &rest[..end])
+        .filter(|name| !name.is_empty())
 }
 
 fn interpolate(raw: &str, here: &str, ini: &Path) -> Result<String, MigrationError> {
@@ -192,7 +203,10 @@ mod tests {
         alembic.ini | version_locations = a b,c | several version locations (a, b, c)
         alembic.ini | version_locations =\n  x\n  y:z | several version locations (x, y, z)
         alembic.ini | script_location = app:db | package resource `app:db/versions`
-        alembic.ini | script_location = %(root)s/a | unsupported interpolation";
+        alembic.ini | script_location = %(root)s/a | unsupported interpolation
+        alembic.ini | script_location = a\n[post_write_hooks] ; formatting\nversion_locations = b | a/versions
+        alembic.ini | script_location = a\n[x] # c\nscript_location = b | a/versions
+        alembic.ini | script_location = a\n[alembic]]\nscript_location = b | a/versions";
 
     #[test]
     fn reads_the_versions_directory_like_alembic() {
@@ -218,6 +232,17 @@ mod tests {
         assert!(!recursive("[alembic]\nrecursive_version_locations = TRUE"));
         assert!(!recursive("[alembic]\nscript_location = alembic"));
         assert!(!recursive("[x]\nrecursive_version_locations = yes"));
+        // configparser's SECTCRE `\[(?P<header>.+)\]` is matched, not fullmatched: text after
+        // the `]` does not stop a line from being a section header (F-046).
+        let dir = |text| {
+            AlembicConfig::parse(Path::new("alembic.ini"), text)
+                .and_then(|c| c.versions_dir())
+                .unwrap()
+        };
+        assert_eq!(
+            dir("[alembic] # main\nscript_location = a"),
+            Path::new("a/versions")
+        );
     }
 
     /// F-047 (e): configparser keeps an indented line after a blank or comment line in the value
