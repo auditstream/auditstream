@@ -330,8 +330,14 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     let mut revision = None;
     let mut down_revision = None;
     for start in statement_starts(source) {
+        // A form feed resets the indentation column, as in Python's tokenizer.
         let line = &source[start..];
-        let line = &line[..line.find('\n').unwrap_or(line.len())];
+        let code = line.trim_start_matches([' ', '\t', '\x0c']);
+        if !(code.len() == line.len() || line[..line.len() - code.len()].ends_with('\x0c')) {
+            continue;
+        }
+        let start = start + line.len() - code.len();
+        let line = &code[..code.find(['\r', '\n']).unwrap_or(code.len())];
         for (name, slot) in [
             ("revision", &mut revision),
             ("down_revision", &mut down_revision),
@@ -361,7 +367,8 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
 
 /// Byte offsets of the lines that start a top-level statement, as Python's tokenizer sees them:
 /// not inside a string (triple-quoted strings span lines, and a backslash escapes a quote even in
-/// a raw string), not inside brackets, not after a backslash continuation, and not indented.
+/// a raw string), not inside brackets and not after a backslash continuation. Lines end at CR,
+/// CRLF or LF.
 fn statement_starts(source: &str) -> Vec<usize> {
     let bytes = source.as_bytes();
     let mut starts = vec![0];
@@ -370,13 +377,23 @@ fn statement_starts(source: &str) -> Vec<usize> {
     while let Some(&byte) = bytes.get(i) {
         i += 1;
         match byte {
-            b'#' => i += bytes[i..].iter().take_while(|b| **b != b'\n').count(),
+            b'#' => {
+                i += bytes[i..]
+                    .iter()
+                    .take_while(|b| !matches!(b, b'\r' | b'\n'))
+                    .count();
+            }
             b'\'' | b'"' => i = string_end(bytes, i - 1),
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             // A continuation: the next line belongs to this statement.
-            b'\\' => i += 1,
-            b'\n' if depth == 0 => starts.push(i),
+            b'\\' => i += line_break_len(bytes, i).max(1),
+            b'\r' | b'\n' => {
+                i += line_break_len(bytes, i - 1) - 1;
+                if depth == 0 {
+                    starts.push(i);
+                }
+            }
             _ => {}
         }
     }
@@ -392,8 +409,8 @@ fn string_end(bytes: &[u8], open: usize) -> usize {
     let mut i = open + if triple { 3 } else { 1 };
     while let Some(&byte) = bytes.get(i) {
         match byte {
-            b'\\' => i += 1,
-            b'\n' if !triple => return i,
+            b'\\' => i += line_break_len(bytes, i + 1).max(1),
+            b'\r' | b'\n' if !triple => return i,
             b if b == quote && (!triple || bytes[i..].starts_with(&[quote; 3])) => {
                 return i + if triple { 3 } else { 1 };
             }
@@ -402,6 +419,15 @@ fn string_end(bytes: &[u8], open: usize) -> usize {
         i += 1;
     }
     bytes.len()
+}
+
+/// The length of the line break (CRLF, CR or LF) at `at`, or 0.
+fn line_break_len(bytes: &[u8], at: usize) -> usize {
+    match bytes.get(at..).unwrap_or_default() {
+        [b'\r', b'\n', ..] => 2,
+        [b'\r' | b'\n', ..] => 1,
+        _ => 0,
+    }
 }
 
 /// When `line` assigns `name` at the top level (`name = ...` or `name: <annotation> = ...`),
@@ -462,7 +488,7 @@ fn parse_value(text: &str) -> Result<Option<Vec<String>>, String> {
         let (id, rest) = parse_string(text)?;
         (Some(vec![id]), rest)
     };
-    let tail = rest.split('\n').next().unwrap_or_default().trim();
+    let tail = rest.split(['\r', '\n']).next().unwrap_or_default().trim();
     if tail.is_empty() || tail.starts_with('#') {
         Ok(value)
     } else {
@@ -475,7 +501,7 @@ fn skip_blank(mut text: &str) -> &str {
     loop {
         text = text.trim_start();
         match text.strip_prefix('#') {
-            Some(comment) => text = comment.split_once('\n').map_or("", |(_, next)| next),
+            Some(comment) => text = comment.find(['\r', '\n']).map_or("", |at| &comment[at..]),
             None => return text,
         }
     }
@@ -493,7 +519,7 @@ fn parse_string(text: &str) -> Result<(String, &str), String> {
     let mut chars = text.char_indices().skip(1);
     while let Some((i, c)) = chars.next() {
         match c {
-            '\n' => break,
+            '\r' | '\n' => break,
             c if c == quote => return Ok((value, &text[i + 1..])),
             '\\' => match chars.next().map(|(_, e)| e) {
                 Some(e @ ('\\' | '\'' | '"')) => value.push(e),
@@ -657,6 +683,41 @@ mod tests {
         // seems open ends at its line end, so the next lines still count.
         let nested = "X = f\"{'\"'}\"\nrevision = 'r'\ndown_revision = 'p'\n";
         assert_eq!(parse_revision(nested), Ok(header("r", &["p"])));
+    }
+
+    /// F-045: Python's tokenizer ends a line at CR, CRLF or LF, and a form feed resets the
+    /// indentation column, so Python's `ast` reads the expected header from every source here.
+    #[test]
+    fn follows_python_line_ends_and_form_feed_indentation() {
+        for (source, expected) in [
+            (
+                "revision = '0002'\ndown_revision = '0001'\nX = 1  # x\rrevision = '0003'\n",
+                header("0003", &["0001"]),
+            ),
+            (
+                "revision = '0002'\ndown_revision = '0001'\n\x0crevision = '0003'\n",
+                header("0003", &["0001"]),
+            ),
+            (
+                "revision = '0002'\ndown_revision = '0001'\n  \x0crevision = '0003'\n",
+                header("0003", &["0001"]),
+            ),
+            (
+                "revision = 'r'\r\ndown_revision = (\r\n    'a',  # left\r\n    'b',\r\n)\r\n",
+                header("r", &["a", "b"]),
+            ),
+            (
+                "revision = 'r'\rdown_revision = 'p'  # c\rNOTE = '''\rrevision = 'evil'\r'''\r",
+                header("r", &["p"]),
+            ),
+            (
+                "revision = 'r'\r\ndown_revision = 'p'\r\nX = 'a \\\r\nrevision = b'\r\n\
+                 Y = 1 + \\\r\n2\r\nif Y:\r\n\x0c  revision = 'no'\r\n",
+                header("r", &["p"]),
+            ),
+        ] {
+            assert_eq!(parse_revision(source), Ok(expected), "{source:?}");
+        }
     }
 
     #[test]
