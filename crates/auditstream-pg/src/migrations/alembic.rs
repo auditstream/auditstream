@@ -340,6 +340,9 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     // the body of a `def` or a `class`.
     let mut indented = false;
     let mut module_block = false;
+    // In a module-level block, the indentation of a `def` or `class` whose body is being skipped.
+    let mut nested_def: Option<usize> = None;
+    let mut skip = false;
     // Python joins the lines of a backslash continuation into one logical line; `joined` is the
     // source with each continuation outside strings replaced by spaces, at the same offsets.
     let (_, continuations) = statement_starts(original)?;
@@ -360,15 +363,22 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
             // The indentation is the physical line's (a continuation is not indentation); a form
             // feed resets its column, as in Python's tokenizer.
             let physical = &original[start..];
-            let first = physical.trim_start_matches(PY_BLANK);
-            indented = !(first.len() == physical.len()
-                || physical[..physical.len() - first.len()].ends_with('\x0c'));
-            if !indented && !code.starts_with(['#', '\r', '\n']) && !code.is_empty() {
-                module_block = compound_keyword(code.as_bytes())
-                    .is_some_and(|k| !matches!(k, b"def" | b"class" | b"async"));
+            let blank = &physical[..physical.len() - physical.trim_start_matches(PY_BLANK).len()];
+            let width = blank.len() - blank.rfind('\x0c').map_or(0, |at| at + 1);
+            indented = width > 0;
+            if !code.starts_with(['#', '\r', '\n']) && !code.is_empty() {
+                let keyword = compound_keyword(code.as_bytes());
+                let defines = keyword.is_some_and(|k| matches!(k, b"def" | b"class" | b"async"));
+                if !indented {
+                    module_block = keyword.is_some() && !defines;
+                    nested_def = None;
+                } else if nested_def.is_none_or(|at| width <= at) {
+                    nested_def = defines.then_some(width);
+                }
             }
+            skip = indented && (!module_block || nested_def.is_some_and(|at| width > at));
         }
-        if indented && !module_block {
+        if skip {
             continue;
         }
         let start = start + line.len() - code.len();
@@ -506,10 +516,16 @@ fn compound_keyword(code: &[u8]) -> Option<&[u8]> {
         .iter()
         .take_while(|b| matches!(b, b' ' | b'\t' | b'\x0c'))
         .count()..];
-    let word = &code[..code
-        .iter()
-        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
-        .count()];
+    let (word, rest) = code.split_at(
+        code.iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+            .count(),
+    );
+    // `match` and `case` are keywords only at the head of a match statement, not as names.
+    let next = rest.iter().find(|b| !matches!(b, b' ' | b'\t' | b'\x0c'));
+    if matches!(word, b"match" | b"case") && next.is_none_or(|b| b"=.:;,)#\r\n".contains(b)) {
+        return None;
+    }
     COMPOUND_KEYWORDS.contains(&word).then_some(word)
 }
 
@@ -967,6 +983,17 @@ mod tests {
                 "revision = 'r'\ndown_revision = 'p'\nx: revision = 'a'\n",
                 header("r", &["p"]),
             ),
+            // `match` and `case` are keywords only in a match statement.
+            (
+                "match = lambda: 0; revision = 'r'\ndown_revision = 'p'\n",
+                header("r", &["p"]),
+            ),
+            // Nor does a `def` or a `class` inside a module-level block.
+            (
+                "revision = 'r'\ndown_revision = 'p'\nif True:\n    def f():\n        \
+                 revision = 'x'\n\n    # c\n        # c2\n    class A:\n        down_revision = 'y'\n",
+                header("r", &["p"]),
+            ),
             // Blocks of `def` and `class` do not set module names.
             (
                 "revision = 'r'\ndown_revision = 'p'\nclass A:\n    revision = 'no'\n@dec\n\
@@ -989,7 +1016,12 @@ mod tests {
                 "revision = 'r'\ndown_revision = 'p'\nX = 1\n\\\nif X: revision = 'no'\n",
                 "`revision` is assigned in the body of",
             ),
-            // The block form: Python runs the body at module level.
+            // The block form: Python runs the body at module level, also after a nested `def`.
+            (
+                "revision = 'r'\ndown_revision = 'p'\nif True:\n    def f():\n        pass\n\
+                 \x20   revision = 'y'\n",
+                "`revision` is assigned in the body of",
+            ),
             (
                 "revision = 'r'\ndown_revision = 'p'\nif True:\n\n    # c\n    revision = 'evil'\n",
                 "`revision` is assigned in the body of",
