@@ -1,5 +1,7 @@
 //! Workspace automation task runner (`cargo xtask`).
 
+#[cfg(test)]
+mod alembic_job;
 mod bench;
 
 use std::env;
