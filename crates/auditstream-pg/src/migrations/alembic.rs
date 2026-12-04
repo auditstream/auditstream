@@ -340,7 +340,8 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     // the body of a `def` or a `class`.
     let mut indented = false;
     let mut module_block = false;
-    // In a module-level block, the indentation of a `def` or `class` whose body is being skipped.
+    // In a module-level block, the indentation of a `def` or `class` whose body is being skipped
+    // (each later line with code is deeper, or it would have ended the body).
     let mut nested_def: Option<usize> = None;
     let mut skip = false;
     // Python joins the lines of a backslash continuation into one logical line; `joined` is the
@@ -366,9 +367,11 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
             let blank = &physical[..physical.len() - physical.trim_start_matches(PY_BLANK).len()];
             let width = blank.len() - blank.rfind('\x0c').map_or(0, |at| at + 1);
             indented = width > 0;
+            // A `def` or `class` line, with a one-line body, binds no module name.
+            let mut defines = false;
             if !code.starts_with(['#', '\r', '\n']) && !code.is_empty() {
                 let keyword = compound_keyword(code.as_bytes());
-                let defines = keyword.is_some_and(|k| matches!(k, b"def" | b"class" | b"async"));
+                defines = keyword.is_some_and(|k| matches!(k, b"def" | b"class" | b"async"));
                 if !indented {
                     module_block = keyword.is_some() && !defines;
                     nested_def = None;
@@ -376,7 +379,7 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
                     nested_def = defines.then_some(width);
                 }
             }
-            skip = indented && (!module_block || nested_def.is_some_and(|at| width > at));
+            skip = defines || (indented && (!module_block || nested_def.is_some()));
         }
         if skip {
             continue;
@@ -983,6 +986,12 @@ mod tests {
             (
                 "revision = 'r'\ndown_revision = 'p'\nif True:\n    def f():\n        \
                  revision = 'x'\n\n    # c\n        # c2\n    class A:\n        down_revision = 'y'\n",
+                header("r", &["p"]),
+            ),
+            // Nor does a `def` or `class` line with its one-line body.
+            (
+                "revision = 'r'\ndown_revision = 'p'\nif True:\n    def f(): revision = 'x'\n\
+                 class A: down_revision = 'y'\n",
                 header("r", &["p"]),
             ),
             // Blocks of `def` and `class` do not set module names.
