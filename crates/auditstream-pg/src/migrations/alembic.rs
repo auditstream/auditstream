@@ -385,10 +385,10 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
 enum Start {
     /// At the start of a line; indented, it is in a block.
     Line,
-    /// After a `;` of a line with no `:` before it: at the line's level.
+    /// After a `;` of a line that opens no compound statement: at the line's level.
     AfterSemicolon,
-    /// After a `:` (a one-line compound statement or an annotation): its level depends on what
-    /// precedes, which this reader does not follow.
+    /// After the `:` of a compound statement on the same line (`if x: ...`): its level depends on
+    /// what runs, which this reader does not follow.
     AfterColon,
 }
 
@@ -403,6 +403,7 @@ fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
     let mut starts = vec![(0, Start::Line)];
     let mut depth = 0_usize;
     let mut colon = false;
+    let mut compound = compound_keyword(bytes).is_some();
     let mut i = 0;
     while let Some(&byte) = bytes.get(i) {
         i += 1;
@@ -422,7 +423,8 @@ fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
                     .checked_sub(1)
                     .ok_or("a closing bracket has no opening one")?;
             }
-            // Inside brackets, `;` is a syntax error and `:` a dict or slice colon.
+            // Inside brackets, `;` is a syntax error and `:` a dict or slice colon. Out of a
+            // compound statement, `:` is an annotation's (`revision: str = ...`).
             b';' => {
                 let kind = if colon {
                     Start::AfterColon
@@ -431,7 +433,7 @@ fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
                 };
                 starts.push((i, kind));
             }
-            b':' if depth == 0 => {
+            b':' if depth == 0 && compound => {
                 colon = true;
                 starts.push((i, Start::AfterColon));
             }
@@ -441,6 +443,7 @@ fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
                 i += line_break_len(bytes, i - 1) - 1;
                 if depth == 0 {
                     colon = false;
+                    compound = compound_keyword(&bytes[i..]).is_some();
                     starts.push((i, Start::Line));
                 }
             }
@@ -452,6 +455,25 @@ fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
     } else {
         Err("a bracket is not closed at the end of the file".to_owned())
     }
+}
+
+/// The keywords that open a compound statement, whose `:` is followed by its body.
+const COMPOUND_KEYWORDS: [&[u8]; 14] = [
+    b"if", b"elif", b"else", b"for", b"while", b"try", b"except", b"finally", b"with", b"def",
+    b"class", b"async", b"match", b"case",
+];
+
+/// The compound-statement keyword that starts `code` (after blanks), if any.
+fn compound_keyword(code: &[u8]) -> Option<&[u8]> {
+    let code = &code[code
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\x0c'))
+        .count()..];
+    let word = &code[..code
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+        .count()];
+    COMPOUND_KEYWORDS.contains(&word).then_some(word)
 }
 
 /// Python's tokenizer refuses f-strings nested deeper than this; so does the reader, which
@@ -865,6 +887,15 @@ mod tests {
             ),
             (
                 "revision: str = 'r0'\ndown_revision = 'p'\nX = {'a': 1}; revision = 'r'\nY = lambda: 0\n",
+                header("r", &["p"]),
+            ),
+            // An annotation's `:` opens no body.
+            (
+                "revision: str = 'r0'; down_revision = 'p'\n",
+                header("r0", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nx: revision = 'a'\n",
                 header("r", &["p"]),
             ),
         ] {
