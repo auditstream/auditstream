@@ -395,9 +395,9 @@ enum Start {
 /// Byte offsets where a statement may start, as Python's tokenizer sees them: lines not inside
 /// a string (triple-quoted strings span lines, and a backslash escapes a quote even in a raw
 /// string), not inside brackets and not after a backslash continuation, and the text after a
-/// `;` or a `:` outside brackets. Lines end at CR, CRLF or LF. Brackets that do not balance or a
-/// triple-quoted string that does not close are an error: the reader has lost Python's view of
-/// the file (for example in an f-string that reuses its quote, PEP 701), so it does not guess.
+/// `;` or a `:` outside brackets. Lines end at CR, CRLF or LF. The `{...}` fields of f-strings
+/// are read as code (see [`string_end`]). Brackets that do not balance or a string that does not
+/// close are an error: Python rejects such a file, and the reader does not guess.
 fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
     let bytes = source.as_bytes();
     let mut starts = vec![(0, Start::Line)];
@@ -414,7 +414,7 @@ fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
                     .count();
             }
             b'\'' | b'"' => {
-                i = string_end(bytes, i - 1).ok_or("a triple-quoted string is not closed")?;
+                i = string_end(bytes, i - 1, 0).ok_or("a string is not closed")?;
             }
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => {
@@ -454,17 +454,35 @@ fn statement_starts(source: &str) -> Result<Vec<(usize, Start)>, String> {
     }
 }
 
-/// The offset just after the string literal whose opening quote is at `open`. An unterminated
-/// one-line string ends at its line end (Python rejects it, unless it is the inner quote of an
-/// f-string, PEP 701); a triple-quoted one is `None`.
-fn string_end(bytes: &[u8], open: usize) -> Option<usize> {
+/// Python's tokenizer refuses f-strings nested deeper than this; so does the reader, which
+/// follows them by recursion.
+const MAX_FSTRING_LEVEL: usize = 150;
+
+/// The offset just after the string literal whose opening quote is at `open`, or `None` when it
+/// does not close. An unterminated one-line string ends at its line end (Python rejects it).
+/// In an f-string (or a template string, Python 3.14), a `{...}` replacement field is code, as
+/// Python 3.12's tokenizer reads it (PEP 701): it may hold strings with the same quote, brackets,
+/// comments and line breaks. `level` counts the f-strings this one is nested in.
+fn string_end(bytes: &[u8], open: usize, level: usize) -> Option<usize> {
     let quote = bytes[open];
     let triple = bytes[open..].starts_with(&[quote; 3]);
+    let fields = has_fields(&bytes[..open]);
+    if fields && level >= MAX_FSTRING_LEVEL {
+        return None;
+    }
     let mut i = open + if triple { 3 } else { 1 };
     while let Some(&byte) = bytes.get(i) {
         match byte {
-            b'\\' => i += line_break_len(bytes, i + 1).max(1),
+            // `\{` does not escape a field (Python warns, and the field opens).
+            b'\\' if !(fields && matches!(bytes.get(i + 1), Some(b'{' | b'}'))) => {
+                i += line_break_len(bytes, i + 1).max(1);
+            }
             b'\r' | b'\n' if !triple => return Some(i),
+            b'{' if fields && bytes.get(i + 1) == Some(&b'{') => i += 1,
+            b'{' if fields => {
+                i = field_end(bytes, i + 1, level + 1)?;
+                continue;
+            }
             b if b == quote && (!triple || bytes[i..].starts_with(&[quote; 3])) => {
                 return Some(i + if triple { 3 } else { 1 });
             }
@@ -473,6 +491,52 @@ fn string_end(bytes: &[u8], open: usize) -> Option<usize> {
         i += 1;
     }
     (!triple).then_some(bytes.len())
+}
+
+/// Whether the word just before a quote is a string prefix with `f` or `t` (`f`, `rf`, `Tr`...),
+/// not the end of a longer name such as `elif`.
+fn has_fields(before: &[u8]) -> bool {
+    let word = before
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || !b.is_ascii())
+        .count();
+    let prefix = &before[before.len() - word..];
+    prefix.len() <= 2
+        && prefix.iter().all(|b| b"rRfFtT".contains(b))
+        && prefix.iter().any(|b| b"fFtT".contains(b))
+}
+
+/// The offset just after the `}` that closes the replacement field whose code starts at `i`, or
+/// `None` when it does not close. After a `:` outside brackets comes the format spec: text that
+/// may hold nested fields.
+fn field_end(bytes: &[u8], mut i: usize, level: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    while let Some(&byte) = bytes.get(i) {
+        i += 1;
+        match byte {
+            b'#' => {
+                i += bytes[i..]
+                    .iter()
+                    .take_while(|b| !matches!(b, b'\r' | b'\n'))
+                    .count();
+            }
+            b'\'' | b'"' => i = string_end(bytes, i - 1, level)?,
+            b'(' | b'[' | b'{' => depth += 1,
+            b'}' if depth == 0 => return Some(i),
+            b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+            b':' if depth == 0 => loop {
+                match bytes.get(i)? {
+                    b'{' if level < MAX_FSTRING_LEVEL => i = field_end(bytes, i + 1, level + 1)?,
+                    b'{' => return None,
+                    b'}' => return Some(i + 1),
+                    _ => i += 1,
+                }
+            },
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The length of the line break (CRLF, CR or LF) at `at`, or 0.
@@ -781,10 +845,9 @@ mod tests {
         }
     }
 
-    /// After a `;`, a statement is at the level of its line; after a `:` on the same line, or
-    /// once brackets or a triple-quoted string no longer balance (an f-string that reuses its
-    /// quote, PEP 701), the reader cannot tell what Alembic reads, so it refuses the file instead
-    /// of returning an older id. Python reads every source here (3.12 and later).
+    /// After a `;`, a statement is at the level of its line. After a `:` on the same line the
+    /// reader cannot tell what Alembic reads, so it refuses the file instead of returning an older
+    /// id; so it does for brackets or strings that do not balance, which Python refuses too.
     #[test]
     fn reads_statements_after_a_semicolon_and_refuses_what_it_cannot_follow() {
         for (source, expected) in [
@@ -817,25 +880,78 @@ mod tests {
                 "`down_revision` is assigned after a `:`",
             ),
             (
-                "X = f\"{d[\"(\"]}\"\nrevision = 'r2'\ndown_revision = 'p'\n",
+                "revision = 'r'\ndown_revision = 'p'\nX = (\nrevision = 'r2'\n",
                 "not closed at the end",
             ),
             (
-                "revision = 'r'\ndown_revision = 'p'\nX = f\"{d[\"(\"]}\"\nrevision = 'r2'\n",
-                "not closed at the end",
-            ),
-            (
-                "revision = 'r'\ndown_revision = 'p'\nX = f\"{d[\")\"]}\"\n",
+                "revision = 'r'\ndown_revision = 'p'\nX = 1)\n",
                 "no opening one",
             ),
             (
                 "revision = 'r'\ndown_revision = 'p'\nX = '''open\n",
-                "triple-quoted string is not closed",
+                "a string is not closed",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f'{open\n",
+                "a string is not closed",
             ),
         ] {
             let err = parse_revision(source).expect_err(source);
             assert!(err.contains(why), "{source:?}: {err}");
         }
+    }
+
+    /// F-074, PEP 701: the `{...}` fields of an f-string are code, so a quote, a bracket or a
+    /// line break inside one neither ends the string nor counts at the top level. Python 3.13
+    /// (`runpy`) reads the expected header from every source here.
+    #[test]
+    fn reads_the_fields_of_f_strings_as_code() {
+        for (source, expected) in [
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"{dict(a='''\nrevision = 'evil'\n''')}\"  # '''\n",
+                header("r", &["p"]),
+            ),
+            (
+                "d = {'(': 1, ')': 2}\nrevision = 'old'\ndown_revision = 'p'\nA = f\"{d[\"(\"]}\"\n\
+                 revision = 'new'\nB = f\"{d[\")\"]}\"\n",
+                header("new", &["p"]),
+            ),
+            (
+                "X = f\"{d[\"(\"]}\"\nrevision = 'r2'\ndown_revision = 'p'\n",
+                header("r2", &["p"]),
+            ),
+            (
+                "x = 1\nrevision = 'r'\ndown_revision = 'p'\nX = f\"{x:{'('}>10}\"\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"{{'\"\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = 1\nrevision = 'r'\ndown_revision = 'p'\nX = f\"{x # (\n}\"\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = 1\nrevision = 'r'\ndown_revision = 'p'\nX = rf'\\{x}'\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = 0\nrevision = 'r'\ndown_revision = 'p'\nif x: pass\nelif\"{\": pass\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+        ] {
+            assert_eq!(parse_revision(source), Ok(expected), "{source:?}");
+        }
+        // Python refuses f-strings nested deeper than 150; the reader too, without recursing on.
+        let deep = format!(
+            "revision = 'r'\ndown_revision = 'p'\nX = {}1{}\n",
+            "f'{".repeat(400),
+            "}'".repeat(400)
+        );
+        let err = parse_revision(&deep).expect_err("too deep");
+        assert!(err.contains("a string is not closed"), "{err}");
     }
 
     #[test]
