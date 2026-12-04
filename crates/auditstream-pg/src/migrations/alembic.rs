@@ -330,6 +330,8 @@ const PY_BLANK: [char; 3] = [' ', '\t', '\x0c'];
 /// Reads the top-level `revision` and `down_revision` assignments of a revision file: a string,
 /// `None`, or a tuple or list of strings that may span lines, with an optional annotation.
 fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
+    // Python's tokenizer skips a UTF-8 byte order mark.
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut revision = None;
     let mut down_revision = None;
     // Whether the line holding the current statement is indented (in a block), and whether the
@@ -858,6 +860,11 @@ mod tests {
             (
                 "revision = 'r'\r\ndown_revision = 'p'\r\nX = 'a \\\r\nrevision = b'\r\n\
                  Y = 1 + \\\r\n2\r\ndef f():\r\n\x0c  revision = 'no'\r\n",
+                header("r", &["p"]),
+            ),
+            // Python skips a UTF-8 byte order mark at the start of the file.
+            (
+                "\u{feff}revision = 'r'\ndown_revision = 'p'\n",
                 header("r", &["p"]),
             ),
             // A form feed is whitespace between tokens too.
