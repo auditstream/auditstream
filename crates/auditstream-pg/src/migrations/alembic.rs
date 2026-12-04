@@ -324,6 +324,9 @@ struct RevisionHeader {
     down_revisions: Vec<String>,
 }
 
+/// The whitespace Python's tokenizer skips between tokens and in indentation.
+const PY_BLANK: [char; 3] = [' ', '\t', '\x0c'];
+
 /// Reads the top-level `revision` and `down_revision` assignments of a revision file: a string,
 /// `None`, or a tuple or list of strings that may span lines, with an optional annotation.
 fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
@@ -332,7 +335,7 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     for start in statement_starts(source) {
         // A form feed resets the indentation column, as in Python's tokenizer.
         let line = &source[start..];
-        let code = line.trim_start_matches([' ', '\t', '\x0c']);
+        let code = line.trim_start_matches(PY_BLANK);
         if !(code.len() == line.len() || line[..line.len() - code.len()].ends_with('\x0c')) {
             continue;
         }
@@ -434,7 +437,7 @@ fn line_break_len(bytes: &[u8], at: usize) -> usize {
 /// returns the text after the `=`.
 fn assignment_value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     // A longer name (`revisions`, `revision_id`) fails below: no `:` or `=` follows it directly.
-    let rest = line.strip_prefix(name)?.trim_start_matches([' ', '\t']);
+    let rest = line.strip_prefix(name)?.trim_start_matches(PY_BLANK);
     let rest = if let Some(annotation) = rest.strip_prefix(':') {
         let mut depth = 0_i32;
         let at = annotation.char_indices().find_map(|(i, c)| {
@@ -457,7 +460,7 @@ fn assignment_value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 /// Parses `None`, a string literal, or a tuple or list of string literals at the start of `text`,
 /// and checks that only a comment follows on its line.
 fn parse_value(text: &str) -> Result<Option<Vec<String>>, String> {
-    let text = text.trim_start_matches([' ', '\t']);
+    let text = text.trim_start_matches(PY_BLANK);
     let (value, rest) = if let Some(rest) = text.strip_prefix("None") {
         (None, rest)
     } else if let Some(close) = match text.chars().next() {
@@ -711,6 +714,15 @@ mod tests {
                 "revision = 'r'\r\ndown_revision = 'p'\r\nX = 'a \\\r\nrevision = b'\r\n\
                  Y = 1 + \\\r\n2\r\nif Y:\r\n\x0c  revision = 'no'\r\n",
                 header("r", &["p"]),
+            ),
+            // A form feed is whitespace between tokens too.
+            (
+                "revision = '0002'\ndown_revision = '0001'\nrevision\x0c= '0003'\n",
+                header("0003", &["0001"]),
+            ),
+            (
+                "revision\x0c=\x0c'0002'\ndown_revision\x0c:\x0cstr\x0c=\x0c(\x0c'0001'\x0c,\x0c)\x0c# c\n",
+                header("0002", &["0001"]),
             ),
         ] {
             assert_eq!(parse_revision(source), Ok(expected), "{source:?}");
