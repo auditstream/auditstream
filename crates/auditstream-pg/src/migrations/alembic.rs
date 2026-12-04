@@ -1003,6 +1003,11 @@ mod tests {
         ] {
             assert_eq!(parse_revision(source), Ok(expected), "{source:?}");
         }
+    }
+
+    /// The refusing half of `reads_statements_after_a_semicolon_and_refuses_what_it_cannot_follow`.
+    #[test]
+    fn refuses_compound_bodies_and_unbalanced_sources() {
         for (source, why) in [
             (
                 "revision = '0002'\ndown_revision = '0001'\nif True: revision = '0003'\n",
@@ -1014,6 +1019,10 @@ mod tests {
             ),
             (
                 "revision = 'r'\ndown_revision = 'p'\nX = 1\n\\\nif X: revision = 'no'\n",
+                "`revision` is assigned in the body of",
+            ),
+            (
+                "X = 0\nrevision = 'r'\ndown_revision = 'p'\nif X:\n    pass\nelse: revision = 'no'\n",
                 "`revision` is assigned in the body of",
             ),
             // The block form: Python runs the body at module level, also after a nested `def`.
@@ -1331,6 +1340,7 @@ mod tests {
             "revision: \"#='evil'#\" = 'r'\ndown_revision = 'p'\n",
             "revision = 'r'\ndown_revision = 'p'\nrevision: str  # = 'evil'\n",
             "revision: Annotated[str, ']=('] = 'r'\ndown_revision = 'p'\n",
+            "revision: Annotated[str, dict(a=1)] = 'r'\ndown_revision = 'p'\n",
         ] {
             assert_eq!(
                 parse_revision(source),
