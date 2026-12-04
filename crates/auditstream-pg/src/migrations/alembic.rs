@@ -485,12 +485,12 @@ fn compound_keyword(code: &[u8]) -> Option<&[u8]> {
     COMPOUND_KEYWORDS.contains(&word).then_some(word)
 }
 
-/// Python's tokenizer refuses f-strings nested deeper than this; so does the reader, which
-/// follows them by recursion.
+/// Python's tokenizer refuses this many nested f-strings (149 is the most Python 3.13 accepts);
+/// so does the reader, which follows them by recursion.
 const MAX_FSTRING_LEVEL: usize = 150;
 
 /// The offset just after the string literal whose opening quote is at `open`, or `None` when it
-/// does not close. An unterminated one-line string ends at its line end (Python rejects it).
+/// does not close (a one-line string closes on its line, or Python rejects the file).
 /// In an f-string (or a template string, Python 3.14), a `{...}` replacement field is code, as
 /// Python 3.12's tokenizer reads it (PEP 701): it may hold strings with the same quote, brackets,
 /// comments and line breaks. `level` counts the f-strings this one is nested in.
@@ -498,9 +498,6 @@ fn string_end(bytes: &[u8], open: usize, level: usize) -> Option<usize> {
     let quote = bytes[open];
     let triple = bytes[open..].starts_with(&[quote; 3]);
     let fields = has_fields(&bytes[..open]);
-    if fields && level >= MAX_FSTRING_LEVEL {
-        return None;
-    }
     let mut i = open + if triple { 3 } else { 1 };
     while let Some(&byte) = bytes.get(i) {
         match byte {
@@ -508,7 +505,7 @@ fn string_end(bytes: &[u8], open: usize, level: usize) -> Option<usize> {
             b'\\' if !(fields && matches!(bytes.get(i + 1), Some(b'{' | b'}'))) => {
                 i += line_break_len(bytes, i + 1).max(1);
             }
-            b'\r' | b'\n' if !triple => return Some(i),
+            b'\r' | b'\n' if !triple => return None,
             b'{' if fields && bytes.get(i + 1) == Some(&b'{') => i += 1,
             b'{' if fields => {
                 i = field_end(bytes, i + 1, level + 1)?;
@@ -521,16 +518,16 @@ fn string_end(bytes: &[u8], open: usize, level: usize) -> Option<usize> {
         }
         i += 1;
     }
-    (!triple).then_some(bytes.len())
+    None
 }
 
 /// Whether the word just before a quote is a string prefix with `f` or `t` (`f`, `rf`, `Tr`...),
-/// not the end of a longer name such as `elif`.
+/// not the end of a keyword such as `elif` (no other name can stand just before a string).
 fn has_fields(before: &[u8]) -> bool {
     let word = before
         .iter()
         .rev()
-        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || !b.is_ascii())
+        .take_while(|b| b.is_ascii_alphabetic())
         .count();
     let prefix = &before[before.len() - word..];
     prefix.len() <= 2
@@ -542,10 +539,18 @@ fn has_fields(before: &[u8]) -> bool {
 /// `None` when it does not close. After a `:` outside brackets comes the format spec: text that
 /// may hold nested fields.
 fn field_end(bytes: &[u8], mut i: usize, level: usize) -> Option<usize> {
+    if level >= MAX_FSTRING_LEVEL {
+        return None;
+    }
     let mut depth = 0_usize;
+    let mut spec = false;
     while let Some(&byte) = bytes.get(i) {
         i += 1;
         match byte {
+            // Brackets do not count in the format spec, so its depth stays 0.
+            b'}' if depth == 0 => return Some(i),
+            b'{' if spec => i = field_end(bytes, i, level + 1)?,
+            _ if spec => {}
             b'#' => {
                 i += bytes[i..]
                     .iter()
@@ -554,16 +559,8 @@ fn field_end(bytes: &[u8], mut i: usize, level: usize) -> Option<usize> {
             }
             b'\'' | b'"' => i = string_end(bytes, i - 1, level)?,
             b'(' | b'[' | b'{' => depth += 1,
-            b'}' if depth == 0 => return Some(i),
             b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
-            b':' if depth == 0 => loop {
-                match bytes.get(i)? {
-                    b'{' if level < MAX_FSTRING_LEVEL => i = field_end(bytes, i + 1, level + 1)?,
-                    b'{' => return None,
-                    b'}' => return Some(i + 1),
-                    _ => i += 1,
-                }
-            },
+            b':' if depth == 0 => spec = true,
             _ => {}
         }
     }
@@ -782,7 +779,7 @@ mod tests {
             ),
             (
                 "revision = 'a\ndown_revision = None\n",
-                "one-line string literal",
+                "a string is not closed",
             ),
             (
                 "revision = 'a'\ndown_revision = ('b' 'c')\n",
@@ -956,6 +953,10 @@ mod tests {
                 "revision = 'r'\ndown_revision = 'p'\nX = f'{open\n",
                 "a string is not closed",
             ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = 'open\nY = 1'\n",
+                "a string is not closed",
+            ),
         ] {
             let err = parse_revision(source).expect_err(source);
             assert!(err.contains(why), "{source:?}: {err}");
@@ -998,6 +999,43 @@ mod tests {
                 header("new", &["p"]),
             ),
             (
+                "d = {'(': 1}\nrevision = 'r'\ndown_revision = 'p'\nX = rf\"\\{d[\"(\"]}\"\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"\\\"(\"\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = 1 if\"{(\" else 2\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"{ {\"(\": 1}[\"(\"] }\"\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"{ {\"a\": \"}(\"}[\"a\"] }\"\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = 1\nrevision = 'r'\ndown_revision = 'p'\nX = f\"{x:(>10}\"\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = 1\nrevision = 'r'\ndown_revision = 'p'\nX = f\"{x:{\"}\"}>10}\"\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = '0123'\nrevision = 'r'\ndown_revision = 'p'\nX = f\"{x[1:len(\"}(\")]}\"\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
                 "x = 0\nrevision = 'r'\ndown_revision = 'p'\nif x: pass\nelif\"{\": pass\n\
                  revision = 'new'\n",
                 header("new", &["p"]),
@@ -1005,13 +1043,24 @@ mod tests {
         ] {
             assert_eq!(parse_revision(source), Ok(expected), "{source:?}");
         }
-        // Python refuses f-strings nested deeper than 150; the reader too, without recursing on.
-        let deep = format!(
-            "revision = 'r'\ndown_revision = 'p'\nX = {}1{}\n",
-            "f'{".repeat(400),
-            "}'".repeat(400)
+        // Python 3.13 accepts 149 nested f-strings and refuses 150; so does the reader.
+        let nested = |n: usize| {
+            format!(
+                "revision = 'r'\ndown_revision = 'p'\nX = {}1{}\n",
+                "f'{".repeat(n),
+                "}'".repeat(n)
+            )
+        };
+        assert_eq!(parse_revision(&nested(149)), Ok(header("r", &["p"])));
+        let err = parse_revision(&nested(150)).expect_err("too deep");
+        assert!(err.contains("a string is not closed"), "{err}");
+        // Python allows two levels of fields in a format spec; a deep chain is refused.
+        let spec = format!(
+            "revision = 'r'\ndown_revision = 'p'\nX = f'{{x:{}1{}'\n",
+            "{x:".repeat(149),
+            "}".repeat(150)
         );
-        let err = parse_revision(&deep).expect_err("too deep");
+        let err = parse_revision(&spec).expect_err("spec too deep");
         assert!(err.contains("a string is not closed"), "{err}");
     }
 
