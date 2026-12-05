@@ -270,6 +270,7 @@ async fn apply_and_probe_search_path(
                 .await
                 .expect("apply SQL migration");
         }
+        MigrationFormat::Alembic => unreachable!("Alembic revisions are not SQL scripts"),
     }
     sqlx::query_scalar("SELECT pg_catalog.current_setting('auditstream_test.after')")
         .fetch_one(&mut *conn)
@@ -1761,6 +1762,125 @@ fn snapshot_plain_sql_migration() {
     insta::assert_snapshot!("plain_sql", plain_sql);
 }
 
+/// Reads the `STATEMENTS` tuple of an Alembic revision back into the SQL it holds, undoing the
+/// writer's escaping (`\\`, `\"`, `\r`, `\xNN`). Also returns the revision with each statement
+/// cut to its first line, except the `search_path` pin, its check and its restore, as an outline
+/// small enough to snapshot.
+fn read_alembic_statements(revision: &str) -> (Vec<String>, String) {
+    let (head, mut rest) = revision
+        .split_once("STATEMENTS = (\n")
+        .expect("STATEMENTS tuple");
+    let mut statements = Vec::new();
+    let mut outline = format!("{head}STATEMENTS = (\n");
+    while let Some(body) = rest.strip_prefix("    \"\"\"") {
+        let mut sql = String::new();
+        let mut chars = body.char_indices();
+        let end = loop {
+            match chars.next().expect("unterminated statement") {
+                (i, '"') => break i,
+                (_, '\\') => match chars.next().expect("escape").1 {
+                    'r' => sql.push('\r'),
+                    'x' => {
+                        let hex: String = chars.by_ref().take(2).map(|(_, c)| c).collect();
+                        sql.push(char::from(u8::from_str_radix(&hex, 16).expect("hex")));
+                    }
+                    c @ ('\\' | '"') => sql.push(c),
+                    other => panic!("unexpected escape \\{other}"),
+                },
+                (_, c) => sql.push(c),
+            }
+        };
+        let text = &body[..end];
+        rest = body[end..]
+            .strip_prefix("\"\"\",\n")
+            .expect("statement ends with \"\"\",");
+        // The pin, its check and the final restore stay whole; the others keep their first line.
+        let shown = if statements.len() < 2 || rest.starts_with(")\n") {
+            text.to_owned()
+        } else if let Some((first, _)) = text.split_once('\n') {
+            format!("{first} …")
+        } else {
+            text.to_owned()
+        };
+        outline.push_str("    \"\"\"");
+        outline.push_str(&shown);
+        outline.push_str("\"\"\",\n");
+        statements.push(sql);
+    }
+    outline.push_str(rest);
+    (statements, outline)
+}
+
+/// The statements themselves are in the `plain_sql` snapshot; this one keeps what is Alembic's.
+#[test]
+fn snapshot_alembic_revision_chained_to_the_existing_head() {
+    let ddl = DdlOptions::new(DEFAULT_SCHEMA, vec!["app_user".to_owned()]);
+    let expected = migrations::install_statements(&ddl, &fixture_tables()).expect("statements");
+    let dir = ScratchDir::new("snap_alembic");
+    let existing = "\"\"\"init\n\nRevision ID: 0001\nRevises:\n\"\"\"\n\
+                    revision: str = \"0001\"\n\
+                    down_revision: Union[str, Sequence[str], None] = None\n";
+    fs::write(dir.path().join("0001_init.py"), existing).expect("seed revision 0001");
+    let options = MigrationOptions::new(
+        MigrationFormat::Alembic,
+        dir.path(),
+        fixed_time(),
+        ddl,
+        fixture_tables(),
+    );
+
+    let PreviewOutcome::Sql { sql: preview, .. } =
+        migrations::preview(&options).expect("preview alembic")
+    else {
+        panic!("expected a new revision");
+    };
+    let WriteOutcome::Written { files, .. } = migrations::write(&options).expect("write alembic")
+    else {
+        panic!("expected Written");
+    };
+    assert_eq!(files.len(), 1);
+    assert!(files[0].ends_with("20261124123000_auditstream.py"));
+    let revision = fs::read_to_string(&files[0]).expect("read revision");
+    assert_eq!(
+        revision, preview,
+        "--dry-run prints the revision it would write"
+    );
+    assert!(revision.contains("down_revision = \"0001\"\n"));
+    assert!(revision.contains("set_config('search_path', 'pg_catalog, pg_temp', true)"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("0001_init.py")).expect("read 0001"),
+        existing
+    );
+    let (statements, outline) = read_alembic_statements(&revision);
+    assert_eq!(statements, expected);
+    insta::assert_snapshot!("alembic", outline);
+
+    // Same selection: up to date. Another selection chains to the Auditstream revision.
+    assert_eq!(
+        migrations::write(&options).expect("rerun"),
+        WriteOutcome::UpToDate {
+            existing: files[0].clone()
+        }
+    );
+    let mut fewer = options.clone();
+    fewer.tables.truncate(1);
+    let WriteOutcome::Written {
+        files: next,
+        dropped_tables,
+    } = migrations::write(&fewer).expect("write second revision")
+    else {
+        panic!("expected a second revision");
+    };
+    assert_eq!(
+        dropped_tables,
+        vec![("public".to_owned(), "line_item".to_owned())]
+    );
+    assert!(next[0].ends_with("20261124123001_auditstream.py"));
+    let second = fs::read_to_string(&next[0]).expect("read second revision");
+    assert!(second.contains("revision = \"auditstream_20261124123001\"\n"));
+    assert!(second.contains("down_revision = \"auditstream_20261124123000\"\n"));
+}
+
 #[test]
 fn rerunning_same_selection_is_up_to_date_and_changed_selection_adds_and_drops_without_editing_old_files()
  {
@@ -2113,6 +2233,7 @@ async fn live_postgres_applies_each_format_twice_and_handles_removed_table_selec
                 MigrationFormat::Drizzle => {
                     apply_drizzle_chunks(&mut admin, &mig1_sql).await;
                 }
+                MigrationFormat::Alembic => unreachable!("Alembic revisions are not SQL scripts"),
             }
             let (during, after): (String, String) = sqlx::query_as(
                 "SELECT current_setting('test.observed_timeout'), current_setting('lock_timeout')",
@@ -2191,6 +2312,7 @@ async fn live_postgres_applies_each_format_twice_and_handles_removed_table_selec
             MigrationFormat::Drizzle => {
                 apply_drizzle_chunks(&mut admin, &mig2_sql).await;
             }
+            MigrationFormat::Alembic => unreachable!("Alembic revisions are not SQL scripts"),
         }
 
         // Write to `line_item` (must NOT be captured) and `invoice` (MUST still be captured).

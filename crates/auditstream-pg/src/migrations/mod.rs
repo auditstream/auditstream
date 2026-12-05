@@ -1,10 +1,11 @@
-//! Migration writers for Prisma, Drizzle (0.45 and 1.x layouts), and plain SQL.
+//! Migration writers for Prisma, Drizzle (0.45 and 1.x layouts), plain SQL, and Alembic.
 //!
 //! Composes [`crate::ddl::generate`] and [`crate::triggers::generate`] (plus idempotent
 //! `DROP TRIGGER IF EXISTS` statements when tables are removed from a previous Auditstream
 //! selection) into deterministic, re-runnable migration files that each ORM's own migrator
 //! executes unchanged.
 
+mod alembic;
 mod definition_digest;
 pub mod drizzle;
 pub mod prisma;
@@ -26,6 +27,9 @@ use crate::triggers::{self, TableTriggerSpec, TriggerOptions};
 /// Prefix identifying the machine-readable manifest comment emitted at the top of every
 /// Auditstream-generated migration file.
 pub(crate) const MANIFEST_PREFIX: &str = "-- auditstream:manifest ";
+
+/// The same manifest comment in a Python file (Alembic revisions).
+pub(crate) const PY_MANIFEST_PREFIX: &str = "# auditstream:manifest ";
 
 // Marks the enclosing transaction and bounds every lock wait when the connection has no timeout.
 // The fallback flag lets the last statement restore the setting for any later migration in the
@@ -90,6 +94,9 @@ pub enum MigrationFormat {
     Drizzle,
     /// Plain SQL file wrapped in `BEGIN; ... COMMIT;` for `psql -v ON_ERROR_STOP=1 -f`.
     Sql,
+    /// Alembic revision `<out_dir>/<YYYYMMDDHHMMSS>_auditstream.py`, chained to the single head
+    /// of the versions directory `out_dir`.
+    Alembic,
 }
 
 /// Drizzle migration directory layout.
@@ -117,7 +124,7 @@ pub enum MigrationError {
 /// Configuration for [`write()`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationOptions {
-    /// Target migration format (`prisma`, `drizzle`, or `sql`).
+    /// Target migration format (`prisma`, `drizzle`, `sql`, or `alembic`).
     pub format: MigrationFormat,
     /// Target migration directory (created if missing).
     pub out_dir: PathBuf,
@@ -133,6 +140,9 @@ pub struct MigrationOptions {
     /// Optional override for Drizzle layout; when `None`, auto-detects `V045` if
     /// `<out_dir>/meta/_journal.json` exists and `V1` otherwise.
     pub drizzle_layout: Option<DrizzleLayout>,
+    /// Alembic only: read revisions in subdirectories of `out_dir` too, as Alembic does with
+    /// `recursive_version_locations = true`.
+    pub alembic_recursive_versions: bool,
 }
 
 impl MigrationOptions {
@@ -153,6 +163,7 @@ impl MigrationOptions {
             tables,
             removed_tables: Vec::new(),
             drizzle_layout: None,
+            alembic_recursive_versions: false,
         }
     }
 
@@ -160,6 +171,14 @@ impl MigrationOptions {
     #[must_use]
     pub const fn with_drizzle_layout(mut self, layout: DrizzleLayout) -> Self {
         self.drizzle_layout = Some(layout);
+        self
+    }
+
+    /// Reads Alembic revisions in subdirectories of `out_dir` too
+    /// (`recursive_version_locations = true`).
+    #[must_use]
+    pub const fn with_alembic_recursive_versions(mut self, recursive: bool) -> Self {
+        self.alembic_recursive_versions = recursive;
         self
     }
 
@@ -192,9 +211,10 @@ pub enum WriteOutcome {
 /// Outcome of calling [`preview()`] (`--dry-run`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewOutcome {
-    /// New migration SQL that [`write()`] would emit, without modifying the filesystem.
+    /// New migration that [`write()`] would emit, without modifying the filesystem. For
+    /// [`MigrationFormat::Alembic`] this is the Python source of the revision, not SQL.
     Sql {
-        /// Rendered migration SQL text.
+        /// Rendered migration text (Python source for Alembic).
         sql: String,
         /// `(schema, table)` pairs whose Auditstream triggers would be dropped.
         dropped_tables: Vec<(String, String)>,
@@ -312,10 +332,12 @@ pub fn preview(options: &MigrationOptions) -> Result<PreviewOutcome, MigrationEr
         MigrationFormat::Prisma => prisma::preview(options),
         MigrationFormat::Drizzle => drizzle::preview(options),
         MigrationFormat::Sql => sql::preview(options),
+        MigrationFormat::Alembic => alembic::preview(options),
     }
 }
 
-/// Writes an Auditstream migration in the configured format (`prisma`, `drizzle`, or `sql`).
+/// Writes an Auditstream migration in the configured format (`prisma`, `drizzle`, `sql`, or
+/// `alembic`).
 ///
 /// - Composes D2 history schema DDL and D3 capture triggers, keeping D2's temporary
 ///   owner role self-grant active until after D3 creates/alters functions so
@@ -336,6 +358,7 @@ pub fn write(options: &MigrationOptions) -> Result<WriteOutcome, MigrationError>
         MigrationFormat::Prisma => prisma::write(options),
         MigrationFormat::Drizzle => drizzle::write(options),
         MigrationFormat::Sql => sql::write(options),
+        MigrationFormat::Alembic => alembic::write(options),
     }
 }
 
@@ -405,7 +428,10 @@ fn build_manifest(
 pub(crate) fn parse_manifest_from_file(path: &Path) -> Result<Option<Manifest>, MigrationError> {
     let content = fs::read_to_string(path)?;
     for line in content.lines().take(8) {
-        if let Some(raw) = line.strip_prefix(MANIFEST_PREFIX) {
+        if let Some(raw) = line
+            .strip_prefix(MANIFEST_PREFIX)
+            .or_else(|| line.strip_prefix(PY_MANIFEST_PREFIX))
+        {
             let trimmed = raw.trim();
             let parsed: Value = serde_json::from_str(trimmed).map_err(|err| {
                 MigrationError::InvalidMetadata(format!(

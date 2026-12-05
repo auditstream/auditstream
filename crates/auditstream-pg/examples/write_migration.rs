@@ -3,7 +3,7 @@
 //! Usage:
 //! ```text
 //! cargo run -p auditstream-pg --example write_migration -- \
-//!   --format prisma|drizzle|sql \
+//!   --format prisma|drizzle|sql|alembic \
 //!   --out <dir> \
 //!   [--schema auditstream] \
 //!   [--app-role app_user]... \
@@ -67,9 +67,10 @@ fn run() -> Result<(), String> {
                     "prisma" => MigrationFormat::Prisma,
                     "drizzle" => MigrationFormat::Drizzle,
                     "sql" => MigrationFormat::Sql,
+                    "alembic" => MigrationFormat::Alembic,
                     other => {
                         return Err(format!(
-                            "unknown --format `{other}` (use prisma|drizzle|sql)"
+                            "unknown --format `{other}` (use prisma|drizzle|sql|alembic)"
                         ));
                     }
                 });
@@ -106,7 +107,7 @@ fn run() -> Result<(), String> {
         }
     }
 
-    let format = format.ok_or("missing required --format prisma|drizzle|sql")?;
+    let format = format.ok_or("missing required --format prisma|drizzle|sql|alembic")?;
     let out_dir = out_dir.ok_or("missing required --out <dir>")?;
 
     let mut opts = MigrationOptions::new(
