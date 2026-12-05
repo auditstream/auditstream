@@ -771,18 +771,7 @@ const ACTOR_RESOLUTION_DECLS: &str = r"  v_raw_setting text;
   v_comment_body text;
   v_body_len integer;
   v_allow_escapes boolean;
-  v_pos integer;
-  v_eq_pos integer;
-  v_pair_key text;
-  v_key_check text;
-  v_val_start integer;
-  v_val_end integer;
-  v_scan_pos integer;
-  v_quote_rel integer;
-  v_q_idx integer;
-  v_bs_prefix text;
-  v_found_count integer;
-  v_pair_ok boolean;
+  v_lead integer;
   v_has_tag boolean := false;
   v_raw_b64 text;
   v_b64_len integer;
@@ -795,6 +784,55 @@ const ACTOR_RESOLUTION_DECLS: &str = r"  v_raw_setting text;
   v_ctx jsonb;
   v_claims jsonb;";
 
+/// One character of a sqlcommenter key (`spec/transport.md`).
+const PAIR_KEY_CHAR: &str = "[A-Za-z0-9_.*~()!%-]";
+/// The `auditstream` pair. Its value never holds an escaped quote, in either parsing mode.
+const TAG_PAIR: &str = "auditstream='[^']*'";
+/// Starts any pair whose key is not exactly `auditstream`: keys cannot contain `=`.
+const NOT_TAG_KEY: &str = "(?!auditstream=)";
+
+/// The patterns that parse a comment body as a sqlcommenter list in actor resolution, as SQL
+/// literals for the `__STRICT_*__` and `__ESCAPED_*__` placeholders of
+/// [`ACTOR_RESOLUTION_BODY_TEMPLATE`].
+///
+/// A list is pairs joined by `,`. In strict mode a pair is `key='value'` with no quote in the
+/// value. In escape mode a key may also hold `\'`, and a value other than the `auditstream` one
+/// ends at the first quote after an even number of backslashes. For each mode:
+///
+/// - `LIST` matches a whole list;
+/// - `LEAD` matches the pairs before the first `auditstream` pair, so its length is where that
+///   pair starts, or the body's length when there is none;
+/// - `REST` matches what may follow the first `auditstream` pair: more pairs, none of them
+///   another `auditstream` pair.
+///
+/// Each pair's end follows from its start, so the patterns accept exactly the lists that a
+/// left-to-right parse accepts. PostgreSQL matches them with automata in time linear in the body,
+/// once per row, with no state kept between rows (ADR-0010).
+fn sqlcommenter_patterns() -> [(&'static str, String); 6] {
+    let strict_pair = format!("{PAIR_KEY_CHAR}+='[^']*'");
+    let strict_other = format!("{NOT_TAG_KEY}{strict_pair}");
+    let escaped_other = format!(r"{NOT_TAG_KEY}(?:{PAIR_KEY_CHAR}|\\')+='(?:[^'\\]|\\.)*'");
+    let escaped_pair = format!("(?:{TAG_PAIR}|{escaped_other})");
+    [
+        (
+            "__STRICT_LIST__",
+            format!("^{strict_pair}(?:,{strict_pair})*$"),
+        ),
+        ("__STRICT_LEAD__", format!("^(?:{strict_other}(?:,|$))*")),
+        ("__STRICT_REST__", format!("^(?:,{strict_other})*$")),
+        (
+            "__ESCAPED_LIST__",
+            format!("^{escaped_pair}(?:,{escaped_pair})*$"),
+        ),
+        ("__ESCAPED_LEAD__", format!("^(?:{escaped_other}(?:,|$))*")),
+        ("__ESCAPED_REST__", format!("^(?:,{escaped_other})*$")),
+    ]
+    .map(|(placeholder, pattern)| (placeholder, quote_literal(&pattern)))
+}
+
+/// Actor resolution, inlined into `capture()` and `capture_move()` and the body of
+/// `resolve_actor()` (`spec/transport.md`, "Reader extraction algorithm for comments"). A comment
+/// body other than a single `auditstream='…'` pair is parsed with [`sqlcommenter_patterns`].
 const ACTOR_RESOLUTION_BODY_TEMPLATE: &str = r#"  v_raw_setting := NULLIF(pg_catalog.current_setting('auditstream.actor', true), '');
   IF v_raw_setting IS NOT NULL THEN
     IF pg_catalog.octet_length(v_raw_setting) > 512 THEN
@@ -843,86 +881,27 @@ const ACTOR_RESOLUTION_BODY_TEMPLATE: &str = r#"  v_raw_setting := NULLIF(pg_cat
               END IF;
             END IF;
             IF NOT v_has_tag AND pg_catalog.strpos(v_comment_body, 'auditstream=''') > 0 THEN
-              FOR pass_idx IN 0..1 LOOP
-                v_allow_escapes := (pass_idx = 1);
-                IF v_allow_escapes AND pg_catalog.strpos(v_comment_body, E'\\''') = 0 THEN
-                  EXIT;
+              v_lead := v_body_len;
+              IF pg_catalog.textregexeq(v_comment_body COLLATE pg_catalog."C", __STRICT_LIST__) THEN
+                v_lead := pg_catalog.length(pg_catalog.substring(v_comment_body COLLATE pg_catalog."C", __STRICT_LEAD__));
+                v_allow_escapes := false;
+              END IF;
+              IF v_lead = v_body_len
+                 AND pg_catalog.strpos(v_comment_body, E'\\''') > 0
+                 AND pg_catalog.textregexeq(v_comment_body COLLATE pg_catalog."C", __ESCAPED_LIST__) THEN
+                v_lead := pg_catalog.length(pg_catalog.substring(v_comment_body COLLATE pg_catalog."C", __ESCAPED_LEAD__));
+                v_allow_escapes := true;
+              END IF;
+              IF v_lead < v_body_len THEN
+                v_raw_b64 := pg_catalog.split_part(pg_catalog.substr(v_comment_body, v_lead + 14), '''', 1);
+                IF NOT pg_catalog.textregexeq(
+                  pg_catalog.substr(v_comment_body, v_lead + 15 + pg_catalog.length(v_raw_b64)) COLLATE pg_catalog."C",
+                  CASE WHEN v_allow_escapes THEN __ESCAPED_REST__ ELSE __STRICT_REST__ END
+                ) THEN
+                  __INVALID_EXIT__
                 END IF;
-                v_pos := 1;
-                v_found_count := 0;
-                v_pair_ok := true;
-                v_raw_b64 := NULL;
-                WHILE v_pos <= v_body_len LOOP
-                  v_eq_pos := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_pos), '=''');
-                  IF v_eq_pos <= 1 THEN
-                    v_pair_ok := false;
-                    EXIT;
-                  END IF;
-                  v_pair_key := pg_catalog.substr(v_comment_body, v_pos, v_eq_pos - 1);
-                  v_key_check := CASE
-                    WHEN v_allow_escapes THEN pg_catalog.replace(v_pair_key, E'\\''', '')
-                    ELSE v_pair_key
-                  END;
-                  IF pg_catalog.textregexeq(v_key_check COLLATE pg_catalog."C", '[^A-Za-z0-9_.*~()!%-]') THEN
-                    v_pair_ok := false;
-                    EXIT;
-                  END IF;
-                  v_val_start := v_pos + v_eq_pos + 1;
-                  v_val_end := 0;
-                  IF v_allow_escapes AND v_pair_key <> 'auditstream' THEN
-                    v_scan_pos := v_val_start;
-                    WHILE v_scan_pos <= v_body_len LOOP
-                      v_quote_rel := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_scan_pos), '''');
-                      IF v_quote_rel = 0 THEN
-                        EXIT;
-                      END IF;
-                      v_q_idx := v_scan_pos + v_quote_rel - 1;
-                      IF v_quote_rel = 1 OR pg_catalog.substr(v_comment_body, v_q_idx - 1, 1) <> E'\\' THEN
-                        v_val_end := v_q_idx;
-                        EXIT;
-                      END IF;
-                      v_bs_prefix := pg_catalog.substr(v_comment_body, v_scan_pos, v_quote_rel - 1);
-                      IF (pg_catalog.length(v_bs_prefix) - pg_catalog.length(pg_catalog.rtrim(v_bs_prefix, E'\\'))) % 2 = 0 THEN
-                        v_val_end := v_q_idx;
-                        EXIT;
-                      END IF;
-                      v_scan_pos := v_q_idx + 1;
-                    END LOOP;
-                  ELSE
-                    v_quote_rel := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_val_start), '''');
-                    IF v_quote_rel > 0 THEN
-                      v_val_end := v_val_start + v_quote_rel - 1;
-                    END IF;
-                  END IF;
-                  IF v_val_end = 0 THEN
-                    v_pair_ok := false;
-                    EXIT;
-                  END IF;
-                  IF v_pair_key = 'auditstream' THEN
-                    v_found_count := v_found_count + 1;
-                    IF v_found_count = 1 THEN
-                      v_raw_b64 := pg_catalog.substr(v_comment_body, v_val_start, v_val_end - v_val_start);
-                    END IF;
-                  END IF;
-                  v_pos := v_val_end + 1;
-                  IF v_pos <= v_body_len THEN
-                    IF pg_catalog.substr(v_comment_body, v_pos, 1) <> ',' OR v_pos = v_body_len THEN
-                      v_pair_ok := false;
-                      EXIT;
-                    END IF;
-                    v_pos := v_pos + 1;
-                  END IF;
-                END LOOP;
-                IF v_pair_ok THEN
-                  IF v_found_count > 1 THEN
-                    __INVALID_EXIT__
-                  END IF;
-                  IF v_found_count = 1 THEN
-                    v_has_tag := true;
-                    EXIT;
-                  END IF;
-                END IF;
-              END LOOP;
+                v_has_tag := true;
+              END IF;
             END IF;
           END IF;
         END IF;
@@ -1078,7 +1057,12 @@ fn render_actor_resolution_body(targets: &ActorResolutionTargets<'_>) -> String 
         "{} := NULL; {} := NULL; {} := 'invalid'; {}",
         targets.actor_var, targets.context_var, targets.source_var, targets.exit_stmt
     );
-    let rendered = ACTOR_RESOLUTION_BODY_TEMPLATE
+    let rendered = sqlcommenter_patterns()
+        .iter()
+        .fold(
+            ACTOR_RESOLUTION_BODY_TEMPLATE.to_owned(),
+            |sql, (placeholder, pattern)| sql.replace(placeholder, pattern),
+        )
         .replace("__INVALID_EXIT__", &invalid_exit)
         .replace("__ACTOR__", targets.actor_var)
         .replace("__CONTEXT__", targets.context_var)

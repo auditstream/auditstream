@@ -148,6 +148,15 @@ fn generated_capture_and_resolve_actor_use_hot_path_optimizations() {
             sql.contains("v_p1 := pg_catalog.strpos(v_prefix, '/')"),
             "{name}() must include single-'/' fast path before reverse():\n{sql}"
         );
+        // The sqlcommenter list is matched with linear-time patterns instead of a loop that
+        // copied the rest of the body at each step, and nothing is kept between rows
+        // (ADR-0010).
+        assert!(
+            sql.contains(r#"pg_catalog.substring(v_comment_body COLLATE pg_catalog."C","#)
+                && !sql.contains("v_pos")
+                && !sql.contains("set_config("),
+            "{name}() must parse the comment body with linear-time patterns:\n{sql}"
+        );
     }
 
     // capture() inlines actor resolution directly (no cross-function call to resolve_actor()).
