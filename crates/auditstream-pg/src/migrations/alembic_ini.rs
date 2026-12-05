@@ -188,6 +188,7 @@ mod tests {
         alembic.ini | \n  script_location = db | db/versions
         app/alembic.ini | script_location = %(here)s/db | app/db/versions
         alembic.ini | script_location = 100%%/a | 100%/a/versions
+        alembic.ini | version_locations = /srv/v | /srv/v
         alembic.ini | version_locations = a b,c | several version locations (a, b, c)
         alembic.ini | version_locations =\n  x\n  y:z | several version locations (x, y, z)
         alembic.ini | script_location = app:db | package resource `app:db/versions`
@@ -200,7 +201,11 @@ mod tests {
             let text = format!("[alembic]\n{}\n", keys.replace(r"\n", "\n"));
             match AlembicConfig::parse(Path::new(ini), &text).and_then(|c| c.versions_dir()) {
                 Ok(dir) => assert_eq!(dir, Path::new(expected), "{case}"),
-                Err(err) => assert!(err.to_string().contains(expected), "{case}: {err}"),
+                // Expected errors are phrases; a bare path must be read, not merely named.
+                Err(err) => assert!(
+                    expected.contains(' ') && err.to_string().contains(expected),
+                    "{case}: {err}"
+                ),
             }
         }
 
@@ -213,5 +218,24 @@ mod tests {
         assert!(!recursive("[alembic]\nrecursive_version_locations = TRUE"));
         assert!(!recursive("[alembic]\nscript_location = alembic"));
         assert!(!recursive("[x]\nrecursive_version_locations = yes"));
+    }
+
+    /// F-047 (e): configparser keeps an indented line after a blank or comment line in the value
+    /// (Python 3.13: `version_locations = a\n\n  b` gives `'a\n\nb'`).
+    #[test]
+    fn continues_a_value_across_blank_and_comment_lines() {
+        for keys in [
+            "version_locations = a\n\n  b",
+            "version_locations = a\n# c\n  b",
+        ] {
+            let text = format!("[alembic]\n{keys}\n");
+            let err = AlembicConfig::parse(Path::new("alembic.ini"), &text)
+                .and_then(|c| c.versions_dir())
+                .expect_err(keys);
+            assert!(
+                err.to_string().contains("several version locations (a, b)"),
+                "{keys:?}: {err}"
+            );
+        }
     }
 }

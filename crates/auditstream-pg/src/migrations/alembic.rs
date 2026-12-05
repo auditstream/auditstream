@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use auditstream_core::CURRENT_SCHEMA_VERSION;
@@ -324,26 +325,78 @@ struct RevisionHeader {
     down_revisions: Vec<String>,
 }
 
+/// The whitespace Python's tokenizer skips between tokens and in indentation.
+const PY_BLANK: [char; 3] = [' ', '\t', '\x0c'];
+
 /// Reads the top-level `revision` and `down_revision` assignments of a revision file: a string,
 /// `None`, or a tuple or list of strings that may span lines, with an optional annotation.
 fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
+    // Python's tokenizer skips a UTF-8 byte order mark.
+    let original = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut revision = None;
     let mut down_revision = None;
-    let mut in_string: Option<&str> = None;
-    let mut offset = 0;
-    for line in source.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
-        let continues_a_string = in_string.is_some();
-        in_string = scan_line(line, in_string);
-        if continues_a_string {
+    // Whether the line holding the current statement is indented (in a block), and whether the
+    // block of the last top-level statement runs at module level (`if`, `try`, `with`...), unlike
+    // the body of a `def` or a `class`.
+    let mut indented = false;
+    let mut module_block = false;
+    // In a module-level block, the indentation of a `def` or `class` whose body is being skipped
+    // (each later line with code is deeper, or it would have ended the body).
+    let mut nested_def: Option<usize> = None;
+    let mut skip = false;
+    // Python joins the lines of a backslash continuation into one logical line; `joined` is the
+    // source with each continuation outside strings replaced by spaces, at the same offsets.
+    let (_, continuations) = statement_starts(original)?;
+    let mut joined = String::with_capacity(original.len());
+    let mut copied = 0;
+    for continuation in continuations {
+        joined.push_str(&original[copied..continuation.start]);
+        joined.extend(std::iter::repeat_n(' ', continuation.len()));
+        copied = continuation.end;
+    }
+    joined.push_str(&original[copied..]);
+    let source = joined.as_str();
+    let (starts, _) = statement_starts(source)?;
+    for (start, kind) in starts {
+        let line = &source[start..];
+        let code = line.trim_start_matches(PY_BLANK);
+        if kind == Start::Line {
+            // The indentation is the physical line's (a continuation is not indentation); a form
+            // feed resets its column, as in Python's tokenizer.
+            let physical = &original[start..];
+            let blank = &physical[..physical.len() - physical.trim_start_matches(PY_BLANK).len()];
+            let width = blank.len() - blank.rfind('\x0c').map_or(0, |at| at + 1);
+            indented = width > 0;
+            // A `def` or `class` line, with a one-line body, binds no module name.
+            let mut defines = false;
+            if !code.starts_with(['#', '\r', '\n']) && !code.is_empty() {
+                let keyword = compound_keyword(code.as_bytes());
+                defines = keyword.is_some_and(|k| matches!(k, b"def" | b"class" | b"async"));
+                if !indented {
+                    module_block = keyword.is_some() && !defines;
+                    nested_def = None;
+                } else if nested_def.is_none_or(|at| width <= at) {
+                    nested_def = defines.then_some(width);
+                }
+            }
+            skip = defines || (indented && (!module_block || nested_def.is_some()));
+        }
+        if skip {
             continue;
         }
+        let start = start + line.len() - code.len();
+        let line = &code[..code.find(['\r', '\n']).unwrap_or(code.len())];
         for (name, slot) in [
             ("revision", &mut revision),
             ("down_revision", &mut down_revision),
         ] {
             if let Some(rest) = assignment_value(line, name) {
+                if kind == Start::AfterColon || indented {
+                    return Err(format!(
+                        "`{name}` is assigned in the body of an `if`, `try` or other compound \
+                         statement, which this reader does not follow; assign it at the top level"
+                    ));
+                }
                 let value_start = start + line.len() - rest.len();
                 *slot = Some(
                     parse_value(&source[value_start..])
@@ -366,67 +419,231 @@ fn parse_revision(source: &str) -> Result<RevisionHeader, String> {
     })
 }
 
-/// Follows Python's tokenizer over `line`, which starts inside the triple-quoted string closed by
-/// `open` if any, and returns the string the next line starts in. Comments and one-line strings
-/// are skipped, so quotes inside them (a JSON manifest, a `#` note) open nothing.
-fn scan_line(line: &str, mut open: Option<&'static str>) -> Option<&'static str> {
-    let mut rest = line;
-    loop {
-        if let Some(delimiter) = open {
-            let end = find_unescaped(rest, delimiter)?;
-            rest = &rest[end + delimiter.len()..];
-            open = None;
+/// What [`statement_starts`] finds: where statements start, and the continuations.
+type Scan = (Vec<(usize, Start)>, Vec<Range<usize>>);
+
+/// Where a statement starts, in [`statement_starts`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// At the start of a line; indented, it is in a block.
+    Line,
+    /// After a `;` of a line that opens no compound statement: at the line's level.
+    AfterSemicolon,
+    /// After the `:` of a compound statement on the same line (`if x: ...`): its level depends on
+    /// what runs, which this reader does not follow.
+    AfterColon,
+}
+
+/// Byte offsets where a statement may start, as Python's tokenizer sees them: lines not inside
+/// a string (triple-quoted strings span lines, and a backslash escapes a quote even in a raw
+/// string) and not inside brackets, and the text after a `;` or a `:` outside brackets. Lines
+/// end at CR, CRLF or LF. The `{...}` fields of f-strings are read as code (see [`string_end`]). Brackets that do not balance or a string that does not
+/// close are an error: Python rejects such a file, and the reader does not guess. Also returns
+/// the byte ranges of the backslash continuations outside strings (`\` and its line break):
+/// [`parse_revision`] blanks them out and scans again, so the starts that count never follow
+/// one.
+fn statement_starts(source: &str) -> Result<Scan, String> {
+    let bytes = source.as_bytes();
+    let mut starts = vec![(0, Start::Line)];
+    let mut continuations = Vec::new();
+    let mut depth = 0_usize;
+    let mut colon = false;
+    let mut compound = compound_keyword(bytes).is_some();
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        i += 1;
+        match byte {
+            b'#' => {
+                i += bytes[i..]
+                    .iter()
+                    .take_while(|b| !matches!(b, b'\r' | b'\n'))
+                    .count();
+            }
+            b'\'' | b'"' => {
+                i = string_end(bytes, i - 1, 0).ok_or("a string is not closed")?;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or("a closing bracket has no opening one")?;
+            }
+            // Inside brackets, `;` is a syntax error and `:` a dict or slice colon. Out of a
+            // compound statement, `:` is an annotation's (`revision: str = ...`).
+            b';' => {
+                let kind = if colon {
+                    Start::AfterColon
+                } else {
+                    Start::AfterSemicolon
+                };
+                starts.push((i, kind));
+            }
+            b':' if depth == 0 && compound => {
+                colon = true;
+                starts.push((i, Start::AfterColon));
+            }
+            // A continuation: the next line belongs to this statement.
+            // (Out of a string, Python accepts a backslash only before a line break.)
+            b'\\' => continuations.push(i - 1..i + line_break_len(bytes, i)),
+            b'\r' | b'\n' => {
+                i += line_break_len(bytes, i - 1) - 1;
+                if depth == 0 {
+                    colon = false;
+                    compound = compound_keyword(&bytes[i..]).is_some();
+                    starts.push((i, Start::Line));
+                }
+            }
+            _ => {}
         }
-        let at = rest.find(['#', '"', '\''])?;
-        rest = &rest[at..];
-        if rest.starts_with('#') {
-            return None;
-        }
-        if let Some(delimiter) = ["\"\"\"", "'''"].into_iter().find(|d| rest.starts_with(d)) {
-            open = Some(delimiter);
-            rest = &rest[3..];
-        } else {
-            let end = find_unescaped(&rest[1..], &rest[..1])?;
-            rest = &rest[end + 2..];
-        }
+    }
+    if depth == 0 {
+        Ok((starts, continuations))
+    } else {
+        Err("a bracket is not closed at the end of the file".to_owned())
     }
 }
 
-/// Byte offset of the first `delimiter` in `text` that no backslash escapes.
-fn find_unescaped(text: &str, delimiter: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-        } else if bytes[i..].starts_with(delimiter.as_bytes()) {
-            return Some(i);
-        } else {
-            i += 1;
+/// The keywords that open a compound statement, whose `:` is followed by its body.
+const COMPOUND_KEYWORDS: [&[u8]; 14] = [
+    b"if", b"elif", b"else", b"for", b"while", b"try", b"except", b"finally", b"with", b"def",
+    b"class", b"async", b"match", b"case",
+];
+
+/// The compound-statement keyword that starts `code` (after blanks), if any.
+fn compound_keyword(code: &[u8]) -> Option<&[u8]> {
+    let code = &code[code
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\x0c'))
+        .count()..];
+    let (word, rest) = code.split_at(
+        code.iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+            .count(),
+    );
+    // `match` and `case` are keywords only at the head of a match statement, not as names.
+    let next = rest.iter().find(|b| !matches!(b, b' ' | b'\t' | b'\x0c'));
+    if matches!(word, b"match" | b"case") && next.is_none_or(|b| b"=.:;,)#\r\n".contains(b)) {
+        return None;
+    }
+    COMPOUND_KEYWORDS.contains(&word).then_some(word)
+}
+
+/// Python's tokenizer refuses this many nested f-strings (149 is the most Python 3.13 accepts);
+/// so does the reader, which follows them by recursion.
+const MAX_FSTRING_LEVEL: usize = 150;
+
+/// The offset just after the string literal whose opening quote is at `open`, or `None` when it
+/// does not close (a one-line string closes on its line, or Python rejects the file).
+/// In an f-string (or a template string, Python 3.14), a `{...}` replacement field is code, as
+/// Python 3.12's tokenizer reads it (PEP 701): it may hold strings with the same quote, brackets,
+/// comments and line breaks. `level` counts the f-strings this one is nested in.
+fn string_end(bytes: &[u8], open: usize, level: usize) -> Option<usize> {
+    let quote = bytes[open];
+    let triple = bytes[open..].starts_with(&[quote; 3]);
+    let fields = has_fields(&bytes[..open]);
+    let mut i = open + if triple { 3 } else { 1 };
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            // `\{` does not escape a field (Python warns, and the field opens).
+            b'\\' if !(fields && matches!(bytes.get(i + 1), Some(b'{' | b'}'))) => {
+                i += line_break_len(bytes, i + 1).max(1);
+            }
+            b'\r' | b'\n' if !triple => return None,
+            b'{' if fields && bytes.get(i + 1) == Some(&b'{') => i += 1,
+            b'{' if fields => {
+                i = field_end(bytes, i + 1, level + 1)?;
+                continue;
+            }
+            b if b == quote && (!triple || bytes[i..].starts_with(&[quote; 3])) => {
+                return Some(i + if triple { 3 } else { 1 });
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether the word just before a quote is a string prefix with `f` or `t` (`f`, `rf`, `Tr`...),
+/// not the end of a keyword such as `elif` (no other name can stand just before a string).
+fn has_fields(before: &[u8]) -> bool {
+    let word = before
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    let prefix = &before[before.len() - word..];
+    prefix.len() <= 2
+        && prefix.iter().all(|b| b"rRfFtT".contains(b))
+        && prefix.iter().any(|b| b"fFtT".contains(b))
+}
+
+/// The offset just after the `}` that closes the replacement field whose code starts at `i`, or
+/// `None` when it does not close. After a `:` outside brackets comes the format spec: text that
+/// may hold nested fields.
+fn field_end(bytes: &[u8], mut i: usize, level: usize) -> Option<usize> {
+    if level >= MAX_FSTRING_LEVEL {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut spec = false;
+    while let Some(&byte) = bytes.get(i) {
+        i += 1;
+        match byte {
+            // Brackets do not count in the format spec, so its depth stays 0.
+            b'}' if depth == 0 => return Some(i),
+            b'{' if spec => i = field_end(bytes, i, level + 1)?,
+            _ if spec => {}
+            b'#' => {
+                i += bytes[i..]
+                    .iter()
+                    .take_while(|b| !matches!(b, b'\r' | b'\n'))
+                    .count();
+            }
+            b'\'' | b'"' => i = string_end(bytes, i - 1, level)?,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+            b':' if depth == 0 => spec = true,
+            _ => {}
         }
     }
     None
 }
 
+/// The length of the line break (CRLF, CR or LF) at `at`, or 0.
+fn line_break_len(bytes: &[u8], at: usize) -> usize {
+    match bytes.get(at..).unwrap_or_default() {
+        [b'\r', b'\n', ..] => 2,
+        [b'\r' | b'\n', ..] => 1,
+        _ => 0,
+    }
+}
+
 /// When `line` assigns `name` at the top level (`name = ...` or `name: <annotation> = ...`),
 /// returns the text after the `=`.
 fn assignment_value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(name)?;
-    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
-        return None;
-    }
-    let rest = rest.trim_start_matches([' ', '\t']);
+    // A longer name (`revisions`, `revision_id`) fails below: no `:` or `=` follows it directly.
+    let rest = line.strip_prefix(name)?.trim_start_matches(PY_BLANK);
     let rest = if let Some(annotation) = rest.strip_prefix(':') {
+        // The `=` after the annotation: not one inside its brackets or strings, and none after a
+        // comment (a bare annotation assigns nothing).
+        let bytes = annotation.as_bytes();
         let mut depth = 0_i32;
-        let at = annotation.char_indices().find_map(|(i, c)| {
-            match c {
-                '[' | '(' => depth += 1,
-                ']' | ')' => depth -= 1,
-                '=' if depth == 0 => return Some(i),
+        let mut i = 0;
+        let at = loop {
+            match *bytes.get(i)? {
+                b'\'' | b'"' => {
+                    i = string_end(bytes, i, 0)?;
+                    continue;
+                }
+                b'#' => return None,
+                b'[' | b'(' => depth += 1,
+                b']' | b')' => depth -= 1,
+                b'=' if depth == 0 => break i,
                 _ => {}
             }
-            None
-        })?;
+            i += 1;
+        };
         &annotation[at..]
     } else {
         rest
@@ -438,7 +655,7 @@ fn assignment_value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 /// Parses `None`, a string literal, or a tuple or list of string literals at the start of `text`,
 /// and checks that only a comment follows on its line.
 fn parse_value(text: &str) -> Result<Option<Vec<String>>, String> {
-    let text = text.trim_start_matches([' ', '\t']);
+    let text = text.trim_start_matches(PY_BLANK);
     let (value, rest) = if let Some(rest) = text.strip_prefix("None") {
         (None, rest)
     } else if let Some(close) = match text.chars().next() {
@@ -466,8 +683,8 @@ fn parse_value(text: &str) -> Result<Option<Vec<String>>, String> {
         let (id, rest) = parse_string(text)?;
         (Some(vec![id]), rest)
     };
-    let tail = rest.split('\n').next().unwrap_or_default().trim();
-    if tail.is_empty() || tail.starts_with('#') {
+    let tail = rest.split(['\r', '\n']).next().unwrap_or_default().trim();
+    if tail.is_empty() || tail.starts_with(['#', ';']) {
         Ok(value)
     } else {
         Err(format!("unexpected `{tail}`"))
@@ -479,7 +696,7 @@ fn skip_blank(mut text: &str) -> &str {
     loop {
         text = text.trim_start();
         match text.strip_prefix('#') {
-            Some(comment) => text = comment.split_once('\n').map_or("", |(_, next)| next),
+            Some(comment) => text = comment.find(['\r', '\n']).map_or("", |at| &comment[at..]),
             None => return text,
         }
     }
@@ -497,7 +714,7 @@ fn parse_string(text: &str) -> Result<(String, &str), String> {
     let mut chars = text.char_indices().skip(1);
     while let Some((i, c)) = chars.next() {
         match c {
-            '\n' => break,
+            '\r' | '\n' => break,
             c if c == quote => return Ok((value, &text[i + 1..])),
             '\\' => match chars.next().map(|(_, e)| e) {
                 Some(e @ ('\\' | '\'' | '"')) => value.push(e),
@@ -562,7 +779,7 @@ mod tests {
         let pin = crate::ddl::pin_search_path_sql();
         assert!(pin.contains("set_config('search_path', 'pg_catalog, pg_temp', true)"));
         assert_eq!(escape_triple_quoted(&pin), pin);
-        assert_eq!(py_string("a\"b\nc"), "\"a\\\"b\\nc\"");
+        assert_eq!(py_string("a\"b\nc\td"), "\"a\\\"b\\nc\\td\"");
     }
 
     fn header(revision: &str, down: &[&str]) -> RevisionHeader {
@@ -614,7 +831,7 @@ mod tests {
             ),
             (
                 "revision = 'a\ndown_revision = None\n",
-                "one-line string literal",
+                "a string is not closed",
             ),
             (
                 "revision = 'a'\ndown_revision = ('b' 'c')\n",
@@ -625,6 +842,333 @@ mod tests {
             let err = parse_revision(source).expect_err(source);
             assert!(err.contains(why), "{source:?}: {err}");
         }
+    }
+
+    /// F-074 and F-047 (a): only top-level assignments count. Lines inside a string that spans
+    /// lines (with escaped delimiters) or inside brackets, after the header, are not; Python's
+    /// `ast` reads `r` and `p` from every source here.
+    #[test]
+    fn ignores_assignments_inside_strings_and_brackets_after_the_header() {
+        for tail in [
+            "NOTE = \"\"\"\nrevision = 'evil'\n\"\"\"\n",
+            "NOTE = '''\nrevision = 'evil2'\ndown_revision = 'evil3'\n'''\n",
+            "def upgrade():\n    \"\"\"\ndown_revision = 'zzz'\n\"\"\"\n    pass\n",
+            "def upgrade():\n    op.execute(\"\"\"\nUPDATE document SET\nrevision = revision + 1\n\"\"\")\n",
+            "X = \"\"\"a \\\"\"\" still open\nrevision = 'evil'\n\"\"\"\n",
+            "X = '''x\\''' still open\nrevision = 'evil'\n'''\n",
+            "X = r'''x\\''' still open\nrevision = 'evil'\n'''\n",
+            "X = 'one \\\nrevision = still the string'\n",
+            "X = dict(\nrevision='other'\n)\n",
+            "X = [\n    {'a': (\n1)},\nrevision := 'other',\n]\n",
+            "X = 1 + \\\n2\nY = f(\n'}',\ndown_revision = 2,\n)\n",
+            "# a comment with a bracket (\nrevision_note = 'x'  # ]\n",
+            "X = lambda \\\nrevision = 'evil': revision\n",
+        ] {
+            let source = format!("revision = 'r'\ndown_revision = 'p'\n{tail}");
+            assert_eq!(
+                parse_revision(&source),
+                Ok(header("r", &["p"])),
+                "{source:?}"
+            );
+        }
+        // After a closed bracket or string, assignments count again.
+        let later = "X = (\n1)\nY = '''\n'''\nrevision = 'r'\ndown_revision = 'p'\n";
+        assert_eq!(parse_revision(later), Ok(header("r", &["p"])));
+    }
+
+    /// F-045: Python's tokenizer ends a line at CR, CRLF or LF, and a form feed resets the
+    /// indentation column, so Python's `ast` reads the expected header from every source here.
+    #[test]
+    fn follows_python_line_ends_and_form_feed_indentation() {
+        for (source, expected) in [
+            (
+                "revision = '0002'\ndown_revision = '0001'\nX = 1  # x\rrevision = '0003'\n",
+                header("0003", &["0001"]),
+            ),
+            (
+                "revision = '0002'\ndown_revision = '0001'\n\x0crevision = '0003'\n",
+                header("0003", &["0001"]),
+            ),
+            (
+                "revision = '0002'\ndown_revision = '0001'\n  \x0crevision = '0003'\n",
+                header("0003", &["0001"]),
+            ),
+            (
+                "revision = 'r'\r\ndown_revision = (\r\n    'a',  # left\r\n    'b',\r\n)\r\n",
+                header("r", &["a", "b"]),
+            ),
+            (
+                "revision = 'r'\rdown_revision = 'p'  # c\rNOTE = '''\rrevision = 'evil'\r'''\r",
+                header("r", &["p"]),
+            ),
+            (
+                "revision = 'r'\r\ndown_revision = 'p'\r\nX = 'a \\\r\nrevision = b'\r\n\
+                 Y = 1 + \\\r\n2\r\ndef f():\r\n\x0c  revision = 'no'\r\n",
+                header("r", &["p"]),
+            ),
+            // A backslash continuation joins lines into one logical line.
+            (
+                "revision = 'old'\ndown_revision = 'p'\nrevision \\\n    = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'old'\ndown_revision = 'p'\nX = 1; \\\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'old'\ndown_revision = 'p'\n\\\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'old'\ndown_revision = \\\r\n  'p'\r\n",
+                header("old", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\ndef f():\n    \\\nrevision = 'no'\n",
+                header("r", &["p"]),
+            ),
+            // Python skips a UTF-8 byte order mark at the start of the file.
+            (
+                "\u{feff}revision = 'r'\ndown_revision = 'p'\n",
+                header("r", &["p"]),
+            ),
+            // A form feed is whitespace between tokens too.
+            (
+                "revision = '0002'\ndown_revision = '0001'\nrevision\x0c= '0003'\n",
+                header("0003", &["0001"]),
+            ),
+            (
+                "revision\x0c=\x0c'0002'\ndown_revision\x0c:\x0cstr\x0c=\x0c(\x0c'0001'\x0c,\x0c)\x0c# c\n",
+                header("0002", &["0001"]),
+            ),
+        ] {
+            assert_eq!(parse_revision(source), Ok(expected), "{source:?}");
+        }
+    }
+
+    /// After a `;`, a statement is at the level of its line. After a `:` on the same line the
+    /// reader cannot tell what Alembic reads, so it refuses the file instead of returning an older
+    /// id; so it does for brackets or strings that do not balance, which Python refuses too.
+    #[test]
+    fn reads_statements_after_a_semicolon_and_refuses_what_it_cannot_follow() {
+        for (source, expected) in [
+            (
+                "revision = '0002'\ndown_revision = '0001'\nX = 1; revision = '0003'\n",
+                header("0003", &["0001"]),
+            ),
+            (
+                "revision = 'r'; down_revision = 'p'  # c\n",
+                header("r", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\ndef f():\n    x = 1; revision = 'no'\n",
+                header("r", &["p"]),
+            ),
+            (
+                "revision: str = 'r0'\ndown_revision = 'p'\nX = {'a': 1}; revision = 'r'\nY = lambda: 0\n",
+                header("r", &["p"]),
+            ),
+            // An annotation's `:` opens no body.
+            (
+                "revision: str = 'r0'; down_revision = 'p'\n",
+                header("r0", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nx: revision = 'a'\n",
+                header("r", &["p"]),
+            ),
+            // `match` and `case` are keywords only in a match statement.
+            (
+                "match = lambda: 0; revision = 'r'\ndown_revision = 'p'\n",
+                header("r", &["p"]),
+            ),
+            // Nor does a `def` or a `class` inside a module-level block.
+            (
+                "revision = 'r'\ndown_revision = 'p'\nif True:\n    def f():\n        \
+                 revision = 'x'\n\n    # c\n        # c2\n    class A:\n        down_revision = 'y'\n",
+                header("r", &["p"]),
+            ),
+            // Nor does a `def` or `class` line with its one-line body.
+            (
+                "revision = 'r'\ndown_revision = 'p'\nif True:\n    def f(): revision = 'x'\n\
+                 class A: down_revision = 'y'\n",
+                header("r", &["p"]),
+            ),
+            // Blocks of `def` and `class` do not set module names.
+            (
+                "revision = 'r'\ndown_revision = 'p'\nclass A:\n    revision = 'no'\n@dec\n\
+                 def f():\n    revision = 'no'\nasync def g():\n    down_revision = 'no'\n",
+                header("r", &["p"]),
+            ),
+        ] {
+            assert_eq!(parse_revision(source), Ok(expected), "{source:?}");
+        }
+    }
+
+    /// The refusing half of `reads_statements_after_a_semicolon_and_refuses_what_it_cannot_follow`.
+    #[test]
+    fn refuses_compound_bodies_and_unbalanced_sources() {
+        for (source, why) in [
+            (
+                "revision = '0002'\ndown_revision = '0001'\nif True: revision = '0003'\n",
+                "`revision` is assigned in the body of",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nif X: pass; down_revision = 'z'\n",
+                "`down_revision` is assigned in the body of",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = 1\n\\\nif X: revision = 'no'\n",
+                "`revision` is assigned in the body of",
+            ),
+            (
+                "X = 0\nrevision = 'r'\ndown_revision = 'p'\nif X:\n    pass\nelse: revision = 'no'\n",
+                "`revision` is assigned in the body of",
+            ),
+            // The block form: Python runs the body at module level, also after a nested `def`.
+            (
+                "revision = 'r'\ndown_revision = 'p'\nif True:\n    def f():\n        pass\n\
+                 \x20   revision = 'y'\n",
+                "`revision` is assigned in the body of",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nif True:\n\n    # c\n    revision = 'evil'\n",
+                "`revision` is assigned in the body of",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\ntry:\n    pass\nexcept ImportError:\n\
+                 \x20   x = 1; down_revision = 'z'\n",
+                "`down_revision` is assigned in the body of",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = (\nrevision = 'r2'\n",
+                "not closed at the end",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = 1)\n",
+                "no opening one",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = '''open\n",
+                "a string is not closed",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f'{open\n",
+                "a string is not closed",
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = 'open\nY = 1'\n",
+                "a string is not closed",
+            ),
+        ] {
+            let err = parse_revision(source).expect_err(source);
+            assert!(err.contains(why), "{source:?}: {err}");
+        }
+    }
+
+    /// F-074, PEP 701: the `{...}` fields of an f-string are code, so a quote, a bracket or a
+    /// line break inside one neither ends the string nor counts at the top level. Python 3.13
+    /// (`runpy`) reads the expected header from every source here.
+    #[test]
+    fn reads_the_fields_of_f_strings_as_code() {
+        for (source, expected) in [
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"{dict(a='''\nrevision = 'evil'\n''')}\"  # '''\n",
+                header("r", &["p"]),
+            ),
+            (
+                "d = {'(': 1, ')': 2}\nrevision = 'old'\ndown_revision = 'p'\nA = f\"{d[\"(\"]}\"\n\
+                 revision = 'new'\nB = f\"{d[\")\"]}\"\n",
+                header("new", &["p"]),
+            ),
+            (
+                "X = f\"{d[\"(\"]}\"\nrevision = 'r2'\ndown_revision = 'p'\n",
+                header("r2", &["p"]),
+            ),
+            (
+                "X = f\"{'\"'}\"\nrevision = 'r'\ndown_revision = 'p'\n",
+                header("r", &["p"]),
+            ),
+            (
+                "x = 1\nrevision = 'r'\ndown_revision = 'p'\nX = f\"{x:{'('}>10}\"\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"{{'\"\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = 1\nrevision = 'r'\ndown_revision = 'p'\nX = f\"{x # (\n}\"\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = 1\nrevision = 'r'\ndown_revision = 'p'\nX = rf'\\{x}'\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "d = {'(': 1}\nrevision = 'r'\ndown_revision = 'p'\nX = rf\"\\{d[\"(\"]}\"\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"\\\"(\"\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = 1 if\"{(\" else 2\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"{ {\"(\": 1}[\"(\"] }\"\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "revision = 'r'\ndown_revision = 'p'\nX = f\"{ {\"a\": \"}(\"}[\"a\"] }\"\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = 1\nrevision = 'r'\ndown_revision = 'p'\nX = f\"{x:(>10}\"\nrevision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = 1\nrevision = 'r'\ndown_revision = 'p'\nX = f\"{x:{\"}\"}>10}\"\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = '0123'\nrevision = 'r'\ndown_revision = 'p'\nX = f\"{x[1:len(\"}(\")]}\"\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+            (
+                "x = 0\nrevision = 'r'\ndown_revision = 'p'\nif x: pass\nelif\"{\": pass\n\
+                 revision = 'new'\n",
+                header("new", &["p"]),
+            ),
+        ] {
+            assert_eq!(parse_revision(source), Ok(expected), "{source:?}");
+        }
+        // Python 3.13 accepts 149 nested f-strings and refuses 150; so does the reader.
+        let nested = |n: usize| {
+            format!(
+                "revision = 'r'\ndown_revision = 'p'\nX = {}1{}\n",
+                "f'{".repeat(n),
+                "}'".repeat(n)
+            )
+        };
+        assert_eq!(parse_revision(&nested(149)), Ok(header("r", &["p"])));
+        let err = parse_revision(&nested(150)).expect_err("too deep");
+        assert!(err.contains("a string is not closed"), "{err}");
+        // Python allows two levels of fields in a format spec; a deep chain is refused.
+        let spec = format!(
+            "revision = 'r'\ndown_revision = 'p'\nX = f'{{x:{}1{}'\n",
+            "{x:".repeat(149),
+            "}".repeat(150)
+        );
+        let err = parse_revision(&spec).expect_err("spec too deep");
+        assert!(err.contains("a string is not closed"), "{err}");
     }
 
     #[test]
@@ -764,6 +1308,84 @@ mod tests {
         assert!(
             err.contains("cannot parse the value of `revision`"),
             "{err}"
+        );
+    }
+
+    /// F-047 (b): two revisions naming each other have no head; init must refuse, not chain to None.
+    #[test]
+    fn reports_a_cycle_with_no_head() {
+        let dir = Scratch::new("cycle");
+        dir.file("0001_a.py", "a", "'b'")
+            .file("0002_b.py", "b", "'a'");
+        let err = dir.head(false).expect_err("cycle");
+        assert!(err.contains("form a cycle"), "{err}");
+    }
+
+    /// F-047 (d): `revision` must be one string, not a tuple of several.
+    #[test]
+    fn rejects_a_tuple_of_several_revision_ids() {
+        let err = parse_revision("revision = ('a', 'b')\ndown_revision = None\n")
+            .expect_err("two revision ids");
+        assert!(err.contains("single string"), "{err}");
+    }
+
+    /// F-047: an `=` inside the brackets of an annotation is not the assignment's.
+    #[test]
+    fn skips_an_equals_sign_inside_an_annotation() {
+        let source = "revision: Annotated[str, \"a=b\"] = 'r'\ndown_revision = 'p'\n";
+        assert_eq!(parse_revision(source), Ok(header("r", &["p"])));
+        // Nor one inside a string annotation, or after a bare annotation's comment; a bracket in
+        // a string does not count. Python reads `r` and `p` from each.
+        for source in [
+            "revision: \"#='evil'#\" = 'r'\ndown_revision = 'p'\n",
+            "revision = 'r'\ndown_revision = 'p'\nrevision: str  # = 'evil'\n",
+            "revision: Annotated[str, ']=('] = 'r'\ndown_revision = 'p'\n",
+            "revision: Annotated[str, dict(a=1)] = 'r'\ndown_revision = 'p'\n",
+        ] {
+            assert_eq!(
+                parse_revision(source),
+                Ok(header("r", &["p"])),
+                "{source:?}"
+            );
+        }
+    }
+
+    /// F-047 (c): a user revision whose id is `auditstream_<now>` in a file with another name must
+    /// make the writer pick another timestamp, or Alembic sees the id twice.
+    #[test]
+    fn avoids_a_user_revision_id_with_the_same_timestamp() {
+        use time::{Date, Month, PrimitiveDateTime, Time};
+        let now = PrimitiveDateTime::new(
+            Date::from_calendar_date(2026, Month::November, 26).expect("date"),
+            Time::from_hms(12, 0, 0).expect("time"),
+        )
+        .assume_utc();
+        let dir = Scratch::new("same_timestamp");
+        dir.file("0001_user.py", "auditstream_20261126120000", "None");
+        let options = MigrationOptions::new(
+            super::super::MigrationFormat::Alembic,
+            dir.0.clone(),
+            now,
+            crate::ddl::DdlOptions::default(),
+            vec![crate::triggers::TableTriggerSpec::new(
+                "public",
+                "invoice",
+                vec!["id".to_owned()],
+                Vec::new(),
+            )],
+        );
+        let Ok(Plan::New { path, rendered, .. }) = plan(&options) else {
+            panic!("expected a new revision");
+        };
+        assert!(
+            rendered.contains("\nrevision = \"auditstream_20261126120001\"\n"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("\ndown_revision = \"auditstream_20261126120000\"\n"));
+        assert!(
+            path.ends_with("20261126120001_auditstream.py"),
+            "{}",
+            path.display()
         );
     }
 }
