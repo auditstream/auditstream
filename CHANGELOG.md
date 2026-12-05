@@ -3,6 +3,18 @@
 All notable changes to Auditstream are documented in this file.
 
 
+## [0.2.7] - 2026-12-05
+
+### Features
+- **(pg)** write Alembic revisions of the generated statements ([#324](https://github.com/auditstream/auditstream/pull/324))
+- **(cli)** add init --migrations alembic and alembic.ini detection ([#325](https://github.com/auditstream/auditstream/pull/325))
+
+### Bug Fixes
+- **(pg)** read Alembic revision ids the way Python's tokenizer does ([#327](https://github.com/auditstream/auditstream/pull/327))
+- **(pg)** end the Alembic ini section at a header followed by a comment ([#328](https://github.com/auditstream/auditstream/pull/328))
+
+
+
 ## [0.2.6] - 2026-12-02
 
 ### Performance
