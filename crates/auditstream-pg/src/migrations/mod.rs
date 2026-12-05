@@ -6,6 +6,7 @@
 //! executes unchanged.
 
 mod alembic;
+mod alembic_ini;
 mod definition_digest;
 pub mod drizzle;
 pub mod prisma;
@@ -20,6 +21,8 @@ use auditstream_core::CURRENT_SCHEMA_VERSION;
 use serde_json::{Value, json};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
+
+pub use alembic_ini::AlembicConfig;
 
 use crate::ddl::{self, DdlOptions, quote_ident};
 use crate::triggers::{self, TableTriggerSpec, TriggerOptions};
