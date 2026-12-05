@@ -12,6 +12,7 @@
 //!   container per major version (`AUDITSTREAM_TEST_PG`, defaulting to
 //!   [`DEFAULT_PG_MAJOR`]).
 
+pub mod alembic;
 pub mod hijack;
 mod server;
 

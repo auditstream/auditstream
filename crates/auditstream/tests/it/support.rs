@@ -7,7 +7,7 @@ use std::{env, fs};
 use auditstream_pg::ddl::{self, DdlOptions};
 use auditstream_pg::migrations::{self, drizzle::STATEMENT_BREAKPOINT};
 use auditstream_pg::triggers::TableTriggerSpec;
-use auditstream_testkit::TestDb;
+use auditstream_testkit::{TestDb, alembic};
 
 /// Builds a fresh `auditstream` [`Command`] with all `AUDITSTREAM_*` variables and `DATABASE_URL` removed.
 pub(crate) fn auditstream_std_cmd() -> Command {
@@ -39,11 +39,42 @@ pub(crate) async fn apply_generated_migration(db: &TestDb, format: &str, path: &
         db.execute_statements(&chunks)
             .await
             .expect("apply Drizzle migration");
+    } else if format == "alembic" {
+        // `alembic upgrade head`: one transaction, one `exec_driver_sql` call per statement.
+        db.execute_statements(&alembic::statement_sql(&sql))
+            .await
+            .expect("apply Alembic revision");
     } else {
         db.execute_batch(&sql)
             .await
             .expect("apply Prisma/SQL migration");
     }
+}
+
+/// The project of `alembic init --template generic alembic`: `alembic.ini` at the root, whose
+/// `script_location` is `%(here)s/alembic`, and the versions directory `alembic/versions`.
+pub(crate) fn alembic_init_layout(dir: &Path) {
+    fs::create_dir_all(dir.join("alembic/versions")).expect("create alembic/versions");
+    fs::write(
+        dir.join("alembic.ini"),
+        "# A generic, single-database configuration.\n\n[alembic]\n\
+         script_location = %(here)s/alembic\n\
+         prepend_sys_path = .\n\
+         path_separator = os\n\
+         sqlalchemy.url = driver://user:pass@localhost/dbname\n\n\
+         [loggers]\nkeys = root,sqlalchemy,alembic\n",
+    )
+    .expect("write alembic.ini");
+}
+
+/// The path of the migration file among the lines `auditstream init` printed.
+pub(crate) fn generated_migration(dir: &Path, stdout: &str) -> std::path::PathBuf {
+    stdout
+        .lines()
+        .map(str::trim)
+        .map(|l| dir.join(l))
+        .find(|p| p.extension().is_some_and(|e| e == "sql" || e == "py"))
+        .expect("generated migration path")
 }
 
 /// `plain_sql` migration at tag `auditstream-v0.1.0`, whose `log_event()` only checks the length

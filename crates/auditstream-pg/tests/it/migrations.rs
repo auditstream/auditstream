@@ -10,7 +10,7 @@ use auditstream_pg::migrations::{
 };
 use auditstream_pg::triggers::TableTriggerSpec;
 use auditstream_pg::verify::{self, VerifyOptions};
-use auditstream_testkit::{TestDb, hijack};
+use auditstream_testkit::{TestDb, alembic, hijack};
 use sqlx::postgres::PgConnection;
 use sqlx::{AssertSqlSafe, Connection, Executor};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
@@ -83,7 +83,29 @@ async fn execute_drizzle_chunks(conn: &mut PgConnection, sql: &str) -> Result<()
     Ok(())
 }
 
+/// Applies an Alembic revision as `alembic upgrade head` does: Alembic opens one transaction
+/// (transactional DDL on PostgreSQL) and `upgrade()` sends each statement on its own with
+/// `exec_driver_sql`, without parameters.
+async fn apply_alembic_revision(conn: &mut PgConnection, revision: &str) {
+    let mut tx = conn.begin().await.expect("begin Alembic upgrade");
+    for sql in alembic::statement_sql(revision) {
+        tx.execute(AssertSqlSafe(sql))
+            .await
+            .expect("apply Alembic revision");
+    }
+    tx.commit().await.expect("commit Alembic upgrade");
+}
+
+/// The SQL a migration file holds: the file itself, or the statements of an Alembic revision.
+fn migration_sql(format: MigrationFormat, text: String) -> String {
+    match format {
+        MigrationFormat::Alembic => alembic::statement_sql(&text).join("\n"),
+        _ => text,
+    }
+}
+
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn autocommit_migrations_fail_before_ddl_even_with_configured_lock_timeout() {
     let _lock = TestDb::cluster_lock().await.expect("cluster lock");
     let db = TestDb::new().await.expect("create TestDb");
@@ -113,6 +135,20 @@ async fn autocommit_migrations_fail_before_ddl_even_with_configured_lock_timeout
     } = migrations::preview(&prisma_options).expect("preview prisma")
     else {
         panic!("expected new prisma migration");
+    };
+    let alembic_options = MigrationOptions::new(
+        MigrationFormat::Alembic,
+        dir.path(),
+        fixed_time(),
+        DdlOptions::default(),
+        vec![],
+    );
+    let PreviewOutcome::Sql {
+        sql: alembic_revision,
+        ..
+    } = migrations::preview(&alembic_options).expect("preview alembic")
+    else {
+        panic!("expected new alembic revision");
     };
 
     // An autocommit runner loses the pinned search_path after the first statement; the second
@@ -183,6 +219,28 @@ async fn autocommit_migrations_fail_before_ddl_even_with_configured_lock_timeout
         "{prisma_err}"
     );
 
+    // An Alembic `env.py` that autocommits (`isolation_level="AUTOCOMMIT"`), run under
+    // `PGOPTIONS='-c search_path=pg_catalog,pg_temp'` as init.md advises: the pin check passes,
+    // and the transaction guard rejects every statement that would change anything.
+    let mut outcomes = Vec::new();
+    for statement in alembic::statement_sql(&alembic_revision) {
+        outcomes.push(
+            configured
+                .execute(AssertSqlSafe(statement))
+                .await
+                .map(|_| ()),
+        );
+    }
+    assert!(outcomes[0].is_ok() && outcomes[1].is_ok(), "{outcomes:?}");
+    let alembic_err = outcomes
+        .iter()
+        .find_map(|o| o.as_ref().err())
+        .expect("the transaction guard must reject autocommit Alembic statements");
+    assert!(
+        alembic_err.to_string().contains("single transaction"),
+        "{alembic_err}"
+    );
+
     let schema_exists: bool =
         sqlx::query_scalar("SELECT to_regnamespace('auditstream') IS NOT NULL")
             .fetch_one(&mut configured)
@@ -193,12 +251,13 @@ async fn autocommit_migrations_fail_before_ddl_even_with_configured_lock_timeout
         "rejected autocommit migrations must leave the schema untouched"
     );
 
-    apply_drizzle_chunks(&mut configured, &drizzle_sql).await;
+    apply_alembic_revision(&mut configured, &alembic_revision).await;
     let installed: bool = sqlx::query_scalar("SELECT to_regnamespace('auditstream') IS NOT NULL")
         .fetch_one(&mut configured)
         .await
         .expect("check schema after transactional run");
     assert!(installed);
+    apply_drizzle_chunks(&mut configured, &drizzle_sql).await;
 }
 
 #[tokio::test]
@@ -270,7 +329,17 @@ async fn apply_and_probe_search_path(
                 .await
                 .expect("apply SQL migration");
         }
-        MigrationFormat::Alembic => unreachable!("Alembic revisions are not SQL scripts"),
+        // Alembic runs `upgrade()` and then its own `UPDATE alembic_version` in one transaction.
+        MigrationFormat::Alembic => {
+            let mut run = conn.begin().await.expect("begin Alembic run");
+            for statement in alembic::statement_sql(sql) {
+                run.execute(AssertSqlSafe(statement))
+                    .await
+                    .expect("apply Alembic revision");
+            }
+            run.execute(PROBE).await.expect("probe search_path");
+            run.commit().await.expect("commit Alembic run");
+        }
     }
     sqlx::query_scalar("SELECT pg_catalog.current_setting('auditstream_test.after')")
         .fetch_one(&mut *conn)
@@ -345,6 +414,7 @@ async fn generated_migrations_bind_no_planted_object_under_a_hostile_search_path
             Some(DrizzleLayout::V1),
         ),
         ("sql", MigrationFormat::Sql, None),
+        ("alembic", MigrationFormat::Alembic, None),
     ] {
         let dir = ScratchDir::new(&format!("hostile_{label}"));
         let mut opts = MigrationOptions::new(
@@ -507,6 +577,9 @@ async fn runners_that_ignore_errors_stop_at_the_pin_check_before_any_change() {
     };
     let prisma_sql = preview_sql(MigrationFormat::Prisma);
     let drizzle_sql = preview_sql(MigrationFormat::Drizzle);
+    // An Alembic `env.py` that autocommits (`isolation_level="AUTOCOMMIT"`) sends each statement
+    // of `upgrade()` on its own.
+    let alembic_revision = preview_sql(MigrationFormat::Alembic);
     let sequences: Vec<(&str, Vec<String>)> = vec![
         (
             "prisma",
@@ -519,6 +592,7 @@ async fn runners_that_ignore_errors_stop_at_the_pin_check_before_any_change() {
                 .map(str::to_owned)
                 .collect(),
         ),
+        ("alembic", alembic::statement_sql(&alembic_revision)),
         (
             "install_statements",
             migrations::install_statements(&DdlOptions::default(), &fixture_tables())
@@ -609,7 +683,11 @@ async fn a_planted_type_cannot_skip_the_pin_check() {
                                 CREATE DOMAIN public.text AS pg_catalog.text CHECK (public.reject_path(VALUE));";
     let _lock = TestDb::cluster_lock().await.expect("cluster lock");
     let dir = ScratchDir::new("planted_type");
-    for format in [MigrationFormat::Prisma, MigrationFormat::Drizzle] {
+    for format in [
+        MigrationFormat::Prisma,
+        MigrationFormat::Drizzle,
+        MigrationFormat::Alembic,
+    ] {
         let label = format!("{format:?}");
         let options = MigrationOptions::new(
             format,
@@ -622,9 +700,12 @@ async fn a_planted_type_cannot_skip_the_pin_check() {
         else {
             panic!("expected a new migration");
         };
-        let separator = match format {
-            MigrationFormat::Drizzle => STATEMENT_BREAKPOINT,
-            _ => ";\n\n",
+        let stmts = match format {
+            MigrationFormat::Drizzle => {
+                sql.split(STATEMENT_BREAKPOINT).map(str::to_owned).collect()
+            }
+            MigrationFormat::Alembic => alembic::statement_sql(&sql),
+            _ => sql.split(";\n\n").map(str::to_owned).collect::<Vec<_>>(),
         };
 
         let mut db = TestDb::new().await.expect("create TestDb");
@@ -641,7 +722,7 @@ async fn a_planted_type_cannot_skip_the_pin_check() {
             .await
             .expect("connect runner");
         let mut outcomes = Vec::new();
-        for stmt in sql.split(separator) {
+        for stmt in stmts {
             outcomes.push(runner.execute(AssertSqlSafe(stmt)).await.map(|_| ()));
         }
         assert_eq!(
@@ -688,19 +769,34 @@ async fn assert_loose_runner_stays_pinned(trigger: &str) {
                           CREATE TABLE public.line_item (id int PRIMARY KEY, invoice_id int, qty int);";
     let _lock = TestDb::cluster_lock().await.expect("cluster lock");
     let dir = ScratchDir::new("unended_sessions");
-    let options = MigrationOptions::new(
-        MigrationFormat::Prisma,
-        dir.path(),
-        fixed_time(),
-        DdlOptions::default(),
-        fixture_tables(),
-    );
-    let PreviewOutcome::Sql { sql, .. } = migrations::preview(&options).expect("preview") else {
-        panic!("expected a new migration");
+    let preview = |format| {
+        let options = MigrationOptions::new(
+            format,
+            dir.path(),
+            fixed_time(),
+            DdlOptions::default(),
+            fixture_tables(),
+        );
+        let PreviewOutcome::Sql { sql, .. } = migrations::preview(&options).expect("preview")
+        else {
+            panic!("expected a new migration");
+        };
+        sql
     };
-    let stmts: Vec<&str> = sql.split(";\n\n").collect();
+    let prisma = preview(MigrationFormat::Prisma);
+    // The statements of the Alembic revision, as an `env.py` that autocommits sends them.
+    let sequences: [(&str, Vec<String>); 2] = [
+        ("prisma", prisma.split(";\n\n").map(str::to_owned).collect()),
+        (
+            "alembic",
+            alembic::statement_sql(&preview(MigrationFormat::Alembic)),
+        ),
+    ];
 
-    {
+    let kind = trigger;
+    for (format, stmts) in sequences {
+        let trigger = format!("{kind}_{format}");
+        let trigger = trigger.as_str();
         let mut db = TestDb::new().await.expect("create TestDb");
         db.execute_batch(TABLES).await.expect("create tables");
         db.plant_search_path_hijacks()
@@ -719,7 +815,7 @@ async fn assert_loose_runner_stays_pinned(trigger: &str) {
         ))
         .await
         .expect("create role");
-        let runner_url = if trigger == "revoked_terminate" {
+        let runner_url = if kind == "revoked_terminate" {
             db.execute(
                 "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_terminate_backend(integer, bigint) FROM PUBLIC",
             )
@@ -742,9 +838,14 @@ async fn assert_loose_runner_stays_pinned(trigger: &str) {
             .expect("connect runner");
         let mut outcomes = Vec::with_capacity(stmts.len());
         for stmt in &stmts {
-            outcomes.push(runner.execute(AssertSqlSafe(*stmt)).await.map(|_| ()));
+            outcomes.push(
+                runner
+                    .execute(AssertSqlSafe(stmt.clone()))
+                    .await
+                    .map(|_| ()),
+            );
         }
-        if trigger == "database_role" {
+        if kind == "database_role" {
             let code = outcomes[1]
                 .as_ref()
                 .err()
@@ -776,7 +877,7 @@ async fn assert_loose_runner_stays_pinned(trigger: &str) {
                 ["0"],
                 "{trigger}: the migration installed something"
             );
-            return;
+            continue;
         }
         assert!(
             outcomes[1].is_ok(),
@@ -805,6 +906,134 @@ async fn assert_loose_runner_stays_pinned(trigger: &str) {
             "{trigger}: the role became a superuser"
         );
     }
+}
+
+/// A `CREATEROLE` migrator that owns the database, not a superuser, runs `alembic upgrade head`
+/// on a revision chained to the application's own: in one transaction it installs capture and
+/// keeps no membership in the owner role, and an `env.py` that autocommits each statement stops
+/// at the pin check before any change.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn alembic_revision_applies_as_a_non_superuser_migrator_and_stops_in_autocommit() {
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+    let mut db = TestDb::non_superuser().await.expect("create TestDb");
+    let migrator = db.role_name().expect("migrator role").to_owned();
+    let owner = auditstream_pg::ddl::default_owner_role(db.database_name());
+    db.track_role(owner.clone());
+    db.execute_batch(
+        "CREATE TABLE public.invoice (id int PRIMARY KEY, status text, password_hash text); \
+         CREATE TABLE public.line_item (id int PRIMARY KEY, invoice_id int, qty int);",
+    )
+    .await
+    .expect("create tables");
+    let dir = ScratchDir::new("alembic_migrator");
+    fs::write(
+        dir.path().join("0001_init.py"),
+        "revision = \"0001\"\ndown_revision = None\n",
+    )
+    .expect("seed revision 0001");
+    let options = MigrationOptions::new(
+        MigrationFormat::Alembic,
+        dir.path(),
+        fixed_time(),
+        DdlOptions::default(),
+        fixture_tables(),
+    );
+    let WriteOutcome::Written { files, .. } = migrations::write(&options).expect("write") else {
+        panic!("expected a new revision");
+    };
+    let revision = fs::read_to_string(&files[0]).expect("read revision");
+    assert!(revision.contains("down_revision = \"0001\"\n"));
+
+    let mut autocommit = PgConnection::connect(db.url()).await.expect("connect");
+    let mut outcomes = Vec::new();
+    for statement in alembic::statement_sql(&revision) {
+        outcomes.push(
+            autocommit
+                .execute(AssertSqlSafe(statement))
+                .await
+                .map(|_| ()),
+        );
+    }
+    assert!(outcomes[0].is_ok(), "{:?}", outcomes[0]);
+    let stop = outcomes[1]
+        .as_ref()
+        .expect_err("the pin check must end the session");
+    assert!(
+        stop.to_string().contains("terminating connection"),
+        "{stop}"
+    );
+    assert!(outcomes[2..].iter().all(Result::is_err));
+    assert_eq!(
+        db.query_strings("SELECT COALESCE(to_regnamespace('auditstream')::text, 'none')")
+            .await
+            .expect("look up the audit schema"),
+        ["none"]
+    );
+
+    let mut conn = PgConnection::connect(db.url()).await.expect("connect");
+    apply_alembic_revision(&mut conn, &revision).await;
+    // `pg_has_role(..., 'SET')` is PostgreSQL 16 or later: try `SET ROLE` itself.
+    let inherits: bool = sqlx::query_scalar("SELECT pg_has_role($1, $2, 'USAGE')")
+        .bind(&migrator)
+        .bind(&owner)
+        .fetch_one(&mut conn)
+        .await
+        .expect("read the migrator's membership");
+    assert!(!inherits, "the self-grant must be revoked");
+    let set_role = conn
+        .execute(AssertSqlSafe(format!("SET ROLE {}", quote_ident(&owner))))
+        .await
+        .expect_err("the migrator must not become the owner role");
+    assert_eq!(
+        set_role
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::code)
+            .as_deref(),
+        Some("42501"),
+        "{set_role}"
+    );
+    let schema_owner: String = sqlx::query_scalar(
+        "SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname = 'auditstream'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .expect("read the audit schema's owner");
+    assert_eq!(schema_owner, owner);
+    conn.execute(
+        "INSERT INTO public.invoice VALUES (1, 'open', 'secret') \
+         /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzEifQ'*/",
+    )
+    .await
+    .expect("a captured write as the table owner");
+    // The migrator keeps no privilege on the history; the triggers are the catalog's to show.
+    let triggered: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT tgrelid::regclass::text FROM pg_trigger \
+          WHERE NOT tgisinternal AND tgname LIKE 'auditstream%' ORDER BY 1",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .expect("read the capture triggers");
+    assert_eq!(triggered, ["invoice", "line_item"]);
+    // The history, read as the superuser on the same database.
+    let (server, query) = db
+        .admin_url()
+        .split_once('?')
+        .map_or((db.admin_url(), None), |(s, q)| (s, Some(q)));
+    let (server, _) = server.rsplit_once('/').expect("database in the admin URL");
+    let query = query.map(|q| format!("?{q}")).unwrap_or_default();
+    let admin_url = format!("{server}/{}{query}", db.database_name());
+    let mut admin = PgConnection::connect(&admin_url)
+        .await
+        .expect("connect as admin");
+    let recorded: Vec<String> = sqlx::query_scalar(
+        "SELECT (actor->>'id') || ' ' || actor_source || ' ' || table_name FROM auditstream.changes",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .expect("read the history");
+    assert_eq!(recorded, ["usr_1 comment invoice"]);
+    admin.close().await.expect("close admin");
 }
 
 /// Prisma's schema engine sends each migration file as one script, then records the outcome
@@ -1762,53 +1991,28 @@ fn snapshot_plain_sql_migration() {
     insta::assert_snapshot!("plain_sql", plain_sql);
 }
 
-/// Reads the `STATEMENTS` tuple of an Alembic revision back into the SQL it holds, undoing the
-/// writer's escaping (`\\`, `\"`, `\r`, `\xNN`). Also returns the revision with each statement
-/// cut to its first line, except the `search_path` pin, its check and its restore, as an outline
-/// small enough to snapshot.
+/// Reads the `STATEMENTS` tuple of an Alembic revision back into the SQL it holds. Also returns
+/// the revision with each statement cut to its first line, except the `search_path` pin, its
+/// check and its restore, as an outline small enough to snapshot.
 fn read_alembic_statements(revision: &str) -> (Vec<String>, String) {
-    let (head, mut rest) = revision
-        .split_once("STATEMENTS = (\n")
-        .expect("STATEMENTS tuple");
-    let mut statements = Vec::new();
-    let mut outline = format!("{head}STATEMENTS = (\n");
-    while let Some(body) = rest.strip_prefix("    \"\"\"") {
-        let mut sql = String::new();
-        let mut chars = body.char_indices();
-        let end = loop {
-            match chars.next().expect("unterminated statement") {
-                (i, '"') => break i,
-                (_, '\\') => match chars.next().expect("escape").1 {
-                    'r' => sql.push('\r'),
-                    'x' => {
-                        let hex: String = chars.by_ref().take(2).map(|(_, c)| c).collect();
-                        sql.push(char::from(u8::from_str_radix(&hex, 16).expect("hex")));
-                    }
-                    c @ ('\\' | '"') => sql.push(c),
-                    other => panic!("unexpected escape \\{other}"),
-                },
-                (_, c) => sql.push(c),
-            }
-        };
-        let text = &body[..end];
-        rest = body[end..]
-            .strip_prefix("\"\"\",\n")
-            .expect("statement ends with \"\"\",");
+    let statements = alembic::statements(revision);
+    let mut outline = String::with_capacity(revision.len());
+    let mut copied = 0;
+    for (i, statement) in statements.iter().enumerate() {
+        let start = statement.literal.as_ptr().addr() - revision.as_ptr().addr();
+        outline.push_str(&revision[copied..start]);
+        copied = start + statement.literal.len();
         // The pin, its check and the final restore stay whole; the others keep their first line.
-        let shown = if statements.len() < 2 || rest.starts_with(")\n") {
-            text.to_owned()
-        } else if let Some((first, _)) = text.split_once('\n') {
-            format!("{first} …")
-        } else {
-            text.to_owned()
-        };
-        outline.push_str("    \"\"\"");
-        outline.push_str(&shown);
-        outline.push_str("\"\"\",\n");
-        statements.push(sql);
+        match statement.literal.split_once('\n') {
+            Some((first, _)) if i >= 2 && i + 1 < statements.len() => {
+                outline.push_str(first);
+                outline.push_str(" …");
+            }
+            _ => outline.push_str(statement.literal),
+        }
     }
-    outline.push_str(rest);
-    (statements, outline)
+    outline.push_str(&revision[copied..]);
+    (statements.into_iter().map(|s| s.sql).collect(), outline)
 }
 
 /// The statements themselves are in the `plain_sql` snapshot; this one keeps what is Alembic's.
@@ -1901,6 +2105,7 @@ fn rerunning_same_selection_is_up_to_date_and_changed_selection_adds_and_drops_w
             Some(DrizzleLayout::V1),
         ),
         ("sql", MigrationFormat::Sql, None),
+        ("alembic", MigrationFormat::Alembic, None),
     ] {
         let dir = ScratchDir::new(label);
         let mut opts =
@@ -1958,7 +2163,10 @@ fn rerunning_same_selection_is_up_to_date_and_changed_selection_adds_and_drops_w
             first_sql_bytes
         );
 
-        let second_sql = fs::read_to_string(&second_files[0]).expect("read second sql");
+        let second_sql = migration_sql(
+            format,
+            fs::read_to_string(&second_files[0]).expect("read second sql"),
+        );
         assert!(
             second_sql
                 .contains(r#"DROP TRIGGER IF EXISTS auditstream_insert ON "public"."line_item""#),
@@ -1989,6 +2197,7 @@ fn reordered_or_duplicate_excluded_columns_stay_up_to_date() {
             Some(DrizzleLayout::V1),
         ),
         ("sql", MigrationFormat::Sql, None),
+        ("alembic", MigrationFormat::Alembic, None),
     ] {
         let dir = ScratchDir::new(&format!("canon_excl_{label}"));
         let initial = vec![TableTriggerSpec::new(
@@ -2009,7 +2218,10 @@ fn reordered_or_duplicate_excluded_columns_stay_up_to_date() {
         else {
             panic!("{label}: expected Written");
         };
-        let sql = fs::read_to_string(&files[0]).expect("read migration");
+        let sql = migration_sql(
+            format,
+            fs::read_to_string(&files[0]).expect("read migration"),
+        );
         assert!(
             sql.contains(r#"["a_token","z_secret"]"#),
             "{label}: expected sorted, deduplicated excluded_columns in trigger args"
@@ -2052,6 +2264,7 @@ fn preview_renders_identical_sql_without_modifying_filesystem_and_detects_up_to_
             Some(DrizzleLayout::V1),
         ),
         ("sql", MigrationFormat::Sql, None),
+        ("alembic", MigrationFormat::Alembic, None),
     ] {
         let scratch = ScratchDir::new(&format!("preview_{label}"));
         let target_dir = scratch.path().join("migrations_not_yet_created");
@@ -2125,6 +2338,7 @@ fn preview_renders_identical_sql_without_modifying_filesystem_and_detects_up_to_
             changed_drops,
             vec![("public".to_owned(), "line_item".to_owned())]
         );
+        let changed_sql = migration_sql(format, changed_sql);
         assert!(
             changed_sql
                 .contains(r#"DROP TRIGGER IF EXISTS auditstream_insert ON "public"."line_item""#)
@@ -2161,6 +2375,7 @@ async fn live_postgres_applies_each_format_twice_and_handles_removed_table_selec
             Some(DrizzleLayout::V1),
         ),
         ("sql", MigrationFormat::Sql, None),
+        ("alembic", MigrationFormat::Alembic, None),
     ] {
         let db = TestDb::new().await.expect("create TestDb");
         let admin_url = db.admin_url().to_owned();
@@ -2233,7 +2448,9 @@ async fn live_postgres_applies_each_format_twice_and_handles_removed_table_selec
                 MigrationFormat::Drizzle => {
                     apply_drizzle_chunks(&mut admin, &mig1_sql).await;
                 }
-                MigrationFormat::Alembic => unreachable!("Alembic revisions are not SQL scripts"),
+                MigrationFormat::Alembic => {
+                    apply_alembic_revision(&mut admin, &mig1_sql).await;
+                }
             }
             let (during, after): (String, String) = sqlx::query_as(
                 "SELECT current_setting('test.observed_timeout'), current_setting('lock_timeout')",
@@ -2312,7 +2529,9 @@ async fn live_postgres_applies_each_format_twice_and_handles_removed_table_selec
             MigrationFormat::Drizzle => {
                 apply_drizzle_chunks(&mut admin, &mig2_sql).await;
             }
-            MigrationFormat::Alembic => unreachable!("Alembic revisions are not SQL scripts"),
+            MigrationFormat::Alembic => {
+                apply_alembic_revision(&mut admin, &mig2_sql).await;
+            }
         }
 
         // Write to `line_item` (must NOT be captured) and `invoice` (MUST still be captured).
