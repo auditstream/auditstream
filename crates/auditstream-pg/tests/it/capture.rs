@@ -1111,6 +1111,99 @@ async fn bulk_10000_row_update_and_multirow_insert_delete_capture_every_row_with
     assert_eq!(del_actor_matches, 1_000);
 }
 
+/// A sqlcommenter list of 550 pairs with escaped quotes (3.9 KB) used to take quadratic time to
+/// parse, again for every changed row, so 1,000 rows took about 30 seconds. The parse is now
+/// linear in the length of the comment.
+#[tokio::test]
+async fn a_long_escaped_sqlcommenter_comment_on_a_1000_row_update_finishes_within_two_seconds() {
+    let mut fx = CaptureFixture::kit_default().await;
+    fx.exec_app(
+        "INSERT INTO invoice (id, status, total, password_hash) \
+         SELECT g, 'new', g, 's' FROM generate_series(1, 1000) AS g",
+    )
+    .await;
+
+    let pairs = vec!["a='\\''"; 550].join(",");
+    let tagged = format!("{pairs},auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'");
+    // The comment from the report: its last pair is not well formed, so it carries no tag.
+    let untagged = format!("{pairs},auditstream='x\\''");
+    for (body, actor_id, actor_source) in [
+        (&tagged, Some("usr_42"), Some("comment")),
+        (&untagged, None, None),
+    ] {
+        let start_id = fx.max_change_id().await;
+        let mut tx = fx.app_conn.begin().await.expect("begin tx");
+        tx.execute("SET LOCAL statement_timeout = '2s'")
+            .await
+            .expect("set statement_timeout");
+        tx.execute(AssertSqlSafe(format!(
+            "UPDATE invoice SET total = total + 1 /*{body}*/"
+        )))
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "1,000-row UPDATE with a {}-byte comment: {e}",
+                body.len() + 4
+            )
+        });
+        tx.commit().await.expect("commit tx");
+
+        let (count, matching): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (\
+               WHERE actor->>'id' IS NOT DISTINCT FROM $2 \
+                 AND actor_source IS NOT DISTINCT FROM $3\
+             ) \
+             FROM auditstream.changes WHERE id > $1 AND op = 'UPDATE'",
+        )
+        .bind(start_id)
+        .bind(actor_id)
+        .bind(actor_source)
+        .fetch_one(&mut fx.app_conn)
+        .await
+        .expect("count updated rows");
+        assert_eq!((count, matching), (1_000, 1_000));
+    }
+}
+
+/// In the sqlcommenter escape mode of `spec/transport.md`, other keys and values may hold `\'`
+/// and values may hold `\\`, while the `auditstream` value never holds an escaped quote.
+#[tokio::test]
+async fn sqlcommenter_escape_mode_finds_one_tag_among_escaped_pairs() {
+    let mut fx = CaptureFixture::kit_default().await;
+    let start_id = fx.seed_invoices_for_update_tests().await;
+    let tag = "auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'";
+    let bodies = [
+        format!(r"a='it\'s',{tag}"),
+        format!(r"a='it\'s\\',{tag}"),
+        format!(r"a\'b='x',{tag},c='\''"),
+        // The tag is given twice.
+        format!(r"a='it\'s',{tag},{tag}"),
+        // `auditstream='` only inside another key, then inside another value.
+        format!(r"x\'auditstream='y',b='\',{}\''", tag.replace('\'', r"\'")),
+        // The tag value holds an escaped quote.
+        r"a='it\'s',auditstream='x\'',b='c'".to_owned(),
+    ];
+    for body in &bodies {
+        fx.exec_app(&format!(
+            "UPDATE invoice SET total = total + 1 WHERE id = 2 /*{body}*/"
+        ))
+        .await;
+    }
+
+    let rows = fx.kit_projection_since(start_id).await;
+    assert_eq!(
+        rows,
+        vec![
+            "invoice|UPDATE|2|{total}|user|usr_42|comment|false",
+            "invoice|UPDATE|2|{total}|user|usr_42|comment|false",
+            "invoice|UPDATE|2|{total}|user|usr_42|comment|false",
+            "invoice|UPDATE|2|{total}|invalid|false",
+            "invoice|UPDATE|2|{total}|false",
+            "invoice|UPDATE|2|{total}|false",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn no_primary_key_and_composite_primary_key_tables_capture_defined_record_id() {
     let schema_sql = [

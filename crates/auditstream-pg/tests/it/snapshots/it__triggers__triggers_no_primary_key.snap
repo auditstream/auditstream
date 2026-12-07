@@ -233,18 +233,7 @@ DECLARE
   v_comment_body text;
   v_body_len integer;
   v_allow_escapes boolean;
-  v_pos integer;
-  v_eq_pos integer;
-  v_pair_key text;
-  v_key_check text;
-  v_val_start integer;
-  v_val_end integer;
-  v_scan_pos integer;
-  v_quote_rel integer;
-  v_q_idx integer;
-  v_bs_prefix text;
-  v_found_count integer;
-  v_pair_ok boolean;
+  v_lead integer;
   v_has_tag boolean := false;
   v_raw_b64 text;
   v_b64_len integer;
@@ -305,86 +294,27 @@ BEGIN
               END IF;
             END IF;
             IF NOT v_has_tag AND pg_catalog.strpos(v_comment_body, 'auditstream=''') > 0 THEN
-              FOR pass_idx IN 0..1 LOOP
-                v_allow_escapes := (pass_idx = 1);
-                IF v_allow_escapes AND pg_catalog.strpos(v_comment_body, E'\\''') = 0 THEN
-                  EXIT;
+              v_lead := v_body_len;
+              IF pg_catalog.textregexeq(v_comment_body COLLATE pg_catalog."C", '^[A-Za-z0-9_.*~()!%-]+=''[^'']*''(?:,[A-Za-z0-9_.*~()!%-]+=''[^'']*'')*$') THEN
+                v_lead := pg_catalog.length(pg_catalog.substring(v_comment_body COLLATE pg_catalog."C", '^(?:(?!auditstream=)[A-Za-z0-9_.*~()!%-]+=''[^'']*''(?:,|$))*'));
+                v_allow_escapes := false;
+              END IF;
+              IF v_lead = v_body_len
+                 AND pg_catalog.strpos(v_comment_body, E'\\''') > 0
+                 AND pg_catalog.textregexeq(v_comment_body COLLATE pg_catalog."C", E'^(?:auditstream=''[^'']*''|(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*'')(?:,(?:auditstream=''[^'']*''|(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*''))*$') THEN
+                v_lead := pg_catalog.length(pg_catalog.substring(v_comment_body COLLATE pg_catalog."C", E'^(?:(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*''(?:,|$))*'));
+                v_allow_escapes := true;
+              END IF;
+              IF v_lead < v_body_len THEN
+                v_raw_b64 := pg_catalog.split_part(pg_catalog.substr(v_comment_body, v_lead + 14), '''', 1);
+                IF NOT pg_catalog.textregexeq(
+                  pg_catalog.substr(v_comment_body, v_lead + 15 + pg_catalog.length(v_raw_b64)) COLLATE pg_catalog."C",
+                  CASE WHEN v_allow_escapes THEN E'^(?:,(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*'')*$' ELSE '^(?:,(?!auditstream=)[A-Za-z0-9_.*~()!%-]+=''[^'']*'')*$' END
+                ) THEN
+                  actor := NULL; context := NULL; actor_source := 'invalid'; RETURN;
                 END IF;
-                v_pos := 1;
-                v_found_count := 0;
-                v_pair_ok := true;
-                v_raw_b64 := NULL;
-                WHILE v_pos <= v_body_len LOOP
-                  v_eq_pos := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_pos), '=''');
-                  IF v_eq_pos <= 1 THEN
-                    v_pair_ok := false;
-                    EXIT;
-                  END IF;
-                  v_pair_key := pg_catalog.substr(v_comment_body, v_pos, v_eq_pos - 1);
-                  v_key_check := CASE
-                    WHEN v_allow_escapes THEN pg_catalog.replace(v_pair_key, E'\\''', '')
-                    ELSE v_pair_key
-                  END;
-                  IF pg_catalog.textregexeq(v_key_check COLLATE pg_catalog."C", '[^A-Za-z0-9_.*~()!%-]') THEN
-                    v_pair_ok := false;
-                    EXIT;
-                  END IF;
-                  v_val_start := v_pos + v_eq_pos + 1;
-                  v_val_end := 0;
-                  IF v_allow_escapes AND v_pair_key <> 'auditstream' THEN
-                    v_scan_pos := v_val_start;
-                    WHILE v_scan_pos <= v_body_len LOOP
-                      v_quote_rel := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_scan_pos), '''');
-                      IF v_quote_rel = 0 THEN
-                        EXIT;
-                      END IF;
-                      v_q_idx := v_scan_pos + v_quote_rel - 1;
-                      IF v_quote_rel = 1 OR pg_catalog.substr(v_comment_body, v_q_idx - 1, 1) <> E'\\' THEN
-                        v_val_end := v_q_idx;
-                        EXIT;
-                      END IF;
-                      v_bs_prefix := pg_catalog.substr(v_comment_body, v_scan_pos, v_quote_rel - 1);
-                      IF (pg_catalog.length(v_bs_prefix) - pg_catalog.length(pg_catalog.rtrim(v_bs_prefix, E'\\'))) % 2 = 0 THEN
-                        v_val_end := v_q_idx;
-                        EXIT;
-                      END IF;
-                      v_scan_pos := v_q_idx + 1;
-                    END LOOP;
-                  ELSE
-                    v_quote_rel := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_val_start), '''');
-                    IF v_quote_rel > 0 THEN
-                      v_val_end := v_val_start + v_quote_rel - 1;
-                    END IF;
-                  END IF;
-                  IF v_val_end = 0 THEN
-                    v_pair_ok := false;
-                    EXIT;
-                  END IF;
-                  IF v_pair_key = 'auditstream' THEN
-                    v_found_count := v_found_count + 1;
-                    IF v_found_count = 1 THEN
-                      v_raw_b64 := pg_catalog.substr(v_comment_body, v_val_start, v_val_end - v_val_start);
-                    END IF;
-                  END IF;
-                  v_pos := v_val_end + 1;
-                  IF v_pos <= v_body_len THEN
-                    IF pg_catalog.substr(v_comment_body, v_pos, 1) <> ',' OR v_pos = v_body_len THEN
-                      v_pair_ok := false;
-                      EXIT;
-                    END IF;
-                    v_pos := v_pos + 1;
-                  END IF;
-                END LOOP;
-                IF v_pair_ok THEN
-                  IF v_found_count > 1 THEN
-                    actor := NULL; context := NULL; actor_source := 'invalid'; RETURN;
-                  END IF;
-                  IF v_found_count = 1 THEN
-                    v_has_tag := true;
-                    EXIT;
-                  END IF;
-                END IF;
-              END LOOP;
+                v_has_tag := true;
+              END IF;
             END IF;
           END IF;
         END IF;
@@ -541,18 +471,7 @@ DECLARE
   v_comment_body text;
   v_body_len integer;
   v_allow_escapes boolean;
-  v_pos integer;
-  v_eq_pos integer;
-  v_pair_key text;
-  v_key_check text;
-  v_val_start integer;
-  v_val_end integer;
-  v_scan_pos integer;
-  v_quote_rel integer;
-  v_q_idx integer;
-  v_bs_prefix text;
-  v_found_count integer;
-  v_pair_ok boolean;
+  v_lead integer;
   v_has_tag boolean := false;
   v_raw_b64 text;
   v_b64_len integer;
@@ -879,86 +798,27 @@ BEGIN
                 END IF;
               END IF;
               IF NOT v_has_tag AND pg_catalog.strpos(v_comment_body, 'auditstream=''') > 0 THEN
-                FOR pass_idx IN 0..1 LOOP
-                  v_allow_escapes := (pass_idx = 1);
-                  IF v_allow_escapes AND pg_catalog.strpos(v_comment_body, E'\\''') = 0 THEN
-                    EXIT;
+                v_lead := v_body_len;
+                IF pg_catalog.textregexeq(v_comment_body COLLATE pg_catalog."C", '^[A-Za-z0-9_.*~()!%-]+=''[^'']*''(?:,[A-Za-z0-9_.*~()!%-]+=''[^'']*'')*$') THEN
+                  v_lead := pg_catalog.length(pg_catalog.substring(v_comment_body COLLATE pg_catalog."C", '^(?:(?!auditstream=)[A-Za-z0-9_.*~()!%-]+=''[^'']*''(?:,|$))*'));
+                  v_allow_escapes := false;
+                END IF;
+                IF v_lead = v_body_len
+                   AND pg_catalog.strpos(v_comment_body, E'\\''') > 0
+                   AND pg_catalog.textregexeq(v_comment_body COLLATE pg_catalog."C", E'^(?:auditstream=''[^'']*''|(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*'')(?:,(?:auditstream=''[^'']*''|(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*''))*$') THEN
+                  v_lead := pg_catalog.length(pg_catalog.substring(v_comment_body COLLATE pg_catalog."C", E'^(?:(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*''(?:,|$))*'));
+                  v_allow_escapes := true;
+                END IF;
+                IF v_lead < v_body_len THEN
+                  v_raw_b64 := pg_catalog.split_part(pg_catalog.substr(v_comment_body, v_lead + 14), '''', 1);
+                  IF NOT pg_catalog.textregexeq(
+                    pg_catalog.substr(v_comment_body, v_lead + 15 + pg_catalog.length(v_raw_b64)) COLLATE pg_catalog."C",
+                    CASE WHEN v_allow_escapes THEN E'^(?:,(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*'')*$' ELSE '^(?:,(?!auditstream=)[A-Za-z0-9_.*~()!%-]+=''[^'']*'')*$' END
+                  ) THEN
+                    v_actor := NULL; v_context := NULL; v_actor_source := 'invalid'; EXIT resolve_actor;
                   END IF;
-                  v_pos := 1;
-                  v_found_count := 0;
-                  v_pair_ok := true;
-                  v_raw_b64 := NULL;
-                  WHILE v_pos <= v_body_len LOOP
-                    v_eq_pos := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_pos), '=''');
-                    IF v_eq_pos <= 1 THEN
-                      v_pair_ok := false;
-                      EXIT;
-                    END IF;
-                    v_pair_key := pg_catalog.substr(v_comment_body, v_pos, v_eq_pos - 1);
-                    v_key_check := CASE
-                      WHEN v_allow_escapes THEN pg_catalog.replace(v_pair_key, E'\\''', '')
-                      ELSE v_pair_key
-                    END;
-                    IF pg_catalog.textregexeq(v_key_check COLLATE pg_catalog."C", '[^A-Za-z0-9_.*~()!%-]') THEN
-                      v_pair_ok := false;
-                      EXIT;
-                    END IF;
-                    v_val_start := v_pos + v_eq_pos + 1;
-                    v_val_end := 0;
-                    IF v_allow_escapes AND v_pair_key <> 'auditstream' THEN
-                      v_scan_pos := v_val_start;
-                      WHILE v_scan_pos <= v_body_len LOOP
-                        v_quote_rel := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_scan_pos), '''');
-                        IF v_quote_rel = 0 THEN
-                          EXIT;
-                        END IF;
-                        v_q_idx := v_scan_pos + v_quote_rel - 1;
-                        IF v_quote_rel = 1 OR pg_catalog.substr(v_comment_body, v_q_idx - 1, 1) <> E'\\' THEN
-                          v_val_end := v_q_idx;
-                          EXIT;
-                        END IF;
-                        v_bs_prefix := pg_catalog.substr(v_comment_body, v_scan_pos, v_quote_rel - 1);
-                        IF (pg_catalog.length(v_bs_prefix) - pg_catalog.length(pg_catalog.rtrim(v_bs_prefix, E'\\'))) % 2 = 0 THEN
-                          v_val_end := v_q_idx;
-                          EXIT;
-                        END IF;
-                        v_scan_pos := v_q_idx + 1;
-                      END LOOP;
-                    ELSE
-                      v_quote_rel := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_val_start), '''');
-                      IF v_quote_rel > 0 THEN
-                        v_val_end := v_val_start + v_quote_rel - 1;
-                      END IF;
-                    END IF;
-                    IF v_val_end = 0 THEN
-                      v_pair_ok := false;
-                      EXIT;
-                    END IF;
-                    IF v_pair_key = 'auditstream' THEN
-                      v_found_count := v_found_count + 1;
-                      IF v_found_count = 1 THEN
-                        v_raw_b64 := pg_catalog.substr(v_comment_body, v_val_start, v_val_end - v_val_start);
-                      END IF;
-                    END IF;
-                    v_pos := v_val_end + 1;
-                    IF v_pos <= v_body_len THEN
-                      IF pg_catalog.substr(v_comment_body, v_pos, 1) <> ',' OR v_pos = v_body_len THEN
-                        v_pair_ok := false;
-                        EXIT;
-                      END IF;
-                      v_pos := v_pos + 1;
-                    END IF;
-                  END LOOP;
-                  IF v_pair_ok THEN
-                    IF v_found_count > 1 THEN
-                      v_actor := NULL; v_context := NULL; v_actor_source := 'invalid'; EXIT resolve_actor;
-                    END IF;
-                    IF v_found_count = 1 THEN
-                      v_has_tag := true;
-                      EXIT;
-                    END IF;
-                  END IF;
-                END LOOP;
+                  v_has_tag := true;
+                END IF;
               END IF;
             END IF;
           END IF;
@@ -1350,18 +1210,7 @@ DECLARE
   v_comment_body text;
   v_body_len integer;
   v_allow_escapes boolean;
-  v_pos integer;
-  v_eq_pos integer;
-  v_pair_key text;
-  v_key_check text;
-  v_val_start integer;
-  v_val_end integer;
-  v_scan_pos integer;
-  v_quote_rel integer;
-  v_q_idx integer;
-  v_bs_prefix text;
-  v_found_count integer;
-  v_pair_ok boolean;
+  v_lead integer;
   v_has_tag boolean := false;
   v_raw_b64 text;
   v_b64_len integer;
@@ -1859,86 +1708,27 @@ BEGIN
                 END IF;
               END IF;
               IF NOT v_has_tag AND pg_catalog.strpos(v_comment_body, 'auditstream=''') > 0 THEN
-                FOR pass_idx IN 0..1 LOOP
-                  v_allow_escapes := (pass_idx = 1);
-                  IF v_allow_escapes AND pg_catalog.strpos(v_comment_body, E'\\''') = 0 THEN
-                    EXIT;
+                v_lead := v_body_len;
+                IF pg_catalog.textregexeq(v_comment_body COLLATE pg_catalog."C", '^[A-Za-z0-9_.*~()!%-]+=''[^'']*''(?:,[A-Za-z0-9_.*~()!%-]+=''[^'']*'')*$') THEN
+                  v_lead := pg_catalog.length(pg_catalog.substring(v_comment_body COLLATE pg_catalog."C", '^(?:(?!auditstream=)[A-Za-z0-9_.*~()!%-]+=''[^'']*''(?:,|$))*'));
+                  v_allow_escapes := false;
+                END IF;
+                IF v_lead = v_body_len
+                   AND pg_catalog.strpos(v_comment_body, E'\\''') > 0
+                   AND pg_catalog.textregexeq(v_comment_body COLLATE pg_catalog."C", E'^(?:auditstream=''[^'']*''|(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*'')(?:,(?:auditstream=''[^'']*''|(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*''))*$') THEN
+                  v_lead := pg_catalog.length(pg_catalog.substring(v_comment_body COLLATE pg_catalog."C", E'^(?:(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*''(?:,|$))*'));
+                  v_allow_escapes := true;
+                END IF;
+                IF v_lead < v_body_len THEN
+                  v_raw_b64 := pg_catalog.split_part(pg_catalog.substr(v_comment_body, v_lead + 14), '''', 1);
+                  IF NOT pg_catalog.textregexeq(
+                    pg_catalog.substr(v_comment_body, v_lead + 15 + pg_catalog.length(v_raw_b64)) COLLATE pg_catalog."C",
+                    CASE WHEN v_allow_escapes THEN E'^(?:,(?!auditstream=)(?:[A-Za-z0-9_.*~()!%-]|\\\\'')+=''(?:[^''\\\\]|\\\\.)*'')*$' ELSE '^(?:,(?!auditstream=)[A-Za-z0-9_.*~()!%-]+=''[^'']*'')*$' END
+                  ) THEN
+                    v_actor := NULL; v_context := NULL; v_actor_source := 'invalid'; EXIT resolve_actor;
                   END IF;
-                  v_pos := 1;
-                  v_found_count := 0;
-                  v_pair_ok := true;
-                  v_raw_b64 := NULL;
-                  WHILE v_pos <= v_body_len LOOP
-                    v_eq_pos := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_pos), '=''');
-                    IF v_eq_pos <= 1 THEN
-                      v_pair_ok := false;
-                      EXIT;
-                    END IF;
-                    v_pair_key := pg_catalog.substr(v_comment_body, v_pos, v_eq_pos - 1);
-                    v_key_check := CASE
-                      WHEN v_allow_escapes THEN pg_catalog.replace(v_pair_key, E'\\''', '')
-                      ELSE v_pair_key
-                    END;
-                    IF pg_catalog.textregexeq(v_key_check COLLATE pg_catalog."C", '[^A-Za-z0-9_.*~()!%-]') THEN
-                      v_pair_ok := false;
-                      EXIT;
-                    END IF;
-                    v_val_start := v_pos + v_eq_pos + 1;
-                    v_val_end := 0;
-                    IF v_allow_escapes AND v_pair_key <> 'auditstream' THEN
-                      v_scan_pos := v_val_start;
-                      WHILE v_scan_pos <= v_body_len LOOP
-                        v_quote_rel := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_scan_pos), '''');
-                        IF v_quote_rel = 0 THEN
-                          EXIT;
-                        END IF;
-                        v_q_idx := v_scan_pos + v_quote_rel - 1;
-                        IF v_quote_rel = 1 OR pg_catalog.substr(v_comment_body, v_q_idx - 1, 1) <> E'\\' THEN
-                          v_val_end := v_q_idx;
-                          EXIT;
-                        END IF;
-                        v_bs_prefix := pg_catalog.substr(v_comment_body, v_scan_pos, v_quote_rel - 1);
-                        IF (pg_catalog.length(v_bs_prefix) - pg_catalog.length(pg_catalog.rtrim(v_bs_prefix, E'\\'))) % 2 = 0 THEN
-                          v_val_end := v_q_idx;
-                          EXIT;
-                        END IF;
-                        v_scan_pos := v_q_idx + 1;
-                      END LOOP;
-                    ELSE
-                      v_quote_rel := pg_catalog.strpos(pg_catalog.substr(v_comment_body, v_val_start), '''');
-                      IF v_quote_rel > 0 THEN
-                        v_val_end := v_val_start + v_quote_rel - 1;
-                      END IF;
-                    END IF;
-                    IF v_val_end = 0 THEN
-                      v_pair_ok := false;
-                      EXIT;
-                    END IF;
-                    IF v_pair_key = 'auditstream' THEN
-                      v_found_count := v_found_count + 1;
-                      IF v_found_count = 1 THEN
-                        v_raw_b64 := pg_catalog.substr(v_comment_body, v_val_start, v_val_end - v_val_start);
-                      END IF;
-                    END IF;
-                    v_pos := v_val_end + 1;
-                    IF v_pos <= v_body_len THEN
-                      IF pg_catalog.substr(v_comment_body, v_pos, 1) <> ',' OR v_pos = v_body_len THEN
-                        v_pair_ok := false;
-                        EXIT;
-                      END IF;
-                      v_pos := v_pos + 1;
-                    END IF;
-                  END LOOP;
-                  IF v_pair_ok THEN
-                    IF v_found_count > 1 THEN
-                      v_actor := NULL; v_context := NULL; v_actor_source := 'invalid'; EXIT resolve_actor;
-                    END IF;
-                    IF v_found_count = 1 THEN
-                      v_has_tag := true;
-                      EXIT;
-                    END IF;
-                  END IF;
-                END LOOP;
+                  v_has_tag := true;
+                END IF;
               END IF;
             END IF;
           END IF;
