@@ -3,6 +3,13 @@
 All notable changes to Auditstream are documented in this file.
 
 
+## [0.2.9] - 2026-12-07
+
+### Bug Fixes
+- apply the security fix of a private advisory
+
+
+
 ## [0.2.8] - 2026-12-07
 
 ### Bug Fixes
