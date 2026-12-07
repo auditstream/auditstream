@@ -8,7 +8,9 @@ features_always_increment_minor = false
 release_always = false
 # Open a release pull request only for commits that cliff.toml lists in the
 # changelog; ci, chore, test, build and style commits alone release nothing.
-release_commits = "^(feat|fix|perf|refactor|docs|revert)[(!:]"
+# GitHub titles the commit that merges a private advisory fork "Merge commit
+# from fork"; it is a security fix, so it releases too (see cliff.toml).
+release_commits = "^((feat|fix|perf|refactor|docs|revert)[(!:]|Merge commit from fork)"
 changelog_config = "cliff.toml"
 changelog_update = false
 pr_name = "chore: release v{{ version }}"
