@@ -3,6 +3,13 @@
 All notable changes to Auditstream are documented in this file.
 
 
+## [0.2.8] - 2026-12-07
+
+### Bug Fixes
+- **(pg)** parse a sqlcommenter comment in linear time ([#331](https://github.com/auditstream/auditstream/pull/331))
+
+
+
 ## [0.2.7] - 2026-12-05
 
 ### Features
