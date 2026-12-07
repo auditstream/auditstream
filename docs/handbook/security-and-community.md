@@ -28,4 +28,9 @@ A security fix stays private until its release, so it is developed in the tempor
 
 Everything else stays the same: one maintainer for `spec/` and `.github/workflows/`, nobody approves their own pull request, agents never approve or merge, and the spec changelog marks breaking changes as `BREAKING`.
 
+Two steps of the merge differ from a normal pull request:
+
+- The `main` ruleset requires checks that never report from the fork, and it has no bypass list. A maintainer adds Repository admin to its bypass list, merges from the advisory, and removes the entry at once. The push to `main` runs CI, which must be green before the release is tagged.
+- GitHub titles the squashed commit "Merge commit from fork". `release-plz.toml` and `cliff.toml` treat that title as a fix, so release-plz opens the release pull request with the changelog line "apply the security fix of a private advisory". Edit that line in the release pull request to name the advisory.
+
 One maintainer approves each use of this exception. The approval is recorded in the private advisory with the rules replaced, the reason, the name and the date, and the record is published with the advisory.
