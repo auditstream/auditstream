@@ -5,6 +5,8 @@ all-features = false
 version = 2
 # The default checks only workspace crates, so it would miss a dependency of the shipped binary.
 unmaintained = "all"
+# A yanked crate in Cargo.lock fails the check instead of only warning (#321).
+yanked = "deny"
 ignore = [
   { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar is unmaintained via testcontainers 0.28 in unpublished auditstream-testkit; remove once testcontainers migrates" },
 ]
