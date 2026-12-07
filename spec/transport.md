@@ -12,7 +12,7 @@ The trailing SQL comment is the default transport. It requires no explicit trans
 
 ### Comment placement and grammar
 
-An encoder MUST append the comment at the very end of the SQL statement, preceded by a single ASCII space (`0x20`), or by a single ASCII line feed (`LF`, `0x0A`) when the SQL statement ends inside an unterminated `--` single-line comment so PostgreSQL does not treat the block comment as part of the line comment. Only ASCII SQL whitespace (`SP`, `HTAB`, `CR`, `LF`, `FF` `0x0C`, and on PostgreSQL 17+ `VT` `0x0B`) or semicolons (`;`) MAY follow the closing `*/`.
+Except as [Statements that end inside a quoted token](#statements-that-end-inside-a-quoted-token) requires, an encoder MUST append the comment at the very end of the SQL statement, preceded by a single ASCII space (`0x20`), or by a single ASCII line feed (`LF`, `0x0A`) when the SQL statement ends inside an unterminated `--` single-line comment so PostgreSQL does not treat the block comment as part of the line comment. Only ASCII SQL whitespace (`SP`, `HTAB`, `CR`, `LF`, `FF` `0x0C`, and on PostgreSQL 17+ `VT` `0x0B`) or semicolons (`;`) MAY follow the closing `*/`.
 
 The comment follows sqlcommenter syntax and MAY share the comment block with other sqlcommenter key-value pairs (such as `traceparent`), separated by `,` with no spaces around the comma. The comment body MUST NOT contain `/`. Encoders MUST emit at most one `auditstream` key in the trailing comment.
 
@@ -33,9 +33,21 @@ other-value        = *( %x20-26 / %x28-2E / %x30-7E / %x80-FF ) ; valid UTF-8 by
 
 Because `base64url-unpadded` contains only ASCII letters, digits, `-`, and `_`, it can never contain `'`, `/`, or `*/` and therefore cannot break out of the single-quoted value or close the block comment.
 
+### Statements that end inside a quoted token
+
+An encoder MUST NOT append a comment to, or merge an `auditstream` pair into, SQL text that ends inside an unterminated string constant (including an `E'...'` escape string), quoted identifier, or dollar-quoted string. It MUST instead fail with an error before the statement is sent, or leave the text unchanged so that PostgreSQL rejects the statement as it would without the encoder. The encoder MUST find where the text ends with PostgreSQL's lexical rules, as in [Comment placement and grammar](#comment-placement-and-grammar): a doubled quote does not end a string constant or a quoted identifier, a backslash escapes the next character in an escape string, and a dollar-quoted string ends only at its own tag.
+
+An adapter that only contributes key-value pairs to a comment that a framework appends MUST fail with an error instead of contributing its pair when the framework gives it the statement's text and that text ends inside such a token. When the framework does not give it the text, the adapter MUST document that the framework may append the comment to such a statement.
+
+*(Informative)* The first `'` of an appended comment would close the open token, and the rest of the comment would become SQL text. Unpadded base64url can contain `--`, which turns what follows into a line comment, so a statement that PostgreSQL would reject as an unterminated quoted string could run, and record no actor ([GHSA-2v6g-8x42-w93m](https://github.com/auditstream/auditstream-js/security/advisories/GHSA-2v6g-8x42-w93m)).
+
+*(Informative)* The conformance cases assume `standard_conforming_strings = on`, the default since PostgreSQL 9.1, under which a backslash in an ordinary string constant is a plain character; with it off, a backslash also escapes the next character there. SQL text that ends inside an unterminated block comment needs no such rule: block comments nest, so an appended comment stays inside the open one and PostgreSQL still rejects the statement. An encoder MAY refuse such text too.
+
+Conformance cases for this rule are the cases with `expected.no_tag` in `spec/conformance/transport/active-scope.json`, next to cases whose quotes close and which are tagged.
+
 ### Statements that already carry a tag
 
-When an adapter sends a statement while an actor scope is active, the trailing comment that database readers extract MUST carry the active scope's payload. An adapter MUST NOT let an existing tag override the active scope, whether the tag was built for another actor, built in an enclosing scope, reused from a prepared statement, or taken from input.
+When an adapter sends a statement while an actor scope is active, the trailing comment that database readers extract MUST carry the active scope's payload, except for a statement that ends inside a quoted token, to which [Statements that end inside a quoted token](#statements-that-end-inside-a-quoted-token) applies. An adapter MUST NOT let an existing tag override the active scope, whether the tag was built for another actor, built in an enclosing scope, reused from a prepared statement, or taken from input.
 
 An adapter that sends the SQL text itself (for example a driver wrapper) MUST handle a statement that already ends with one or more sqlcommenter comments as follows:
 

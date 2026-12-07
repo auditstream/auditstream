@@ -213,16 +213,29 @@
           }
         },
         "expected": {
-          "type": "object",
-          "required": ["actor", "actor_source", "auditstream_keys", "kept_pairs", "may_send_unchanged"],
-          "additionalProperties": false,
-          "properties": {
-            "actor": { "$ref": "#/$defs/nullableObject" },
-            "actor_source": { "$ref": "#/$defs/actorSource" },
-            "auditstream_keys": { "type": "integer", "minimum": 0 },
-            "kept_pairs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
-            "may_send_unchanged": { "type": "boolean" }
-          }
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["actor", "actor_source", "auditstream_keys", "kept_pairs", "may_send_unchanged"],
+              "additionalProperties": false,
+              "properties": {
+                "actor": { "$ref": "#/$defs/nullableObject" },
+                "actor_source": { "$ref": "#/$defs/actorSource" },
+                "auditstream_keys": { "type": "integer", "minimum": 0 },
+                "kept_pairs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                "may_send_unchanged": { "type": "boolean" }
+              }
+            },
+            {
+              "description": "input.sql ends inside an unterminated quoted token: the adapter fails before sending it, or sends it unchanged.",
+              "type": "object",
+              "required": ["no_tag"],
+              "additionalProperties": false,
+              "properties": {
+                "no_tag": { "const": true }
+              }
+            }
+          ]
         }
       }
     },

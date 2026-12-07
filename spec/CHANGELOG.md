@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING:** an encoder MUST NOT append a trailing comment to, or merge an `auditstream` pair into, SQL text that ends inside an unterminated string constant, escape string, quoted identifier, or dollar-quoted string; it MUST fail with an error before the statement is sent, or leave the text unchanged ([RFC 0003](../rfcs/0003-no-tag-inside-an-open-quote.md), [GHSA-2v6g-8x42-w93m](https://github.com/auditstream/auditstream-js/security/advisories/GHSA-2v6g-8x42-w93m)). An adapter that only contributes pairs to a framework's comment MUST fail instead of contributing its pair when the framework gives it such text, and MUST document the case when it is not given the text. Added the `expected.no_tag` form of `transport_active_scope` cases, and 10 cases to `spec/conformance/transport/active-scope.json`: 4 with `no_tag`, and 6 whose quotes close and which are tagged. Updated `spec/transport.md`.
+
 ## [0.2.1] - 2026-12-01
 
 Tag: `spec-v0.2.1` (`auditstream-spec-0.2.1.tar.gz`).

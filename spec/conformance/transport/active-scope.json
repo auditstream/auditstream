@@ -147,6 +147,188 @@
         "kept_pairs": [],
         "may_send_unchanged": true
       }
+    },
+    {
+      "name": "open-string-is-not-tagged",
+      "description": "The statement ends inside an unterminated string constant: no tag is appended, the adapter fails or sends the text unchanged.",
+      "input": {
+        "sql": "UPDATE invoice SET note = 'unpaid WHERE id = $1",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "no_tag": true
+      }
+    },
+    {
+      "name": "open-escape-string-is-not-tagged",
+      "description": "The statement ends inside an unterminated escape string whose \\' is an escaped quote: no tag is appended.",
+      "input": {
+        "sql": "UPDATE invoice SET note = E'it\\'s unpaid WHERE id = $1",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "no_tag": true
+      }
+    },
+    {
+      "name": "open-quoted-identifier-is-not-tagged",
+      "description": "The statement ends inside an unterminated quoted identifier: no tag is appended.",
+      "input": {
+        "sql": "UPDATE invoice SET \"note = 'unpaid' WHERE id = $1",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "no_tag": true
+      }
+    },
+    {
+      "name": "open-dollar-quote-is-not-tagged",
+      "description": "The statement ends inside an unterminated dollar-quoted string: no tag is appended.",
+      "input": {
+        "sql": "UPDATE invoice SET note = $note$unpaid WHERE id = $1",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "no_tag": true
+      }
+    },
+    {
+      "name": "closed-doubled-quote-is-tagged",
+      "description": "A doubled quote inside a string constant does not end it, and the string closes: the statement is tagged.",
+      "input": {
+        "sql": "UPDATE invoice SET note = 'it''s paid' WHERE id = $1",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": false
+      }
+    },
+    {
+      "name": "closed-backslash-string-is-tagged",
+      "description": "With standard_conforming_strings on, a backslash before the closing quote of a string constant is a plain character: the statement is tagged.",
+      "input": {
+        "sql": "UPDATE invoice SET path = 'C:\\' WHERE id = $1",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": false
+      }
+    },
+    {
+      "name": "closed-escape-string-is-tagged",
+      "description": "An escaped backslash before the closing quote of an escape string does not escape the quote: the statement is tagged.",
+      "input": {
+        "sql": "UPDATE invoice SET path = E'C:\\\\' WHERE id = $1",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": false
+      }
+    },
+    {
+      "name": "closed-dollar-quote-is-tagged",
+      "description": "Quotes inside a closed dollar-quoted string do not open a string: the statement is tagged.",
+      "input": {
+        "sql": "UPDATE invoice SET note = $note$it's 'paid'$note$ WHERE id = $1",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": false
+      }
+    },
+    {
+      "name": "quote-in-line-comment-is-tagged",
+      "description": "A quote inside a trailing -- line comment does not open a string: the statement is tagged after a line feed.",
+      "input": {
+        "sql": "UPDATE invoice SET status = $1 WHERE id = $2 -- it's paid",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": false
+      }
+    },
+    {
+      "name": "quote-in-block-comment-is-tagged",
+      "description": "A quote inside a closed free-form block comment does not open a string: the statement is tagged.",
+      "input": {
+        "sql": "UPDATE invoice SET status = $1 WHERE id = $2 /* it's paid */",
+        "active_actor": {
+          "type": "user",
+          "id": "usr_42"
+        }
+      },
+      "expected": {
+        "actor": {
+          "type": "user",
+          "id": "usr_42"
+        },
+        "actor_source": "comment",
+        "auditstream_keys": 1,
+        "kept_pairs": [],
+        "may_send_unchanged": false
+      }
     }
   ]
 }
