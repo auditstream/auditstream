@@ -12,7 +12,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use serde_json::Value;
-use serde_json::value::RawValue;
+
+use crate::RawJson;
+use crate::json::to_value;
 
 /// Compares two object keys using PostgreSQL `jsonb` key order: shorter UTF-8 byte length
 /// first, then bytewise lexicographic order.
@@ -43,12 +45,12 @@ pub fn jsonb_key_cmp(a: &str, b: &str) -> Ordering {
 ///
 /// ```
 /// use auditstream_core::diff::changed;
-/// use serde_json::value::RawValue;
+/// use auditstream_core::RawJson;
 ///
-/// let before = RawValue::from_string(
+/// let before = RawJson::from_string(
 ///     r#"{"id":1,"status":"open","total":10.0}"#.to_owned(),
 /// ).unwrap();
-/// let after = RawValue::from_string(
+/// let after = RawJson::from_string(
 ///     r#"{"id":1,"status":"paid","total":10.00}"#.to_owned(),
 /// ).unwrap();
 ///
@@ -58,15 +60,15 @@ pub fn jsonb_key_cmp(a: &str, b: &str) -> Ordering {
 /// );
 /// assert_eq!(changed(None, Some(&after)), None);
 /// ```
-pub fn changed(before: Option<&RawValue>, after: Option<&RawValue>) -> Option<Vec<String>> {
+pub fn changed(before: Option<&RawJson>, after: Option<&RawJson>) -> Option<Vec<String>> {
     let (Some(before_raw), Some(after_raw)) = (before, after) else {
         return None;
     };
 
-    let Ok(Value::Object(before_map)) = serde_json::from_str::<Value>(before_raw.get()) else {
+    let Some(Value::Object(before_map)) = to_value(before_raw.get()) else {
         return None;
     };
-    let Ok(Value::Object(after_map)) = serde_json::from_str::<Value>(after_raw.get()) else {
+    let Some(Value::Object(after_map)) = to_value(after_raw.get()) else {
         return None;
     };
 

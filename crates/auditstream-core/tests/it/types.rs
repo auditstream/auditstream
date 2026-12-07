@@ -4,11 +4,10 @@ use std::str::FromStr;
 
 use auditstream_core::{
     Actor, ActorPayload, ActorSource, ActorType, Batch, CURRENT_SCHEMA_VERSION, Context, CoreError,
-    Cursor, Event, MAX_PAYLOAD_BYTES, NestedActor, Op, Source, validate_actor_payload,
+    Cursor, Event, MAX_PAYLOAD_BYTES, NestedActor, Op, RawJson, Source, validate_actor_payload,
 };
 use proptest::prelude::*;
 use serde_json::Value;
-use serde_json::value::RawValue;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 use uuid::Uuid;
 
@@ -25,8 +24,8 @@ fn load_schema(rel: &str) -> jsonschema::Validator {
     jsonschema::validator_for(&schema).expect("compile JSON schema")
 }
 
-fn raw_json(s: &str) -> Box<RawValue> {
-    RawValue::from_string(s.to_owned()).expect("valid raw json")
+fn raw_json(s: &str) -> RawJson {
+    RawJson::from_string(s.to_owned()).expect("valid raw json")
 }
 
 #[test]
@@ -599,7 +598,7 @@ fn event_preserves_arbitrary_precision_numeric_and_validates_against_event_schem
     assert!(
         round_tripped
             .before
-            .as_deref()
+            .as_ref()
             .expect("before present")
             .get()
             .contains("12345678901234567890.123456789")
@@ -924,7 +923,7 @@ fn arb_timestamp() -> impl Strategy<Value = OffsetDateTime> {
     })
 }
 
-fn arb_raw_obj() -> impl Strategy<Value = Box<RawValue>> {
+fn arb_raw_obj() -> impl Strategy<Value = RawJson> {
     (arb_non_empty_string(), -10_000_i64..=10_000_i64)
         .prop_map(|(k, v)| raw_json(&format!(r#"{{"{k}":{v}}}"#)))
 }
@@ -1002,9 +1001,65 @@ proptest! {
     }
 
     #[test]
+    fn write_json_matches_serde_json(event in arb_event()) {
+        let mut written = Vec::new();
+        event.write_json(&mut written).expect("write event");
+        let serialized = serde_json::to_vec(&event).expect("serialize event");
+        prop_assert_eq!(String::from_utf8(written), String::from_utf8(serialized));
+    }
+
+    #[test]
     fn round_trips_cursor(cursor in arb_cursor()) {
         let json = serde_json::to_string(&cursor).expect("serialize cursor");
         let parsed: Cursor = serde_json::from_str(&json).expect("deserialize cursor");
         prop_assert_eq!(parsed, cursor);
     }
+}
+
+/// `serde_json` gives `$serde_json::private::RawValue` and `$serde_json::private::Number` a meaning
+/// of their own, but a stored row may use them as ordinary keys (GHSA-57h7-mmc4-6h35).
+#[test]
+fn write_json_keeps_keys_that_serde_json_reserves() {
+    let reserved = r#"{"$serde_json::private::RawValue":"[1]"}"#;
+    let number = r#"{"$serde_json::private::Number":"1"}"#;
+    let event = Event {
+        event_id: Uuid::from_u128(7),
+        occurred_at: OffsetDateTime::UNIX_EPOCH,
+        source: Source::Db,
+        schema_name: Some("public".to_owned()),
+        table_name: Some("doc".to_owned()),
+        op: Op::Update,
+        record_id: Some(raw_json(r#"{"id":1}"#)),
+        before: Some(raw_json(number)),
+        after: Some(raw_json(reserved)),
+        changed: Some(vec!["$serde_json::private::RawValue".to_owned()]),
+        actor: Some(raw_json(&format!(
+            r#"{{"type":"user","id":"u_1","x":{reserved}}}"#
+        ))),
+        context: Some(raw_json(reserved)),
+        actor_source: Some(ActorSource::Comment),
+        db_user: "app_user".to_owned(),
+        schema_version: CURRENT_SCHEMA_VERSION,
+    };
+
+    assert!(serde_json::to_vec(&event).is_err());
+    let mut written = Vec::new();
+    event.write_json(&mut written).expect("write event");
+    let line = String::from_utf8(written).expect("UTF-8");
+    assert_eq!(
+        line,
+        format!(
+            concat!(
+                r#"{{"event_id":"00000000-0000-0000-0000-000000000007","#,
+                r#""occurred_at":"1970-01-01T00:00:00.000000Z","source":"db","#,
+                r#""schema_name":"public","table_name":"doc","op":"UPDATE","#,
+                r#""record_id":{{"id":1}},"before":{number},"after":{reserved},"#,
+                r#""changed":["$serde_json::private::RawValue"],"#,
+                r#""actor":{{"type":"user","id":"u_1","x":{reserved}}},"context":{reserved},"#,
+                r#""actor_source":"comment","db_user":"app_user","schema_version":1}}"#
+            ),
+            number = number,
+            reserved = reserved,
+        )
+    );
 }

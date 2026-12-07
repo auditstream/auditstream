@@ -16,9 +16,10 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use auditstream_core::{ActorSource, Batch, Cursor, Event, EventSource, Op, Source, SourceError};
+use auditstream_core::{
+    ActorSource, Batch, Cursor, Event, EventSource, Op, RawJson, Source, SourceError,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgConnection;
 use sqlx::{AssertSqlSafe, Connection, Executor, FromRow, PgPool, Postgres, QueryBuilder};
@@ -1621,12 +1622,12 @@ impl ChangeRow {
 fn parse_optional_raw_json(
     field: &str,
     raw: Option<String>,
-) -> Result<Option<Box<RawValue>>, SourceError> {
+) -> Result<Option<RawJson>, SourceError> {
     match raw {
         None => Ok(None),
         Some(text) => {
             let compact = compact_pg_jsonb_text(&text);
-            RawValue::from_string(compact)
+            RawJson::from_string(compact)
                 .map(Some)
                 .map_err(|err| SourceError::decode(format!("invalid jsonb in `{field}`"), err))
         }
@@ -1735,6 +1736,56 @@ mod tests {
             db_user: "app_user".to_owned(),
             schema_version,
         }
+    }
+
+    /// Stored JSON may use the keys `serde_json` reserves for itself (GHSA-57h7-mmc4-6h35); the
+    /// reader keeps PostgreSQL's text without the whitespace `jsonb::text` adds.
+    #[test]
+    fn into_event_keeps_keys_that_serde_json_reserves() {
+        let mut row = sample_row(1);
+        row.source = "db".to_owned();
+        row.schema_name = Some("public".to_owned());
+        row.table_name = Some("doc".to_owned());
+        row.op = "UPDATE".to_owned();
+        row.record_id = Some(r#"{"id": 1}"#.to_owned());
+        row.before = Some(r#"{"id": 1, "doc": {"$serde_json::private::Number": "1"}}"#.to_owned());
+        row.after = Some(r#"{"$serde_json::private::RawValue": "[1]"}"#.to_owned());
+        row.actor = Some(
+            r#"{"x": {"$serde_json::private::RawValue": "1"}, "id": "u_1", "type": "user"}"#
+                .to_owned(),
+        );
+        row.context = Some(r#"{"$serde_json::private::RawValue": "not json"}"#.to_owned());
+
+        let event = row.into_event().expect("a row with reserved keys decodes");
+
+        macro_rules! text {
+            ($field:expr) => {
+                $field.as_ref().map(|raw| raw.get())
+            };
+        }
+        assert_eq!(
+            text!(event.before),
+            Some(r#"{"id":1,"doc":{"$serde_json::private::Number":"1"}}"#)
+        );
+        assert_eq!(
+            text!(event.after),
+            Some(r#"{"$serde_json::private::RawValue":"[1]"}"#)
+        );
+        assert_eq!(
+            text!(event.actor),
+            Some(r#"{"x":{"$serde_json::private::RawValue":"1"},"id":"u_1","type":"user"}"#)
+        );
+        assert_eq!(
+            text!(event.context),
+            Some(r#"{"$serde_json::private::RawValue":"not json"}"#)
+        );
+    }
+
+    #[test]
+    fn into_event_rejects_text_that_is_not_json() {
+        let mut row = sample_row(1);
+        row.after = Some(r#"{"a": 1,}"#.to_owned());
+        assert!(row.into_event().is_err());
     }
 
     #[test]

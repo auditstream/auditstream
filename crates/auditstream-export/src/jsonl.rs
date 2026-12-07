@@ -50,7 +50,7 @@ impl<W: AsyncWrite + Unpin + Send> Sink for JsonLinesSink<W> {
     async fn write(&mut self, batch: &Batch) -> Result<(), SinkError> {
         for event in &batch.events {
             self.line_buf.clear();
-            serde_json::to_writer(&mut self.line_buf, event)?;
+            event.write_json(&mut self.line_buf)?;
             crate::compact_json_bytes_in_place(&mut self.line_buf);
             crate::escape_line_separators(&mut self.line_buf);
             self.line_buf.push(b'\n');

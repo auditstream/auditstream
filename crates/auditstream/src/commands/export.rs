@@ -1240,7 +1240,7 @@ mod tests {
 
         let mut bad_event = sample_event();
         bad_event.after = Some(
-            serde_json::value::RawValue::from_string(r#"[{"ssn":"123"}]"#.to_owned())
+            auditstream_core::RawJson::from_string(r#"[{"ssn":"123"}]"#.to_owned())
                 .expect("array payload"),
         );
 

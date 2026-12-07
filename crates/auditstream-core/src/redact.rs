@@ -13,11 +13,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{Event, Source};
+use crate::{Event, RawJson, Source};
 
 /// Replacement JSON string emitted by [`RedactionMode::Mask`].
 ///
@@ -529,7 +528,7 @@ impl ActiveActions<'_> {
 /// ```
 /// use auditstream_core::{CURRENT_SCHEMA_VERSION, Event, Op, Source};
 /// use auditstream_core::redact::{CompiledRedaction, Redaction, RedactionMode, RedactionRule};
-/// use serde_json::value::RawValue;
+/// use auditstream_core::RawJson;
 /// use time::OffsetDateTime;
 /// use uuid::Uuid;
 ///
@@ -544,9 +543,9 @@ impl ActiveActions<'_> {
 ///     schema_name: Some("public".to_owned()),
 ///     table_name: Some("invoice".to_owned()),
 ///     op: Op::Update,
-///     record_id: Some(RawValue::from_string(r#"{"id":1}"#.to_owned()).unwrap()),
+///     record_id: Some(RawJson::from_string(r#"{"id":1}"#.to_owned()).unwrap()),
 ///     before: None,
-///     after: Some(RawValue::from_string(r#"{"z":1.10,"secret":"new"}"#.to_owned()).unwrap()),
+///     after: Some(RawJson::from_string(r#"{"z":1.10,"secret":"new"}"#.to_owned()).unwrap()),
 ///     changed: Some(vec!["secret".to_owned()]),
 ///     actor: None,
 ///     context: None,
@@ -556,7 +555,7 @@ impl ActiveActions<'_> {
 /// };
 ///
 /// compiled.apply(&mut event).unwrap();
-/// assert_eq!(event.after.as_deref().unwrap().get(), r#"{"z":1.10,"secret":"[redacted]"}"#);
+/// assert_eq!(event.after.as_ref().unwrap().get(), r#"{"z":1.10,"secret":"[redacted]"}"#);
 /// ```
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CompiledRedaction {
@@ -631,12 +630,12 @@ impl CompiledRedaction {
             return Ok(());
         }
 
-        let updated_before = match event.before.as_deref() {
+        let updated_before = match event.before.as_ref() {
             Some(before) => redact_raw_object(before.get(), actions, event.event_id, "before")?,
             None => None,
         };
 
-        let updated_after = match event.after.as_deref() {
+        let updated_after = match event.after.as_ref() {
             Some(after) => redact_raw_object(after.get(), actions, event.event_id, "after")?,
             None => None,
         };
@@ -709,7 +708,7 @@ impl CompiledRedaction {
 /// ```
 /// use auditstream_core::{CURRENT_SCHEMA_VERSION, Event, Op, Source};
 /// use auditstream_core::redact::{Redaction, RedactionMode, RedactionRule, apply};
-/// use serde_json::value::RawValue;
+/// use auditstream_core::RawJson;
 /// use time::OffsetDateTime;
 /// use uuid::Uuid;
 ///
@@ -720,9 +719,9 @@ impl CompiledRedaction {
 ///     schema_name: Some("public".to_owned()),
 ///     table_name: Some("invoice".to_owned()),
 ///     op: Op::Update,
-///     record_id: Some(RawValue::from_string(r#"{"id":1}"#.to_owned()).unwrap()),
-///     before: Some(RawValue::from_string(r#"{"z":1.10,"secret":"old"}"#.to_owned()).unwrap()),
-///     after: Some(RawValue::from_string(r#"{"z":1.10,"secret":"new"}"#.to_owned()).unwrap()),
+///     record_id: Some(RawJson::from_string(r#"{"id":1}"#.to_owned()).unwrap()),
+///     before: Some(RawJson::from_string(r#"{"z":1.10,"secret":"old"}"#.to_owned()).unwrap()),
+///     after: Some(RawJson::from_string(r#"{"z":1.10,"secret":"new"}"#.to_owned()).unwrap()),
 ///     changed: Some(vec!["secret".to_owned()]),
 ///     actor: None,
 ///     context: None,
@@ -736,7 +735,7 @@ impl CompiledRedaction {
 /// ]);
 /// apply(&mut event, &redaction).unwrap();
 ///
-/// assert_eq!(event.after.as_deref().unwrap().get(), r#"{"z":1.10,"secret":"[redacted]"}"#);
+/// assert_eq!(event.after.as_ref().unwrap().get(), r#"{"z":1.10,"secret":"[redacted]"}"#);
 /// assert_eq!(event.changed, Some(vec!["secret".to_owned()]));
 /// ```
 pub fn apply(event: &mut Event, redaction: &Redaction) -> Result<(), RedactError> {
@@ -759,7 +758,7 @@ fn redact_raw_object(
     actions: ActiveActions<'_>,
     event_id: Uuid,
     field: &'static str,
-) -> Result<Option<Box<RawValue>>, RedactError> {
+) -> Result<Option<RawJson>, RedactError> {
     let entries = parse_top_level_object_entries(raw).map_err(|err| match err {
         PayloadParseError::NonObject(actual_kind) => RedactError::NonObjectPayload {
             event_id,
@@ -808,7 +807,7 @@ fn redact_raw_object(
     }
     out.push('}');
 
-    let raw_value = RawValue::from_string(out).map_err(|err| RedactError::MalformedPayload {
+    let raw_value = RawJson::from_string(out).map_err(|err| RedactError::MalformedPayload {
         event_id,
         field,
         detail: err.to_string(),

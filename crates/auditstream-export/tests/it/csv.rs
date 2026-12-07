@@ -6,19 +6,18 @@ use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 
 use auditstream_core::{
-    ActorSource, Batch, CURRENT_SCHEMA_VERSION, Cursor, Event, Op, Sink, SinkError, Source,
+    ActorSource, Batch, CURRENT_SCHEMA_VERSION, Cursor, Event, Op, RawJson, Sink, SinkError, Source,
 };
 use auditstream_export::{AnySink, CSV_HEADERS, CsvSink, SinkConfig};
 use proptest::prelude::*;
 use serde_json::Value;
-use serde_json::value::RawValue;
 use tempfile::tempdir;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 use tokio::io::AsyncWrite;
 use uuid::Uuid;
 
-fn raw_json(s: &str) -> Box<RawValue> {
-    RawValue::from_string(s.to_owned()).expect("valid raw json")
+fn raw_json(s: &str) -> RawJson {
+    RawJson::from_string(s.to_owned()).expect("valid raw json")
 }
 
 fn sample_time(sec: u8) -> OffsetDateTime {
@@ -540,7 +539,7 @@ proptest! {
         for (record, expected) in records.iter().zip(events.iter()) {
             prop_assert_eq!(record.len(), CSV_HEADERS.len());
             prop_assert_eq!(&record[0], expected.event_id.to_string());
-            prop_assert_eq!(&record[8], expected.after.as_deref().expect("after").get());
+            prop_assert_eq!(&record[8], expected.after.as_ref().expect("after").get());
             prop_assert_eq!(&record[13], expected.db_user.as_str());
         }
     }

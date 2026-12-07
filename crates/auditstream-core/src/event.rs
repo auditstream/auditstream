@@ -1,21 +1,23 @@
 //! Exported audit event record matching `spec/export.md` and `spec/schemas/event.schema.json`.
 
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{ActorSource, Op, Source};
+use crate::{ActorSource, Op, RawJson, Source};
 
 /// Initial `schema_version` value defined by Auditstream Specification 0.1.0.
 pub const CURRENT_SCHEMA_VERSION: u16 = 1;
 
 /// Exported audit event record containing the 15 normative fields in fixed `snake_case` order.
 ///
-/// JSON columns (`record_id`, `before`, `after`, `actor`, `context`) are stored as raw JSON
-/// (`Box<RawValue>`) so `auditstream export` passes arbitrary-precision PostgreSQL `numeric`
-/// values and stored actor payloads through byte-for-byte without rounding or rewriting.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// JSON columns (`record_id`, `before`, `after`, `actor`, `context`) are stored as [`RawJson`]
+/// so `auditstream export` passes arbitrary-precision PostgreSQL `numeric` values and stored actor
+/// payloads through byte-for-byte without rounding or rewriting.
+///
+/// Write an event with [`Event::write_json`]. The `Serialize` implementation goes through
+/// `serde_json`'s `RawValue`, which refuses some stored values (see [`crate::json`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     /// Stable globally unique event identifier for downstream deduplication.
     pub event_id: Uuid,
@@ -37,22 +39,22 @@ pub struct Event {
     pub op: Op,
 
     /// Primary key JSON object (`None` for tables without a PK, `TRUNCATE`, or untargeted `app` events).
-    pub record_id: Option<Box<RawValue>>,
+    pub record_id: Option<RawJson>,
 
     /// Pre-change row snapshot as raw JSON (`None` for `INSERT`, `TRUNCATE`, and `app` events).
-    pub before: Option<Box<RawValue>>,
+    pub before: Option<RawJson>,
 
     /// Post-change row snapshot or `app` event data as raw JSON (`None` for `DELETE` and `TRUNCATE`).
-    pub after: Option<Box<RawValue>>,
+    pub after: Option<RawJson>,
 
     /// Column names changed by an `UPDATE` (`None` for other operations).
     pub changed: Option<Vec<String>>,
 
     /// Resolved actor object as raw JSON (`None` if no actor was resolved or input was invalid).
-    pub actor: Option<Box<RawValue>>,
+    pub actor: Option<RawJson>,
 
     /// Resolved execution context object as raw JSON (`None` if absent).
-    pub context: Option<Box<RawValue>>,
+    pub context: Option<RawJson>,
 
     /// Transport mechanism that resolved the actor (`None` if no actor was supplied).
     pub actor_source: Option<ActorSource>,
@@ -64,34 +66,61 @@ pub struct Event {
     pub schema_version: u16,
 }
 
-impl PartialEq for Event {
-    fn eq(&self, other: &Self) -> bool {
-        self.event_id == other.event_id
-            && self.occurred_at == other.occurred_at
-            && self.source == other.source
-            && self.schema_name == other.schema_name
-            && self.table_name == other.table_name
-            && self.op == other.op
-            && raw_opt_eq(self.record_id.as_deref(), other.record_id.as_deref())
-            && raw_opt_eq(self.before.as_deref(), other.before.as_deref())
-            && raw_opt_eq(self.after.as_deref(), other.after.as_deref())
-            && self.changed == other.changed
-            && raw_opt_eq(self.actor.as_deref(), other.actor.as_deref())
-            && raw_opt_eq(self.context.as_deref(), other.context.as_deref())
-            && self.actor_source == other.actor_source
-            && self.db_user == other.db_user
-            && self.schema_version == other.schema_version
+impl Event {
+    /// Appends the event to `out` as one compact JSON object, with the 15 fields in spec order.
+    ///
+    /// The JSON fields are written verbatim. For every event that `serde_json` can serialize, the
+    /// bytes equal `serde_json::to_vec(&event)`; unlike it, this also writes stored values whose
+    /// keys `serde_json` reserves.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only if `serde_json` fails to write one of the scalar fields.
+    pub fn write_json(&self, out: &mut Vec<u8>) -> Result<(), serde_json::Error> {
+        out.extend_from_slice(br#"{"event_id":"#);
+        serde_json::to_writer(&mut *out, &self.event_id)?;
+        write_key(out, "occurred_at");
+        rfc3339_micros::serialize(
+            &self.occurred_at,
+            &mut serde_json::Serializer::new(&mut *out),
+        )?;
+        write_field(out, "source", &self.source)?;
+        write_field(out, "schema_name", &self.schema_name)?;
+        write_field(out, "table_name", &self.table_name)?;
+        write_field(out, "op", &self.op)?;
+        write_raw_field(out, "record_id", self.record_id.as_ref());
+        write_raw_field(out, "before", self.before.as_ref());
+        write_raw_field(out, "after", self.after.as_ref());
+        write_field(out, "changed", &self.changed)?;
+        write_raw_field(out, "actor", self.actor.as_ref());
+        write_raw_field(out, "context", self.context.as_ref());
+        write_field(out, "actor_source", &self.actor_source)?;
+        write_field(out, "db_user", &self.db_user)?;
+        write_field(out, "schema_version", &self.schema_version)?;
+        out.push(b'}');
+        Ok(())
     }
 }
 
-impl Eq for Event {}
+/// Writes `,"key":`; every field but the first, `event_id`, follows another one.
+fn write_key(out: &mut Vec<u8>, key: &str) {
+    out.extend_from_slice(b",\"");
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(b"\":");
+}
 
-fn raw_opt_eq(a: Option<&RawValue>, b: Option<&RawValue>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(left), Some(right)) => left.get() == right.get(),
-        _ => false,
-    }
+fn write_field<T: Serialize + ?Sized>(
+    out: &mut Vec<u8>,
+    key: &str,
+    value: &T,
+) -> Result<(), serde_json::Error> {
+    write_key(out, key);
+    serde_json::to_writer(&mut *out, value)
+}
+
+fn write_raw_field(out: &mut Vec<u8>, key: &str, value: Option<&RawJson>) {
+    write_key(out, key);
+    out.extend_from_slice(value.map_or("null", RawJson::get).as_bytes());
 }
 
 mod rfc3339_micros {

@@ -10,6 +10,7 @@ pub mod cursor;
 pub mod diff;
 pub mod error;
 pub mod event;
+pub mod json;
 pub mod op;
 pub mod ports;
 pub mod redact;
@@ -23,6 +24,7 @@ pub use crate::context::Context;
 pub use crate::cursor::Cursor;
 pub use crate::error::{BoxError, CoreError, SinkError, SourceError};
 pub use crate::event::{CURRENT_SCHEMA_VERSION, Event};
+pub use crate::json::{InvalidJson, RawJson};
 pub use crate::op::{ActorSource, MAX_ACTION_CHARS, Op, Source};
 pub use crate::ports::{EventSource, Sink};
 pub use crate::redact::{
