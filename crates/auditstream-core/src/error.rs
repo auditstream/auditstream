@@ -75,6 +75,15 @@ pub enum CoreError {
         reason: &'static str,
     },
 
+    /// SQL text ended inside a string constant, escape string, quoted identifier, dollar-quoted
+    /// string or block comment, so no `auditstream` comment may be appended to it
+    /// (`spec/transport.md`, "Statements that end inside a quoted token").
+    #[error(
+        "sql ends inside a quoted string, quoted identifier, dollar-quoted string or block comment, \
+         which PostgreSQL rejects; a tag appended to it would be read as SQL"
+    )]
+    SqlEndsInsideToken,
+
     /// Underlying JSON serialization or deserialization failed.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
