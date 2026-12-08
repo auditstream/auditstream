@@ -7,6 +7,7 @@ pub mod set_config;
 
 use serde_json::{Map, Value};
 
+use crate::json::to_value;
 use crate::{Actor, ActorSource, ActorType, validate_actor_payload};
 
 pub use crate::transport::comment::{
@@ -84,14 +85,9 @@ pub fn resolve_precedence(
                 actor_source: Some(ActorSource::Invalid),
             };
         }
-        let Ok(claims_val) = serde_json::from_str::<Value>(claims_str) else {
-            return ResolvedActor {
-                actor: None,
-                context: None,
-                actor_source: Some(ActorSource::Invalid),
-            };
-        };
-        let Value::Object(claims) = claims_val else {
+        // `to_value`, not `serde_json::from_str`: a claim keyed by one of serde_json's reserved
+        // keys stays an ordinary key, as in the trigger's `::jsonb`.
+        let Some(Value::Object(claims)) = to_value(claims_str) else {
             return ResolvedActor {
                 actor: None,
                 context: None,
