@@ -3,6 +3,13 @@
 All notable changes to Auditstream are documented in this file.
 
 
+## [0.2.10] - 2026-12-08
+
+### Bug Fixes
+- **(core)** read serde_json's reserved keys as ordinary keys in resolve_precedence (#339)
+
+
+
 ## [0.2.9] - 2026-12-07
 
 ### Bug Fixes
