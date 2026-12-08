@@ -77,7 +77,11 @@ pub fn encode_with_context(actor: &Actor, context: Option<&Context>) -> Result<S
 ///
 /// # Errors
 ///
-/// Returns [`CoreError`] if `actor` is invalid or exceeds [`MAX_PAYLOAD_BYTES`] (512 UTF-8 bytes).
+/// Returns [`CoreError`] if `actor` is invalid or exceeds [`MAX_PAYLOAD_BYTES`] (512 UTF-8 bytes),
+/// and [`CoreError::SqlEndsInsideToken`] if `sql` ends inside a string constant, escape string,
+/// quoted identifier, dollar-quoted string or block comment (`spec/transport.md`, "Statements that
+/// end inside a quoted token"). PostgreSQL rejects such text, and the first `'` of an appended
+/// comment would close the open string instead, so the rest of the comment would be read as SQL.
 pub fn tag(sql: &str, actor: &Actor) -> Result<String, CoreError> {
     tag_with_context(sql, actor, None)
 }
@@ -86,7 +90,9 @@ pub fn tag(sql: &str, actor: &Actor) -> Result<String, CoreError> {
 ///
 /// # Errors
 ///
-/// Returns [`CoreError`] if the payload is invalid or exceeds [`MAX_PAYLOAD_BYTES`] (512 UTF-8 bytes).
+/// Returns [`CoreError`] if the payload is invalid or exceeds [`MAX_PAYLOAD_BYTES`] (512 UTF-8 bytes),
+/// and [`CoreError::SqlEndsInsideToken`] if `sql` ends inside a string constant, escape string,
+/// quoted identifier, dollar-quoted string or block comment, as [`tag`] does.
 pub fn tag_with_context(
     sql: &str,
     actor: &Actor,
@@ -94,11 +100,10 @@ pub fn tag_with_context(
 ) -> Result<String, CoreError> {
     let encoded = encode_with_context(actor, context)?;
 
-    if !ends_with_block_comment_close(sql) && !has_line_comment_candidate(sql) {
-        return Ok(format!("{sql} /*auditstream='{encoded}'*/"));
-    }
-
     let tail = scan_sql_tail(sql);
+    if tail.ends_inside_token {
+        return Err(CoreError::SqlEndsInsideToken);
+    }
     if let Some(comment) = tail.trailing_block_comment {
         if matches!(
             decode_comment_body(comment.body),
@@ -255,6 +260,9 @@ struct TrailingBlockComment<'a> {
 
 struct SqlTailInfo<'a> {
     ends_in_line_comment: bool,
+    /// The text ends inside a string constant, escape string, quoted identifier, dollar-quoted
+    /// string or block comment, which PostgreSQL rejects.
+    ends_inside_token: bool,
     trailing_block_comment: Option<TrailingBlockComment<'a>>,
 }
 
@@ -313,11 +321,6 @@ fn ends_with_block_comment_close(sql: &str) -> bool {
     end >= 4 && bytes[end - 2] == b'*' && bytes[end - 1] == b'/'
 }
 
-fn has_line_comment_candidate(sql: &str) -> bool {
-    let last_break = sql.rfind(['\n', '\r']).map_or(0, |idx| idx + 1);
-    sql[last_break..].contains("--")
-}
-
 /// Matches PostgreSQL `pg_catalog.right(current_query(), 4096)` (Unicode scalar values).
 fn is_within_tail_window(sql: &str, start_byte: usize) -> bool {
     let byte_len = sql.len() - start_byte;
@@ -342,7 +345,8 @@ fn skip_line_comment(bytes: &[u8], start: usize) -> (usize, bool) {
     (bytes.len(), false)
 }
 
-fn skip_quoted_token(bytes: &[u8], start: usize, quote: u8) -> usize {
+/// Returns the index after the closing quote, or `None` when the text ends first.
+fn skip_quoted_token(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
     let len = bytes.len();
     let mut i = start + 1;
     while i < len {
@@ -353,10 +357,10 @@ fn skip_quoted_token(bytes: &[u8], start: usize, quote: u8) -> usize {
         if bytes.get(i + 1) == Some(&quote) {
             i += 2;
         } else {
-            return i + 1;
+            return Some(i + 1);
         }
     }
-    len
+    None
 }
 
 /// Matches PostgreSQL `scan.l` `<xe>{quotecontinue}` (`{whitespace_with_newline}'`) so
@@ -385,21 +389,23 @@ fn match_quote_continue(bytes: &[u8], after_quote: usize) -> Option<usize> {
     None
 }
 
-fn skip_escape_string(bytes: &[u8], start: usize) -> usize {
+/// Returns the index after the closing quote, or `None` when the text ends first (including
+/// right after a backslash, which escapes the next character).
+fn skip_escape_string(bytes: &[u8], start: usize) -> Option<usize> {
     let len = bytes.len();
     let mut i = start + 2;
     while i < len {
         match bytes[i] {
-            b'\\' => i = (i + 2).min(len),
+            b'\\' => i += 2,
             b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
             b'\'' => match match_quote_continue(bytes, i + 1) {
                 Some(cont) => i = cont,
-                None => return i + 1,
+                None => return Some(i + 1),
             },
             _ => i += 1,
         }
     }
-    len
+    None
 }
 
 fn is_escape_string_start(bytes: &[u8], index: usize) -> bool {
@@ -424,7 +430,8 @@ fn match_dollar_quote_tag(sql: &str, start: usize) -> Option<&str> {
     while j < bytes.len() && is_dollar_tag_cont(bytes[j]) {
         j += 1;
     }
-    (bytes.get(j) == Some(&b'$')).then_some(&sql[start..=j])
+    // `then`, not `then_some`: the slice is out of bounds when the text ends inside the tag.
+    (bytes.get(j) == Some(&b'$')).then(|| &sql[start..=j])
 }
 
 fn scan_block_comment(bytes: &[u8], start: usize) -> (usize, bool, bool) {
@@ -453,7 +460,9 @@ fn scan_block_comment(bytes: &[u8], start: usize) -> (usize, bool, bool) {
     (i, depth == 0, has_slash_in_body)
 }
 
-fn skip_non_comment_token(sql: &str, index: usize) -> usize {
+/// Returns the index after the token that starts at `index`, or `None` when the text ends inside
+/// a string constant, escape string, quoted identifier or dollar-quoted string.
+fn skip_non_comment_token(sql: &str, index: usize) -> Option<usize> {
     let bytes = sql.as_bytes();
     let b = bytes[index];
     if is_escape_string_start(bytes, index) {
@@ -468,9 +477,9 @@ fn skip_non_comment_token(sql: &str, index: usize) -> usize {
         let after_open = index + tag.len();
         return sql[after_open..]
             .find(tag)
-            .map_or(sql.len(), |rel| after_open + rel + tag.len());
+            .map(|rel| after_open + rel + tag.len());
     }
-    index + 1
+    Some(index + 1)
 }
 
 const fn is_valid_trailing_block_comment(
@@ -483,10 +492,17 @@ const fn is_valid_trailing_block_comment(
 }
 
 /// Single-pass PostgreSQL lexical scanner determining whether `sql` ends inside an unterminated
-/// `--` line comment and extracting the final trailing `/*...*/` block comment (if closed,
-/// containing no `/`, not immediately following `*`, outside strings/identifiers/`--` comments,
-/// and within the 4,096-char tail).
+/// `--` line comment or inside another token (string constant, escape string, quoted identifier,
+/// dollar-quoted string or block comment), and extracting the final trailing `/*...*/` block
+/// comment (if closed, containing no `/`, not immediately following `*`, outside
+/// strings/identifiers/`--` comments, and within the 4,096-char tail).
 fn scan_sql_tail(sql: &str) -> SqlTailInfo<'_> {
+    const ENDS_INSIDE_TOKEN: SqlTailInfo<'static> = SqlTailInfo {
+        ends_in_line_comment: false,
+        ends_inside_token: true,
+        trailing_block_comment: None,
+    };
+
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut last_comment: Option<(usize, usize)> = None;
@@ -502,18 +518,25 @@ fn scan_sql_tail(sql: &str) -> SqlTailInfo<'_> {
             if !terminated {
                 return SqlTailInfo {
                     ends_in_line_comment: true,
+                    ends_inside_token: false,
                     trailing_block_comment: None,
                 };
             }
             i = next_idx;
         } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             let (next_idx, closed, has_slash_in_body) = scan_block_comment(bytes, i);
+            if !closed {
+                return ENDS_INSIDE_TOKEN;
+            }
             last_comment = is_valid_trailing_block_comment(bytes, i, closed, has_slash_in_body)
                 .then_some((i, next_idx));
             i = next_idx;
         } else {
             last_comment = None;
-            i = skip_non_comment_token(sql, i);
+            let Some(next_idx) = skip_non_comment_token(sql, i) else {
+                return ENDS_INSIDE_TOKEN;
+            };
+            i = next_idx;
         }
     }
 
@@ -526,6 +549,7 @@ fn scan_sql_tail(sql: &str) -> SqlTailInfo<'_> {
         });
     SqlTailInfo {
         ends_in_line_comment: false,
+        ends_inside_token: false,
         trailing_block_comment,
     }
 }

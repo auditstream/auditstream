@@ -313,13 +313,191 @@ fn tag_and_decode_handle_trailing_line_comments_and_pg_quoting_lexically() {
         );
     }
 
-    // `--` inside an unclosed block comment is not a line comment (appends with space, not LF).
+    // `--` inside an unclosed block comment is not a line comment: the text ends inside the block
+    // comment, so it is refused rather than tagged after a line feed.
     let unclosed_block = "SELECT 1 /* unclosed block -- not a line comment";
     assert_eq!(decode(unclosed_block), DecodedActor::Absent);
-    assert_eq!(
-        tag(unclosed_block, &actor).expect("tag unclosed block"),
-        format!("{unclosed_block} /*auditstream='{encoded}'*/")
-    );
+    assert!(matches!(
+        tag(unclosed_block, &actor),
+        Err(CoreError::SqlEndsInsideToken)
+    ));
+}
+
+/// Text that PostgreSQL rejects because it ends inside a token: no tag may be appended to it
+/// (`spec/transport.md`, "Statements that end inside a quoted token").
+const ENDS_INSIDE_A_TOKEN: &[&str] = &[
+    "SELECT 'abc",
+    "SELECT 'it''s",
+    "SELECT 'abc''",
+    r"SELECT E'abc\'",
+    r"SELECT e'a\\' || E'b",
+    "SELECT E'a'\n'b",
+    "SELECT E'a' -- join\n'b\\' ",
+    "SELECT U&'abc",
+    "SELECT X'0f",
+    r#"SELECT "abc"#,
+    r#"SELECT "a""b"#,
+    "SELECT $$abc",
+    "SELECT $$abc$",
+    "SELECT $q$abc$Q$",
+    "SELECT $q$abc$q",
+    "SELECT 1 /* abc",
+    "SELECT 1 /* a /* b */",
+    "SELECT 1 /* a */ /* b",
+    "SELECT 1 -- note\n'abc",
+    "UPDATE t SET a = 1 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzcifQ'*/ || 'open",
+];
+
+/// Text that ends outside every token: tagged as before.
+const ENDS_OUTSIDE_EVERY_TOKEN: &[&str] = &[
+    "SELECT 'abc'",
+    "SELECT 'it''s'",
+    r"SELECT 'C:\'",
+    r"SELECT E'a\'b'",
+    r"SELECT E'C:\\'",
+    "SELECT E'a'\n'b'",
+    r#"SELECT "a""b""#,
+    "SELECT $$a$$",
+    "SELECT $q$a$Q$b$q$",
+    "SELECT a$b$c FROM t",
+    "SELECT $1, $2::text",
+    "SELECT '--' || $abc",
+    "SELECT $\u{a1}",
+    "SELECT 1 /* a /* b */ */",
+    "SELECT 1 -- it's",
+    r#"SELECT 'a' -- "open"#,
+    "SELECT '/*'",
+    "SELECT 1;",
+];
+
+#[test]
+fn tag_refuses_text_that_ends_inside_a_token() {
+    // Its encoding holds `--`: once the first `'` of an appended comment closed a string that the
+    // statement left open, the rest of the comment would become a line comment and the statement
+    // would run with no actor.
+    let actor = Actor::new(ActorType::User, "\u{0bfe}");
+    assert!(encode(&actor).expect("encode").contains("--"));
+
+    for sql in ENDS_INSIDE_A_TOKEN {
+        assert!(
+            matches!(tag(sql, &actor), Err(CoreError::SqlEndsInsideToken)),
+            "tag({sql:?}) must fail"
+        );
+        assert!(
+            matches!(
+                tag_with_context(sql, &actor, Some(&Context::default())),
+                Err(CoreError::SqlEndsInsideToken)
+            ),
+            "tag_with_context({sql:?}) must fail"
+        );
+        assert_eq!(decode(sql), DecodedActor::Absent, "decode({sql:?})");
+    }
+}
+
+#[test]
+fn tag_tags_text_whose_tokens_all_close() {
+    let actor = Actor::new(ActorType::User, "\u{0bfe}");
+    for sql in ENDS_OUTSIDE_EVERY_TOKEN {
+        let tagged = tag(sql, &actor).unwrap_or_else(|e| panic!("tag({sql:?}) failed: {e}"));
+        assert!(
+            tagged.starts_with(sql),
+            "tag({sql:?}) changed the text: {tagged:?}"
+        );
+        assert_eq!(
+            decode(&tagged).into_actor().expect("parse"),
+            Some(actor.clone()),
+            "round-trip({sql:?})"
+        );
+    }
+}
+
+#[derive(Deserialize)]
+struct ActiveScopeFixtureFile {
+    spec: String,
+    kind: String,
+    cases: Vec<ActiveScopeCase>,
+}
+
+#[derive(Deserialize)]
+struct ActiveScopeCase {
+    name: String,
+    input: ActiveScopeInput,
+    expected: ActiveScopeExpected,
+}
+
+#[derive(Deserialize)]
+struct ActiveScopeInput {
+    sql: String,
+    active_actor: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ActiveScopeExpected {
+    NoTag {
+        no_tag: bool,
+    },
+    Tagged {
+        actor: Value,
+        auditstream_keys: usize,
+    },
+}
+
+/// `tag()` keeps a tag that a statement already carries, and only an adapter that sends the text
+/// itself must replace it, so this runs the cases whose statement carries no tag.
+#[test]
+fn passes_the_conformance_active_scope_cases_for_statements_without_a_tag() {
+    let path = conformance_transport_dir().join("active-scope.json");
+    let raw = fs::read_to_string(&path).expect("read transport/active-scope.json");
+    let file: ActiveScopeFixtureFile = serde_json::from_str(&raw).expect("parse active-scope.json");
+    assert_eq!(file.spec, declared_version());
+    assert_eq!(file.kind, "transport_active_scope");
+
+    let (mut tagged_cases, mut refused_cases) = (0, 0);
+    for case in file.cases {
+        let Some(active_actor) = case.input.active_actor else {
+            continue;
+        };
+        if case.input.sql.contains("auditstream=") {
+            continue;
+        }
+        let actor: Actor = serde_json::from_value(active_actor)
+            .unwrap_or_else(|e| panic!("case '{}' has an invalid actor: {e}", case.name));
+        let result = tag(&case.input.sql, &actor);
+        match case.expected {
+            ActiveScopeExpected::NoTag { no_tag } => {
+                assert!(no_tag, "case '{}'", case.name);
+                assert!(
+                    matches!(result, Err(CoreError::SqlEndsInsideToken)),
+                    "case '{}' must not be tagged: {result:?}",
+                    case.name
+                );
+                refused_cases += 1;
+            }
+            ActiveScopeExpected::Tagged {
+                actor: expected_actor,
+                auditstream_keys,
+            } => {
+                let tagged =
+                    result.unwrap_or_else(|e| panic!("case '{}' failed to tag: {e}", case.name));
+                match decode(&tagged) {
+                    DecodedActor::Valid { actor, .. } => {
+                        assert_eq!(actor, expected_actor, "case '{}'", case.name);
+                    }
+                    other => panic!("case '{}' decoded to {other:?}", case.name),
+                }
+                assert_eq!(
+                    tagged.matches("auditstream='").count(),
+                    auditstream_keys,
+                    "case '{}'",
+                    case.name
+                );
+                tagged_cases += 1;
+            }
+        }
+    }
+    assert!(refused_cases >= 4, "ran {refused_cases} refused cases");
+    assert!(tagged_cases >= 7, "ran {tagged_cases} tagged cases");
 }
 
 #[test]
@@ -330,7 +508,8 @@ fn tag_and_decode_parse_sqlcommenter_pairs_lexically_without_suppressing_tagging
 
     // Embedded `,auditstream='` in another sqlcommenter value, malformed comments, free-form
     // comments, nested block comments, unclosed quotes, and non-ASCII trailing whitespace
-    // must decode as Absent and must NOT suppress tagging.
+    // must decode as Absent and must NOT suppress tagging, except that text which ends inside a
+    // quote or block comment is refused.
     let absent_cases = [
         "SELECT 1 /*route='foo,auditstream=',other='bar'*/".to_owned(),
         "SELECT 1 /*a_route='foo,auditstream=',other='bar'*/".to_owned(),
@@ -355,19 +534,24 @@ fn tag_and_decode_parse_sqlcommenter_pairs_lexically_without_suppressing_tagging
 
     for sql in &absent_cases {
         assert_eq!(decode(sql), DecodedActor::Absent, "decode({sql:?})");
+        if sql.starts_with("SELECT 'unclosed")
+            || sql.starts_with("SELECT E'unclosed")
+            || sql.starts_with("SELECT $$unclosed")
+            || sql.starts_with("/*/")
+        {
+            assert!(
+                matches!(tag(sql, &actor), Err(CoreError::SqlEndsInsideToken)),
+                "tag({sql:?}) must fail"
+            );
+            continue;
+        }
         let tagged = tag(sql, &actor).expect("tag absent case");
         assert_ne!(tagged, *sql, "must not suppress tagging for {sql:?}");
-        if !sql.starts_with("SELECT 'unclosed")
-            && !sql.starts_with("SELECT E'unclosed")
-            && !sql.starts_with("SELECT $$unclosed")
-            && !sql.starts_with("/*/")
-        {
-            assert_eq!(
-                decode(&tagged).into_actor().expect("parse"),
-                Some(actor.clone()),
-                "tagged output must decode to active actor for {sql:?} -> {tagged:?}"
-            );
-        }
+        assert_eq!(
+            decode(&tagged).into_actor().expect("parse"),
+            Some(actor.clone()),
+            "tagged output must decode to active actor for {sql:?} -> {tagged:?}"
+        );
     }
 
     // Merging into `a_route='foo,auditstream='` (key < "auditstream") falls back to appending
@@ -956,6 +1140,9 @@ proptest! {
         actor in arb_actor(),
     ) {
         let _ = decode(&raw_sql);
-        let _ = tag(&raw_sql, &actor).expect("tag arbitrary utf8");
+        match tag(&raw_sql, &actor) {
+            Ok(_) | Err(CoreError::SqlEndsInsideToken) => {}
+            Err(e) => prop_assert!(false, "tag({raw_sql:?}) failed: {e}"),
+        }
     }
 }
