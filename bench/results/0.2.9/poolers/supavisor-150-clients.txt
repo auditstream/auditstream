@@ -1,0 +1,10 @@
+commit: aa0ee97 (auditstream-v0.2.9-5-gaa0ee97)
+date: 2026-12-08T13:34Z
+client: psql (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg26.04+5), pgbench (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg26.04+5)
+server: PostgreSQL 17.12
+supavisor | -M simple | comment | exit=0 tx=20894 failed=0 tps=2135.224480 | audit rows: comment=20894 | 
+supavisor | -M simple | setcfg | exit=0 tx=5235 failed=0 tps=525.359932 | audit rows: set_config=5235 | 
+supavisor | -M extended | comment | exit=0 tx=23973 failed=0 tps=2447.909801 | audit rows: comment=23973 | 
+supavisor | -M extended | setcfg | exit=0 tx=6457 failed=0 tps=647.866465 | audit rows: set_config=6457 | 
+supavisor | leak test | exit=0 failed=0 | up_plain:none=5510 up_t:set_config=5561 | pass = up_plain all none, up_t all set_config
+Pooler benchmark suite PASSED.

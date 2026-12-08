@@ -1,0 +1,83 @@
+commit: aa0ee97 (auditstream-v0.2.9-5-gaa0ee97)
+date: 2026-12-08T13:33Z
+client: psql (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg26.04+5), pgbench (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg26.04+5)
+server: PostgreSQL 17.12
+==> Step 1: Apply fixtures (roles, tables, seed rows, grants)
+app_user: APP_URL logs in, password kept
+DO
+DROP TABLE
+DO
+ALTER ROLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 10000
+INSERT 0 10000
+GRANT
+GRANT
+==> Step 2: Generate and install engine capture SQL (D2 + D3)
+BEGIN
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+CREATE TABLE
+DO
+DO
+DO
+CREATE FUNCTION
+DO
+DO
+DO
+DO
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+DO
+DO
+DO
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+COMMIT
+==> Step 3: Run T1-T9 SQL suite through pooler as app_user
+Tamper denials observed: 3 (expected 3)
+SQL suite T1-T9 PASSED (17/17 rows matched, 3/3 tamper attempts denied).
+==> Step 4: Run pgbench pooler matrix and leak test (16 clients, 10s)
+supavisor | -M simple | comment | exit=0 tx=13802 failed=0 tps=1392.286439 | audit rows: comment=13802 | 
+supavisor | -M simple | setcfg | exit=0 tx=4995 failed=0 tps=503.238863 | audit rows: set_config=4995 | 
+supavisor | -M extended | comment | exit=0 tx=13698 failed=0 tps=1378.889918 | audit rows: comment=13698 | 
+supavisor | -M extended | setcfg | exit=0 tx=4961 failed=0 tps=499.201690 | audit rows: set_config=4961 | 
+supavisor | leak test | exit=0 failed=0 | up_plain:none=3583 up_t:set_config=3481 | pass = up_plain all none, up_t all set_config
+Pooler benchmark suite PASSED.
