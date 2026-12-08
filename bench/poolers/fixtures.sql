@@ -50,7 +50,18 @@ BEGIN
 END
 $$;
 
+-- Every ALTER ROLE ... PASSWORD writes a new SCRAM secret with a new salt, even for the same
+-- password. Supavisor keeps the secret it fetched and fails the next logins until it reloads it,
+-- so run.sh sets keep_app_pw when APP_URL already logs in, and the password is then left alone.
+\if :{?keep_app_pw}
+\else
+\set keep_app_pw off
+\endif
+\if :keep_app_pw
+ALTER ROLE app_user LOGIN;
+\else
 ALTER ROLE app_user LOGIN PASSWORD :'app_pw';
+\endif
 
 CREATE TABLE public.invoice (
   id int PRIMARY KEY,

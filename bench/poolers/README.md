@@ -53,7 +53,7 @@ Managed poolers stay outside PR CI. The [`Poolers (cloud)`](../../.github/workfl
 Supavisor runs the `simple` and `extended` modes only (`BENCH_MODES`), because it rejects named prepared statements with or without Auditstream.
 
 Setup, once:
-- Create a Neon project (PostgreSQL 18+) and a Supabase project (PostgreSQL 17+), and keep them for later runs. Each run applies `fixtures.sql`, which creates `app_user` with the password of the `*_APP_URL` secret if the role does not exist. Roles are **reused, never dropped**: poolers keep cached sessions for dropped role OIDs.
+- Create a Neon project (PostgreSQL 18+) and a Supabase project (PostgreSQL 17+), and keep them for later runs. Each run applies `fixtures.sql`, which creates `app_user` if the role does not exist. `run.sh` gives it the password of the `*_APP_URL` secret only when that URL does not log in yet, then waits up to two minutes for the pooler to accept it. Setting a password writes a new SCRAM secret with a new salt, even for the same password, and Supavisor fails logins until it reloads the secret it cached (`Authentication credentials are invalid`, then `password authentication failed for user "app_user"`). Roles are **reused, never dropped**: poolers keep cached sessions for dropped role OIDs.
 - In the repository settings, create the environment `cloud-poolers`, with yourself as required reviewer and `main` as its only deployment branch, and add these secrets:
 
 | Secret | Value |
