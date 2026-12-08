@@ -8,7 +8,8 @@
 #
 # Required env: ADMIN_URL (direct admin PostgreSQL URL), APP_URL (app_user URL through pooler).
 # Optional env: APP_PW (defaults to password parsed from APP_URL, or "app"),
-#               POOLER_LABEL (default "pgbouncer"), BENCH_CLIENTS (default 16), BENCH_SECONDS (default 5).
+#               POOLER_LABEL (default "pgbouncer"), BENCH_CLIENTS (default 16), BENCH_SECONDS (default 5),
+#               BENCH_MODES (pgbench modes, default "simple extended prepared").
 set -euo pipefail
 
 DIR=$(cd "$(dirname "$0")" && pwd)
