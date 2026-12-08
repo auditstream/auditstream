@@ -716,6 +716,118 @@ fn set_config_uses_bound_parameter_and_rejects_oversized_payload() {
     assert_eq!(res_jwt_extra.actor, None);
 }
 
+/// Unpadded base64url, to put a raw JSON payload in a trailing comment.
+fn base64url(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(char::from(TABLE[((n >> (18 - 6 * i)) & 0x3f) as usize]));
+        }
+    }
+    out
+}
+
+/// `serde_json` gives `$serde_json::private::RawValue` and `$serde_json::private::Number` a
+/// meaning of their own; the trigger's `::jsonb` does not. The reference decoder reads them as ordinary
+/// keys, on all three sources (#337).
+#[test]
+fn serde_json_reserved_keys_are_ordinary_keys_as_in_the_trigger() {
+    // The actor and context the payload resolves to, or `None` when it is invalid.
+    type Expected = Option<(Value, Option<Value>)>;
+    let user = serde_json::json!({"type": "user", "id": "usr_1"});
+    let cases: &[(&str, Expected)] = &[
+        (
+            r#"{"type":"user","id":"usr_1"}"#,
+            Some((user.clone(), None)),
+        ),
+        (
+            r#"{"type":"user","id":{"$serde_json::private::RawValue":"\"usr_1\""}}"#,
+            None,
+        ),
+        (
+            r#"{"type":"user","id":"usr_1","tenant":{"$serde_json::private::RawValue":"\"acme\""}}"#,
+            None,
+        ),
+        (
+            r#"{"$serde_json::private::RawValue":"{\"type\":\"user\",\"id\":\"usr_1\"}"}"#,
+            None,
+        ),
+        (
+            r#"{"type":"user","id":"usr_1","onBehalfOf":{"$serde_json::private::RawValue":"{\"type\":\"user\",\"id\":\"usr_2\"}"}}"#,
+            None,
+        ),
+        (
+            r#"{"type":"user","id":"usr_1","context":{"requestId":{"$serde_json::private::RawValue":"\"r1\""}}}"#,
+            None,
+        ),
+        (
+            r#"{"type":"user","id":"usr_1","context":{"extra":{"$serde_json::private::Number":"1"}}}"#,
+            Some((
+                user.clone(),
+                Some(serde_json::json!({"extra": {"$serde_json::private::Number": "1"}})),
+            )),
+        ),
+        (
+            r#"{"type":"user","id":"usr_1","context":{"extra":{"$serde_json::private::Number":"x"}}}"#,
+            Some((
+                user.clone(),
+                Some(serde_json::json!({"extra": {"$serde_json::private::Number": "x"}})),
+            )),
+        ),
+    ];
+
+    for (payload, expected) in cases {
+        let comment_sql = format!(
+            "SELECT 1 /*auditstream='{}'*/",
+            base64url(payload.as_bytes())
+        );
+        let decoded = expected
+            .clone()
+            .map_or(DecodedActor::Invalid, |(actor, context)| {
+                DecodedActor::Valid { actor, context }
+            });
+        assert_eq!(decode(&comment_sql), decoded, "decode {payload}");
+        for (source, resolved) in [
+            (
+                ActorSource::SetConfig,
+                resolve_precedence("SELECT 1", Some(payload), None),
+            ),
+            (
+                ActorSource::Comment,
+                resolve_precedence(&comment_sql, None, None),
+            ),
+        ] {
+            let want = expected
+                .clone()
+                .map_or((None, None, ActorSource::Invalid), |(actor, context)| {
+                    (Some(actor), context, source)
+                });
+            assert_eq!(
+                (resolved.actor, resolved.context, resolved.actor_source),
+                (want.0, want.1, Some(want.2)),
+                "{source:?} {payload}"
+            );
+        }
+    }
+
+    // `request.jwt.claims`: `sub` must be a string, and other claims are not read.
+    let jwt = |claims: &str| resolve_precedence("SELECT 1", None, Some(claims));
+    let sub_object = jwt(r#"{"sub":{"$serde_json::private::RawValue":"\"usr_1\""}}"#);
+    assert_eq!(sub_object.actor_source, Some(ActorSource::Invalid));
+    assert_eq!(sub_object.actor, None);
+    let wrapped_claims = jwt(r#"{"$serde_json::private::RawValue":"{\"sub\":\"usr_1\"}"}"#);
+    assert_eq!(wrapped_claims.actor_source, None);
+    assert_eq!(wrapped_claims.actor, None);
+    let other_claim = jwt(r#"{"sub":"usr_1","x":{"$serde_json::private::Number":"x"}}"#);
+    assert_eq!(other_claim.actor_source, Some(ActorSource::Jwt));
+    assert_eq!(other_claim.actor, Some(user));
+}
+
 fn arb_actor_type() -> impl Strategy<Value = ActorType> {
     prop_oneof![
         Just(ActorType::User),

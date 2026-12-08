@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use crate::json::to_value;
 use crate::{Actor, Context, CoreError, MAX_PAYLOAD_BYTES, validate_actor_payload};
 
 /// Maximum unpadded base64url character count (`ceil(512 * 4 / 3)`).
@@ -212,15 +213,17 @@ pub(crate) fn raw_json_contains_nul(raw: &str) -> bool {
 /// JSON object with valid enum `type`, non-empty string `id`, optional valid `tenant` and
 /// single-level `onBehalfOf`, optional `context` object with non-empty known fields, and no
 /// NUL characters (`U+0000`) anywhere in the payload.
+///
+/// Every object key is an ordinary key, as in the trigger's `::jsonb`: [`to_value`] gives
+/// `serde_json`'s reserved keys (`$serde_json::private::RawValue` and
+/// `$serde_json::private::Number`) no meaning, so an `id` sent as such an object stays an object
+/// and is invalid.
 pub(crate) fn parse_trigger_actor_json(raw_json: &str) -> DecodedActor {
     if raw_json.len() > MAX_PAYLOAD_BYTES || raw_json_contains_nul(raw_json) {
         return DecodedActor::Invalid;
     }
 
-    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
-        return DecodedActor::Invalid;
-    };
-    let Value::Object(mut map) = val else {
+    let Some(Value::Object(mut map)) = to_value(raw_json) else {
         return DecodedActor::Invalid;
     };
 
