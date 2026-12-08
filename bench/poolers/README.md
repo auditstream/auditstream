@@ -44,9 +44,30 @@ Preview the generated capture DDL and triggers directly:
 cargo run -q -p auditstream-pg --example pooler_schema | head -20
 ```
 
-## Manual pre-release checklist (Neon & Supabase Supavisor)
+## Neon and Supabase Supavisor (`Poolers (cloud)` workflow)
 
-Managed poolers stay outside automated PR CI and are verified manually before each release:
+Managed poolers stay outside PR CI. The [`Poolers (cloud)`](../../.github/workflows/poolers-cloud.yml) workflow runs the suite on them when a maintainer starts it. Run it from `main` right after each release, before the evidence pages name that release. Each job runs these steps against one project:
+1. the SQL suite, the `pgbench` matrix and the leak test with 16 clients (`run.sh`);
+2. the matrix and the leak test again with more clients than server sessions (`bench.sh`): 160 on Neon, 150 on Supavisor.
+
+Supavisor runs the `simple` and `extended` modes only (`BENCH_MODES`), because it rejects named prepared statements with or without Auditstream.
+
+Setup, once:
+- Create a Neon project (PostgreSQL 18+) and a Supabase project (PostgreSQL 17+), and keep them for later runs. Each run applies `fixtures.sql`, which creates `app_user` with the password of the `*_APP_URL` secret if the role does not exist. Roles are **reused, never dropped**: poolers keep cached sessions for dropped role OIDs.
+- In the repository settings, create the environment `cloud-poolers`, with yourself as required reviewer and `main` as its only deployment branch, and add these secrets:
+
+| Secret | Value |
+| --- | --- |
+| `NEON_ADMIN_URL` | Direct connection string of the Neon owner role (not the `-pooler` host) |
+| `NEON_APP_URL` | Pooled connection string (`-pooler` host) for `app_user` |
+| `SUPABASE_ADMIN_URL` | Session-mode pooler connection string (port 5432) for `postgres.<ref>`. The direct host of a Supabase project has only an IPv6 address unless the IPv4 add-on is on, and GitHub-hosted runners have no IPv6 |
+| `SUPABASE_APP_URL` | Transaction-mode pooler connection string (port 6543) for `app_user.<ref>` |
+
+Each run uploads the outputs as the `poolers-neon` and `poolers-supavisor` artifacts. Every file starts with the commit, the release tag it describes, the date and the server version, and the job masks the hosts, passwords and project reference in its log. Copy the files to `bench/results/<release>/poolers/` with a README like the one of [0.2.3](../results/0.2.3/poolers/README.md), and update the evidence pages.
+
+## Manual run (Neon & Supabase Supavisor)
+
+The same checks by hand, for a project that the workflow cannot reach:
 
 ### 1. Provision & setup
 - Create a temporary Neon project (PostgreSQL 18+) or Supabase project (PostgreSQL 17+).
@@ -65,7 +86,7 @@ diff -u <(LC_ALL=C sort bench/poolers/expected_capture.txt) \
 
 ### 3. Run `pgbench` & leak test
 - **Neon pooler:** run full `bench/poolers/bench.sh neon 24 10` (simple, extended, prepared, and leak test; expect 0 failures and zero leaks).
-- **Supabase Supavisor (transaction mode):** run `simple` and `extended` modes plus the leak test (`pgbench -M prepared` fails on Supavisor with `prepared statement "P_0" already exists` both with and without Auditstream; note this in the release checklist rather than treating it as an Auditstream regression).
+- **Supabase Supavisor (transaction mode):** run `BENCH_MODES="simple extended" bench/poolers/bench.sh supavisor 24 10` (`pgbench -M prepared` fails on Supavisor with `prepared statement "P_0" already exists` both with and without Auditstream; it is not an Auditstream regression).
 
 ### 4. Cleanup
 - Delete the temporary Neon and Supabase projects (or drop the test schema and tables if using a shared staging branch) and revoke any temporary credentials.

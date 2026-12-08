@@ -136,3 +136,11 @@ jobs:
           APP_URL: postgres://app_user:app@127.0.0.1:6433/postgres
           ROUNDS: "5"
         run: bench/poolers/search_path.sh
+      - name: Run pgbench through a PgBouncer that tracks no prepared statements
+        env:
+          ADMIN_URL: postgres://postgres:pg@127.0.0.1:5432/postgres
+          APP_URL: postgres://app_user:app@127.0.0.1:6433/postgres
+          # The modes the Poolers (cloud) workflow runs on Supabase Supavisor, which rejects named
+          # prepared statements.
+          BENCH_MODES: simple extended
+        run: bench/poolers/bench.sh pgbouncer-unprepared 16 5
