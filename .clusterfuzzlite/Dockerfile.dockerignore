@@ -1,0 +1,6 @@
+# Replaces the root .dockerignore (which keeps only dist-bin/) when .clusterfuzzlite/Dockerfile
+# builds: the fuzz targets need the source.
+.git
+**/target
+fuzz/corpus
+fuzz/artifacts

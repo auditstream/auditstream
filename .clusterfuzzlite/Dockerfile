@@ -5,7 +5,8 @@ FROM gcr.io/oss-fuzz-base/base-builder-rust@sha256:f60111916a200cfa7ec392ffbb2ae
 ENV RUSTUP_TOOLCHAIN=nightly-2026-12-08
 RUN rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src
 
-# ClusterFuzzLite copies its checkout to $SRC/auditstream before it runs $SRC/build.sh, so the
-# image holds no copy of the source: the root .dockerignore leaves the build context empty.
+# The build context is the checkout; Dockerfile.dockerignore, next to this file, replaces the root
+# .dockerignore, which keeps only dist-bin/ for the release image.
+COPY . $SRC/auditstream
 WORKDIR $SRC/auditstream
-RUN ln -s "$SRC/auditstream/.clusterfuzzlite/build.sh" "$SRC/build.sh"
+COPY .clusterfuzzlite/build.sh $SRC/
