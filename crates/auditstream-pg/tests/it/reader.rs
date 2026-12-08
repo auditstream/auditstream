@@ -261,11 +261,11 @@ async fn deterministic_out_of_order_commits_lose_a_row_with_id_cursor_but_xid8_w
     let delivered = drain_until(&mut source, 10, 2, Duration::from_secs(5)).await;
     assert_eq!(delivered.len(), 2);
     assert_eq!(
-        delivered[0].record_id.as_deref().expect("rec 0").get(),
+        delivered[0].record_id.as_ref().expect("rec 0").get(),
         r#"{"id":1}"#
     );
     assert_eq!(
-        delivered[1].record_id.as_deref().expect("rec 1").get(),
+        delivered[1].record_id.as_ref().expect("rec 1").get(),
         r#"{"id":2}"#
     );
 
@@ -338,15 +338,15 @@ async fn open_transaction_holds_window_until_closed_then_delivers_all_later_rows
     let delivered = drain_until(&mut source, 10, 3, Duration::from_secs(5)).await;
     assert_eq!(delivered.len(), 3);
     assert_eq!(
-        delivered[0].record_id.as_deref().expect("r0").get(),
+        delivered[0].record_id.as_ref().expect("r0").get(),
         r#"{"id":101}"#
     );
     assert_eq!(
-        delivered[1].record_id.as_deref().expect("r1").get(),
+        delivered[1].record_id.as_ref().expect("r1").get(),
         r#"{"id":102}"#
     );
     assert_eq!(
-        delivered[2].record_id.as_deref().expect("r2").get(),
+        delivered[2].record_id.as_ref().expect("r2").get(),
         r#"{"id":103}"#
     );
 
@@ -491,7 +491,7 @@ async fn pagination_ack_monotonicity_precision_filters_and_lookup_work_as_select
     assert_eq!(first.actor_source, Some(ActorSource::Comment));
     assert_eq!(first.db_user, app_role);
     assert_eq!(first.schema_version, 1);
-    let after_raw = first.after.as_deref().expect("after").get();
+    let after_raw = first.after.as_ref().expect("after").get();
     assert!(
         after_raw.contains(precise_numeric),
         "numeric precision lost in Event.after: {after_raw}"
@@ -570,7 +570,7 @@ async fn pagination_ack_monotonicity_precision_filters_and_lookup_work_as_select
     assert!(
         by_record[1]
             .after
-            .as_deref()
+            .as_ref()
             .expect("after")
             .get()
             .contains(precise_numeric)
@@ -850,7 +850,7 @@ async fn cli_filters_support_exclusive_until_on_behalf_of_actor_and_record_id_mo
     assert_eq!(
         composite_exact[0]
             .record_id
-            .as_deref()
+            .as_ref()
             .expect("record_id")
             .get(),
         r#"{"seq_no":2,"tenant_id":"t1"}"#
@@ -1613,7 +1613,7 @@ async fn export_across_power_of_ten_xid8_boundary_preserves_all_events_and_tail_
 
     let record_ids: Vec<&str> = delivered
         .iter()
-        .map(|ev| ev.record_id.as_deref().expect("record_id").get())
+        .map(|ev| ev.record_id.as_ref().expect("record_id").get())
         .collect();
     assert_eq!(
         record_ids,
@@ -1737,7 +1737,7 @@ async fn reader_qualified_order_by_works_with_custom_schema_and_same_timestamp_t
     }
     let exported_ids: Vec<&str> = exported
         .iter()
-        .map(|ev| ev.record_id.as_deref().expect("record_id").get())
+        .map(|ev| ev.record_id.as_ref().expect("record_id").get())
         .collect();
     assert_eq!(
         exported_ids,
@@ -1785,7 +1785,7 @@ async fn reader_qualified_order_by_works_with_custom_schema_and_same_timestamp_t
     .expect("lookup in custom schema");
     let history_ids: Vec<&str> = history
         .iter()
-        .map(|ev| ev.record_id.as_deref().expect("record_id").get())
+        .map(|ev| ev.record_id.as_ref().expect("record_id").get())
         .collect();
     assert_eq!(
         history_ids,
@@ -1959,12 +1959,12 @@ async fn export_rls_guard_fails_closed_for_zero_filtered_and_restrictive_policie
     );
     let tenant_record_ids: Vec<&str> = tenant_events
         .iter()
-        .map(|ev| ev.record_id.as_deref().expect("record_id").get())
+        .map(|ev| ev.record_id.as_ref().expect("record_id").get())
         .collect();
     assert_eq!(tenant_record_ids, vec![r#"{"id":1}"#, r#"{"id":2}"#]);
     for ev in &tenant_events {
         let actor: serde_json::Value =
-            serde_json::from_str(ev.actor.as_deref().expect("actor").get()).expect("actor json");
+            serde_json::from_str(ev.actor.as_ref().expect("actor").get()).expect("actor json");
         assert_eq!(actor["tenant"], "tenant_a");
     }
 
@@ -2016,7 +2016,7 @@ async fn export_rls_guard_fails_closed_for_zero_filtered_and_restrictive_policie
     );
     let all_record_ids: Vec<&str> = all_events
         .iter()
-        .map(|ev| ev.record_id.as_deref().expect("record_id").get())
+        .map(|ev| ev.record_id.as_ref().expect("record_id").get())
         .collect();
     assert_eq!(
         all_record_ids,
@@ -2026,8 +2026,7 @@ async fn export_rls_guard_fails_closed_for_zero_filtered_and_restrictive_policie
         .iter()
         .map(|ev| {
             let actor: serde_json::Value =
-                serde_json::from_str(ev.actor.as_deref().expect("actor").get())
-                    .expect("actor json");
+                serde_json::from_str(ev.actor.as_ref().expect("actor").get()).expect("actor json");
             actor["tenant"].as_str().expect("tenant").to_owned()
         })
         .collect();

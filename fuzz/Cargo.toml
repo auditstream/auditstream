@@ -1,0 +1,71 @@
+# Fuzz targets for the parsers of auditstream-core (#155). Not a member of the root workspace, so
+# the MSRV check and `cargo xtask ci` do not build it. Run with cargo-fuzz (`cargo fuzz run
+# <target>`), or through ClusterFuzzLite (.clusterfuzzlite/, .github/workflows/cflite.yml).
+[package]
+name = "auditstream-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+auditstream-core = { path = "../crates/auditstream-core" }
+libfuzzer-sys = "0.4"
+serde_json = { version = "1", features = ["raw_value", "arbitrary_precision"] }
+time = "0.3"
+uuid = "1"
+
+# Keeps this crate out of the root workspace.
+[workspace]
+
+[[bin]]
+name = "transport_decode"
+path = "fuzz_targets/transport_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resolve_precedence"
+path = "fuzz_targets/resolve_precedence.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff"
+path = "fuzz_targets/diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redact"
+path = "fuzz_targets/redact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "actor"
+path = "fuzz_targets/actor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sanitize_terminal"
+path = "fuzz_targets/sanitize_terminal.rs"
+test = false
+doc = false
+bench = false

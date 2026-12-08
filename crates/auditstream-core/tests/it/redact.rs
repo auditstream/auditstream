@@ -2,14 +2,13 @@ use auditstream_core::redact::{
     CompiledRedaction, MASK_PLACEHOLDER, RedactError, Redaction, RedactionMode, RedactionRule,
     apply,
 };
-use auditstream_core::{ActorSource, CURRENT_SCHEMA_VERSION, Event, Op, Source};
+use auditstream_core::{ActorSource, CURRENT_SCHEMA_VERSION, Event, Op, RawJson, Source};
 use proptest::prelude::*;
-use serde_json::value::RawValue;
 use time::{Date, Month, PrimitiveDateTime, Time};
 use uuid::Uuid;
 
-fn raw(s: &str) -> Box<RawValue> {
-    RawValue::from_string(s.to_owned()).expect("valid raw json")
+fn raw(s: &str) -> RawJson {
+    RawJson::from_string(s.to_owned()).expect("valid raw json")
 }
 
 fn sample_db_event() -> Event {
@@ -73,7 +72,7 @@ fn mask_and_remove_update_before_after_and_changed_while_preserving_record_id_ke
 
     // record_id is NEVER modified even when it shares a key name (`ssn`).
     assert_eq!(
-        event.record_id.as_deref().expect("record_id").get(),
+        event.record_id.as_ref().expect("record_id").get(),
         r#"{"id":42,"ssn":"keep-pk"}"#
     );
 
@@ -81,11 +80,8 @@ fn mask_and_remove_update_before_after_and_changed_while_preserving_record_id_ke
     let expected_json = format!(
         r#"{{"z_total":123456789012345678901234567890.1234567890,"ssn":"{MASK_PLACEHOLDER}","a_price":1.10}}"#
     );
-    assert_eq!(
-        event.before.as_deref().expect("before").get(),
-        expected_json
-    );
-    assert_eq!(event.after.as_deref().expect("after").get(), expected_json);
+    assert_eq!(event.before.as_ref().expect("before").get(), expected_json);
+    assert_eq!(event.after.as_ref().expect("after").get(), expected_json);
 
     // Masked key stays in `changed`; removed key is dropped from `changed`.
     assert_eq!(
@@ -107,7 +103,7 @@ fn remove_overrides_mask_across_global_table_and_schema_qualified_rules() {
     compiled.apply(&mut event).expect("apply compiled");
 
     assert_eq!(
-        event.after.as_deref().expect("after").get(),
+        event.after.as_ref().expect("after").get(),
         r#"{"z_total":123456789012345678901234567890.1234567890,"token":"[redacted]","a_price":1.10}"#
     );
     assert_eq!(
@@ -140,11 +136,11 @@ fn applies_to_app_events_by_action_or_wildcard_and_leaves_other_tables_untouched
     app_rules.apply(&mut app_event).expect("apply");
 
     assert_eq!(
-        app_event.after.as_deref().expect("after").get(),
+        app_event.after.as_ref().expect("after").get(),
         r#"{"recipient":"[redacted]","amount":9.50}"#
     );
     assert_eq!(
-        app_event.record_id.as_deref().expect("record_id").get(),
+        app_event.record_id.as_ref().expect("record_id").get(),
         r#"{"id":42,"ssn":"keep-pk"}"#
     );
 
@@ -158,7 +154,7 @@ fn applies_to_app_events_by_action_or_wildcard_and_leaves_other_tables_untouched
         .expect("compile");
     app_wildcard.apply(&mut app_event).expect("apply");
     assert_eq!(
-        app_event.after.as_deref().expect("after").get(),
+        app_event.after.as_ref().expect("after").get(),
         r#"{"recipient":"[redacted]","amount":"[redacted]"}"#
     );
 
@@ -256,9 +252,9 @@ fn redacts_unicode_escaped_json_keys_and_handles_empty_objects() {
     .expect("compile");
 
     compiled.apply(&mut event).expect("apply");
-    assert_eq!(event.before.as_deref().expect("before").get(), "{}");
+    assert_eq!(event.before.as_ref().expect("before").get(), "{}");
     assert_eq!(
-        event.after.as_deref().expect("after").get(),
+        event.after.as_ref().expect("after").get(),
         r#"{"\u0073sn":"[redacted]","keep":1.10}"#
     );
 }
@@ -476,4 +472,30 @@ proptest! {
         let serialized = serde_json::to_string(&event).expect("serialize redacted event");
         prop_assert!(!serialized.contains(&secret));
     }
+}
+
+/// A stored row may use the keys `serde_json` reserves for itself (GHSA-57h7-mmc4-6h35).
+#[test]
+fn redacts_rows_holding_keys_that_serde_json_reserves() {
+    let reserved = r#"{"$serde_json::private::RawValue":"[1]"}"#;
+    let mut event = sample_db_event();
+    event.before = Some(raw(&format!(r#"{{"ssn":"111-11-1111","doc":{reserved}}}"#)));
+    event.after = Some(raw(&format!(r#"{{"doc":{reserved},"ssn":"222-22-2222"}}"#)));
+    let redaction = Redaction::new(vec![RedactionRule {
+        table: Some("public.invoice".to_owned()),
+        action: None,
+        columns: vec!["ssn".to_owned()],
+        mode: RedactionMode::Mask,
+    }]);
+
+    apply(&mut event, &redaction).expect("redact");
+
+    assert_eq!(
+        event.before.as_ref().map(RawJson::get),
+        Some(format!(r#"{{"ssn":"{MASK_PLACEHOLDER}","doc":{reserved}}}"#).as_str())
+    );
+    assert_eq!(
+        event.after.as_ref().map(RawJson::get),
+        Some(format!(r#"{{"doc":{reserved},"ssn":"{MASK_PLACEHOLDER}"}}"#).as_str())
+    );
 }

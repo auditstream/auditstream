@@ -4,6 +4,7 @@ pub(crate) mod common;
 pub(crate) mod export;
 pub(crate) mod history;
 pub(crate) mod init;
+pub(crate) mod sanitize;
 pub(crate) mod status;
 pub(crate) mod verify;
 

@@ -11,14 +11,13 @@ use std::io::{self, IsTerminal as _};
 
 use anyhow::anyhow;
 use auditstream_core::{
-    Actor, ActorSource, ActorType, CompiledRedaction, Event, Op, Redaction, diff,
+    Actor, ActorSource, ActorType, CompiledRedaction, Event, Op, RawJson, Redaction, diff, json,
 };
 use auditstream_pg::PgPool;
 use auditstream_pg::reader::{self, HistoryQuery, MAX_LOOKUP_LIMIT, RecordIdFilter};
 use auditstream_pg::verify;
 use clap::{Args as ClapArgs, ValueEnum};
 use serde_json::Value;
-use serde_json::value::RawValue;
 use time::format_description::well_known::Rfc3339;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
@@ -263,7 +262,9 @@ fn write_lines<W: io::Write>(out: &mut W, lines: &[String]) -> anyhow::Result<()
 
 fn write_json_lines<W: io::Write>(out: &mut W, events: &[Event]) -> anyhow::Result<()> {
     for event in events {
-        let mut line = serde_json::to_vec(event)
+        let mut line = Vec::new();
+        event
+            .write_json(&mut line)
             .map_err(|err| anyhow!("failed to serialize event JSON: {err}"))
             .exit_code(Exit::Internal)?;
         auditstream_export::escape_line_separators(&mut line);
@@ -389,7 +390,7 @@ fn resolve_redaction_plan(
 
 fn populate_diff_changed_if_absent(event: &mut Event) {
     if event.changed.is_none() && event.before.is_some() && event.after.is_some() {
-        event.changed = diff::changed(event.before.as_deref(), event.after.as_deref());
+        event.changed = diff::changed(event.before.as_ref(), event.after.as_ref());
     }
 }
 
@@ -560,7 +561,7 @@ fn event_to_table_row(event: &Event) -> [String; 7] {
     let op = format_op(&event.op);
     let table = format_event_table(event);
     let record_id = format_event_record_id(event);
-    let actor = format_actor(event.actor.as_deref());
+    let actor = format_actor(event.actor.as_ref());
     let actor_source = actor_source_str(event.actor_source).to_owned();
     let changed = match event.changed.as_deref() {
         Some(cols) if !cols.is_empty() => cols
@@ -605,11 +606,11 @@ fn format_event_table(event: &Event) -> String {
 }
 
 fn format_event_record_id(event: &Event) -> String {
-    event.record_id.as_deref().map_or_else(
+    event.record_id.as_ref().map_or_else(
         || "-".to_owned(),
-        |raw| match serde_json::from_str::<Value>(raw.get()) {
-            Ok(val) => format_diff_value(&val),
-            Err(_) => sanitize_terminal(raw.get()),
+        |raw| match json::to_value(raw.get()) {
+            Some(val) => format_diff_value(&val),
+            None => sanitize_terminal(raw.get()),
         },
     )
 }
@@ -667,7 +668,7 @@ fn format_diff_header(event: &Event, use_color: bool) -> String {
     let op = paint(&safe_op, op_sgr, use_color);
     let table = format_event_table(event);
     let record_id = format_event_record_id(event);
-    let actor = format_actor(event.actor.as_deref());
+    let actor = format_actor(event.actor.as_ref());
     let actor_display = match event.actor_source {
         Some(source) => format!("{actor} ({})", actor_source_str(Some(source))),
         None => actor,
@@ -679,19 +680,20 @@ fn format_diff_header(event: &Event, use_color: bool) -> String {
 fn format_diff_body(event: &Event, use_color: bool) -> Vec<String> {
     let before = event
         .before
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        .as_ref()
+        .and_then(|raw| json::to_value(raw.get()));
     let after = event
         .after
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        .as_ref()
+        .and_then(|raw| json::to_value(raw.get()));
 
     match (before, after) {
         (Some(Value::Object(before_map)), Some(Value::Object(after_map))) => {
             let keys: Vec<String> = match event.changed.as_deref() {
                 Some(cols) => cols.to_vec(),
-                None => diff::changed(event.before.as_deref(), event.after.as_deref())
-                    .unwrap_or_default(),
+                None => {
+                    diff::changed(event.before.as_ref(), event.after.as_ref()).unwrap_or_default()
+                }
             };
             if keys.is_empty() {
                 return vec!["  (no column changes)\n".to_owned()];
@@ -814,7 +816,7 @@ fn format_utc_rfc3339(dt: OffsetDateTime) -> String {
     out
 }
 
-fn format_actor(raw: Option<&RawValue>) -> String {
+fn format_actor(raw: Option<&RawJson>) -> String {
     let Some(raw) = raw else {
         return "-".to_owned();
     };
@@ -835,7 +837,7 @@ fn format_actor(raw: Option<&RawValue>) -> String {
         };
     }
 
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw.get())
+    if let Some(Value::Object(map)) = json::to_value(raw.get())
         && let (Some(actor_type), Some(actor_id)) = (
             map.get("type").and_then(Value::as_str),
             map.get("id").and_then(Value::as_str),
@@ -861,9 +863,9 @@ fn format_actor(raw: Option<&RawValue>) -> String {
         return base;
     }
 
-    match serde_json::from_str::<Value>(raw.get()) {
-        Ok(val) => format_diff_value(&val),
-        Err(_) => sanitize_terminal(raw.get()),
+    match json::to_value(raw.get()) {
+        Some(val) => format_diff_value(&val),
+        None => sanitize_terminal(raw.get()),
     }
 }
 
@@ -891,9 +893,10 @@ fn actor_source_str(source: Option<ActorSource>) -> &'static str {
 mod tests {
     use std::ffi::OsStr;
 
-    use auditstream_core::{CompiledRedaction, Event, Redaction, RedactionMode, RedactionRule};
+    use auditstream_core::{
+        CompiledRedaction, Event, RawJson, Redaction, RedactionMode, RedactionRule,
+    };
     use auditstream_pg::reader::RecordIdFilter;
-    use serde_json::value::RawValue;
 
     use super::{
         Args, DEFAULT_LIMIT, OutputFormat, RedactionArgs, RedactionPlan, build_query,
@@ -1085,10 +1088,10 @@ mod tests {
     fn format_actor_handles_direct_on_behalf_of_and_absent() {
         assert_eq!(format_actor(None), "-");
 
-        let direct = RawValue::from_string(r#"{"type":"user","id":"usr_42"}"#.to_owned()).unwrap();
+        let direct = RawJson::from_string(r#"{"type":"user","id":"usr_42"}"#.to_owned()).unwrap();
         assert_eq!(format_actor(Some(&direct)), "user:usr_42");
 
-        let delegated = RawValue::from_string(
+        let delegated = RawJson::from_string(
             r#"{"type":"ai_agent","id":"bot_7","onBehalfOf":{"type":"user","id":"usr_42"}}"#
                 .to_owned(),
         )
@@ -1230,6 +1233,83 @@ mod tests {
         let colored = render_diff_lines(&[update], true).join("");
         assert!(colored.contains("\x1b[33mUPDATE\x1b[0m"));
         assert!(colored.contains("\x1b[31m\"draft\"\x1b[0m -> \x1b[32m\"sent\"\x1b[0m"));
+    }
+
+    fn update_event(before: &str, after: &str) -> Event {
+        let mut event = event_from_json(
+            r#"{
+                "event_id": "00000000-0000-4000-8000-000000000009",
+                "occurred_at": "2026-06-15T00:00:00.000000Z",
+                "source": "db",
+                "schema_name": "public",
+                "table_name": "doc",
+                "op": "UPDATE",
+                "record_id": {"id": 1},
+                "before": null,
+                "after": null,
+                "changed": null,
+                "actor": null,
+                "context": null,
+                "actor_source": null,
+                "db_user": "postgres",
+                "schema_version": 1
+            }"#,
+        );
+        event.before = Some(RawJson::from_string(before.to_owned()).unwrap());
+        event.after = Some(RawJson::from_string(after.to_owned()).unwrap());
+        event
+    }
+
+    /// The RUSTSEC-2026-0650 shape: each layer hides 120 nested arrays inside a string under the
+    /// key `$serde_json::private::RawValue`.
+    fn reserved_key_payload(layers: usize) -> String {
+        let mut nested = "1".to_owned();
+        for _ in 0..layers {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        nested
+    }
+
+    /// GHSA-57h7-mmc4-6h35: `--diff` gave the keys `serde_json` reserves a meaning of their own.
+    #[test]
+    fn diff_shows_keys_that_serde_json_reserves_as_ordinary_keys() {
+        let event = update_event(
+            r#"{"id":1,"doc":{"$serde_json::private::Number":"1"}}"#,
+            r#"{"id":1,"doc":1}"#,
+        );
+        let out = render_diff_lines(&[event], false).join("");
+        assert!(
+            out.contains("~ doc: {\"$serde_json::private::Number\":\"1\"} -> 1\n"),
+            "{out}"
+        );
+
+        let event = update_event(
+            r#"{"id":1,"doc":[1]}"#,
+            r#"{"id":1,"doc":{"$serde_json::private::RawValue":"[1]"}}"#,
+        );
+        let out = render_diff_lines(&[event], false).join("");
+        assert!(
+            out.contains("~ doc: [1] -> {\"$serde_json::private::RawValue\":\"[1]\"}\n"),
+            "{out}"
+        );
+    }
+
+    /// GHSA-57h7-mmc4-6h35: on 0.2.0 to 0.2.8, `--diff` overflowed its stack on this payload.
+    #[test]
+    fn diff_renders_a_crafted_payload_without_unpacking_it() {
+        let event = update_event(
+            &format!(r#"{{"id":1,"body":{}}}"#, reserved_key_payload(200)),
+            &format!(r#"{{"id":1,"body":{}}}"#, reserved_key_payload(201)),
+        );
+        let out = render_diff_lines(&[event], false).join("");
+        assert!(
+            out.contains("  ~ body: {\"$serde_json::private::RawValue\":\""),
+            "{}",
+            &out[..out.len().min(400)]
+        );
     }
 
     #[test]

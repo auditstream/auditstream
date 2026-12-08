@@ -8,7 +8,8 @@
 #
 # Required env: ADMIN_URL (direct admin PostgreSQL URL), APP_URL (app_user URL through pooler).
 # Optional env: APP_PW (defaults to password parsed from APP_URL, or "app"),
-#               POOLER_LABEL (default "pgbouncer"), BENCH_CLIENTS (default 16), BENCH_SECONDS (default 5).
+#               POOLER_LABEL (default "pgbouncer"), BENCH_CLIENTS (default 16), BENCH_SECONDS (default 5),
+#               BENCH_MODES (pgbench modes, default "simple extended prepared").
 set -euo pipefail
 
 DIR=$(cd "$(dirname "$0")" && pwd)
@@ -26,8 +27,32 @@ POOLER_LABEL=${POOLER_LABEL:-pgbouncer}
 BENCH_CLIENTS=${BENCH_CLIENTS:-16}
 BENCH_SECONDS=${BENCH_SECONDS:-5}
 
+# Logs in through APP_URL once; prints the error of a failed login on stderr.
+app_login() { psql "$APP_URL" -Atqc 'SELECT 1' >/dev/null; }
+
 echo "==> Step 1: Apply fixtures (roles, tables, seed rows, grants)"
-psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -v app_pw="$APP_PW" -f "$DIR/fixtures.sql"
+# The password of app_user is set only when APP_URL does not log in yet (see fixtures.sql).
+KEEP_APP_PW=off
+if app_login 2>/dev/null; then
+  KEEP_APP_PW=on
+  echo "app_user: APP_URL logs in, password kept"
+fi
+psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -v app_pw="$APP_PW" -v keep_app_pw="$KEEP_APP_PW" -f "$DIR/fixtures.sql"
+if [ "$KEEP_APP_PW" = off ]; then
+  # A pooler that cached the previous secret of app_user may take a while to load the new one.
+  for attempt in $(seq 1 24); do
+    if login_err=$(app_login 2>&1); then
+      echo "app_user: password set, APP_URL logs in (attempt $attempt)"
+      break
+    fi
+    if [ "$attempt" -eq 24 ]; then
+      echo "FAIL: APP_URL does not log in two minutes after the password of app_user was set:" >&2
+      echo "$login_err" >&2
+      exit 1
+    fi
+    sleep 5
+  done
+fi
 
 echo "==> Step 2: Generate and install engine capture SQL (D2 + D3)"
 (

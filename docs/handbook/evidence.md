@@ -4,7 +4,7 @@ Every load-bearing claim in [the handbook](README.md) was re-checked on 2026-11-
 
 ## Benchmarks of the release
 
-The benchmarks of each release are in [`bench/results`](../../bench/results), with the commands and the raw output. The latest are those of [0.2.5](../../bench/results/0.2.5/README.md), from which [Cost](capture-design.md#cost) and [auditstream.dev/docs/evidence](https://auditstream.dev/docs/evidence) take their figures. The figures published for 0.1.0 (2026-11-24) came from one run whose output was not kept, and are not used any more.
+The benchmarks of each release are in [`bench/results`](../../bench/results), with the commands and the raw output. The latest are those of [0.2.5](../../bench/results/0.2.5/README.md), from which [Cost](capture-design.md#cost) and [auditstream.dev/docs/benchmarks](https://auditstream.dev/docs/benchmarks/) take their figures. The figures published for 0.1.0 (2026-11-24) came from one run whose output was not kept, and are not used any more. The runs through the Neon pooler and Supabase Supavisor are in [0.2.9](../../bench/results/0.2.9/poolers/README.md), made by the `Poolers (cloud)` workflow after the release.
 
 ## Experiments
 

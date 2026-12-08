@@ -5,12 +5,11 @@ use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 
 use auditstream_core::{
-    ActorSource, Batch, CURRENT_SCHEMA_VERSION, Cursor, Event, Op, Sink, SinkError, Source,
+    ActorSource, Batch, CURRENT_SCHEMA_VERSION, Cursor, Event, Op, RawJson, Sink, SinkError, Source,
 };
 use auditstream_export::{AnySink, JsonLinesSink, SinkConfig};
 use proptest::prelude::*;
 use serde_json::Value;
-use serde_json::value::RawValue;
 use tempfile::tempdir;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 use tokio::io::AsyncWrite;
@@ -27,8 +26,8 @@ fn load_event_schema() -> jsonschema::Validator {
     jsonschema::validator_for(&schema).expect("compile event.schema.json")
 }
 
-fn raw_json(s: &str) -> Box<RawValue> {
-    RawValue::from_string(s.to_owned()).expect("valid raw json")
+fn raw_json(s: &str) -> RawJson {
+    RawJson::from_string(s.to_owned()).expect("valid raw json")
 }
 
 fn sample_time(sec: u8) -> OffsetDateTime {
@@ -185,6 +184,33 @@ async fn preserves_40_digit_numeric_trailing_zero_decimal_and_u64_overflow_byte_
     assert!(output.contains(above_u64_max));
 }
 
+/// A stored row may use the keys `serde_json` reserves for itself (GHSA-57h7-mmc4-6h35).
+#[tokio::test]
+async fn writes_rows_holding_keys_that_serde_json_reserves() {
+    let after_raw = r#"{"$serde_json::private::RawValue":"[1]"}"#;
+    let actor_raw = r#"{"type":"user","id":"usr_1","x":{"$serde_json::private::Number":"1"}}"#;
+    let mut event = sample_events_all_five_kinds().remove(0);
+    event.after = Some(raw_json(after_raw));
+    event.actor = Some(raw_json(actor_raw));
+
+    let mut sink = JsonLinesSink::new(Vec::<u8>::new());
+    sink.write(&Batch::new(vec![event], Some(Cursor::new(1, 1))))
+        .await
+        .expect("write");
+    sink.flush().await.expect("flush");
+
+    let output = String::from_utf8(sink.into_inner()).expect("utf8");
+    assert_eq!(output.lines().count(), 1);
+    assert!(
+        output.contains(&format!(r#""after":{after_raw},"#)),
+        "{output}"
+    );
+    assert!(
+        output.contains(&format!(r#""actor":{actor_raw},"#)),
+        "{output}"
+    );
+}
+
 #[tokio::test]
 async fn compacts_pretty_printed_raw_values_into_single_line_preserving_numbers_keys_and_strings() {
     let validator = load_event_schema();
@@ -262,15 +288,15 @@ async fn compacts_pretty_printed_raw_values_into_single_line_preserving_numbers_
     // Line 1: pretty-printed non-object app payload compacted without mutating string spaces/numbers.
     assert!(lines[1].contains(r#""after":[1.10,"a \"b\" c",{"k":"v  w"}]"#));
 
-    // Every RawValue field round-trips to the exact same JSON Value as the pretty-printed input.
+    // Every raw JSON field round-trips to the exact same JSON Value as the pretty-printed input.
     for (line, expected) in lines.iter().zip(events.iter()) {
         let parsed: Event = serde_json::from_str(line).expect("parse Event from compacted line");
         for (got_field, exp_field) in [
-            (parsed.record_id.as_deref(), expected.record_id.as_deref()),
-            (parsed.before.as_deref(), expected.before.as_deref()),
-            (parsed.after.as_deref(), expected.after.as_deref()),
-            (parsed.actor.as_deref(), expected.actor.as_deref()),
-            (parsed.context.as_deref(), expected.context.as_deref()),
+            (parsed.record_id.as_ref(), expected.record_id.as_ref()),
+            (parsed.before.as_ref(), expected.before.as_ref()),
+            (parsed.after.as_ref(), expected.after.as_ref()),
+            (parsed.actor.as_ref(), expected.actor.as_ref()),
+            (parsed.context.as_ref(), expected.context.as_ref()),
         ] {
             let got_val: Option<Value> =
                 got_field.map(|raw| serde_json::from_str(raw.get()).expect("valid got json"));
@@ -538,11 +564,11 @@ proptest! {
         for (line, expected) in lines.iter().zip(events.iter()) {
             let parsed: Event = serde_json::from_str(line).expect("each line is valid Event JSON");
             for (got_f, exp_f) in [
-                (parsed.record_id.as_deref(), expected.record_id.as_deref()),
-                (parsed.before.as_deref(), expected.before.as_deref()),
-                (parsed.after.as_deref(), expected.after.as_deref()),
-                (parsed.actor.as_deref(), expected.actor.as_deref()),
-                (parsed.context.as_deref(), expected.context.as_deref()),
+                (parsed.record_id.as_ref(), expected.record_id.as_ref()),
+                (parsed.before.as_ref(), expected.before.as_ref()),
+                (parsed.after.as_ref(), expected.after.as_ref()),
+                (parsed.actor.as_ref(), expected.actor.as_ref()),
+                (parsed.context.as_ref(), expected.context.as_ref()),
             ] {
                 let got_val: Option<Value> =
                     got_f.map(|raw| serde_json::from_str(raw.get()).expect("got json"));

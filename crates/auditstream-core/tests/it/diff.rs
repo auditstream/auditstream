@@ -1,9 +1,9 @@
+use auditstream_core::RawJson;
 use auditstream_core::diff::{changed, jsonb_key_cmp};
 use proptest::prelude::*;
-use serde_json::value::RawValue;
 
-fn raw(s: &str) -> Box<RawValue> {
-    RawValue::from_string(s.to_owned()).expect("valid json")
+fn raw(s: &str) -> RawJson {
+    RawJson::from_string(s.to_owned()).expect("valid json")
 }
 
 #[test]
@@ -98,6 +98,66 @@ fn jsonb_key_cmp_uses_utf8_byte_length_then_lexicographic() {
     // byte lengths: "b" (1), "aa" (2), "id" (2), "é" (2, 0xC3 0xA9), "total" (5), "status" (6)
     keys.sort_by(|a, b| jsonb_key_cmp(a, b));
     assert_eq!(keys, vec!["b", "aa", "id", "é", "total", "status"]);
+}
+
+/// The RUSTSEC-2026-0650 shape: each layer hides 120 nested arrays inside a string under the key
+/// `$serde_json::private::RawValue`, which `serde_json`'s `Value` parser used to unpack recursively.
+fn reserved_key_payload(layers: usize) -> String {
+    let mut nested = "1".to_owned();
+    for _ in 0..layers {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    nested
+}
+
+#[test]
+fn keys_that_serde_json_reserves_are_ordinary_keys() {
+    let number = r#"{"$serde_json::private::Number":"1"}"#;
+    let nested = r#"{"$serde_json::private::RawValue":"[1]"}"#;
+    let before = raw(&format!(r#"{{"a":1,"b":{number},"c":[1],"d":{nested}}}"#));
+    let after = raw(&format!(
+        r#"{{"a":{number},"b":1,"c":{nested},"d":{nested}}}"#
+    ));
+    assert_eq!(
+        changed(Some(&before), Some(&after)),
+        Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()])
+    );
+    let top = raw(number);
+    assert_eq!(changed(Some(&top), Some(&top)), Some(Vec::new()));
+}
+
+#[test]
+fn crafted_nesting_inside_strings_is_compared_as_text() {
+    let before = raw(&format!(
+        r#"{{"id":1,"body":{}}}"#,
+        reserved_key_payload(300)
+    ));
+    let after = raw(&format!(
+        r#"{{"id":1,"body":{}}}"#,
+        reserved_key_payload(301)
+    ));
+    assert_eq!(
+        changed(Some(&before), Some(&after)),
+        Some(vec!["body".to_owned()])
+    );
+}
+
+#[test]
+fn images_nested_past_the_value_depth_limit_have_no_column_list() {
+    let deep = |depth: usize| {
+        raw(&format!(
+            r#"{{"a":{}{}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        ))
+    };
+    let shallow = deep(120);
+    assert_eq!(changed(Some(&shallow), Some(&shallow)), Some(Vec::new()));
+    let too_deep = deep(200_000);
+    assert_eq!(changed(Some(&too_deep), Some(&shallow)), None);
 }
 
 proptest! {

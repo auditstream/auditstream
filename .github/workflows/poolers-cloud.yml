@@ -1,0 +1,119 @@
+name: Poolers (cloud)
+
+# Runs the bench/poolers suite against a Neon project and a Supabase project, through their
+# transaction poolers, with the capture SQL of the commit it runs on (#222). It runs only when a
+# maintainer starts it, from main right after a release: the projects are real, and their
+# connection strings are secrets of the `cloud-poolers` environment (bench/poolers/README.md).
+# The outputs are uploaded as an artifact; copy them to bench/results/<release>/poolers.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # `bash -eo pipefail`, so that a failing script is not hidden by `tee`.
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  neon:
+    name: neon
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: cloud-poolers
+    env:
+      ADMIN_URL: ${{ secrets.NEON_ADMIN_URL }}
+      APP_URL: ${{ secrets.NEON_APP_URL }}
+      POOLER_LABEL: neon
+      # The Neon pooler is PgBouncer, which tracks named prepared statements.
+      BENCH_MODES: simple extended prepared
+      MANY_CLIENTS: "160"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The tags, so that the outputs name the release they ran on.
+          fetch-depth: 0
+      - name: Check and mask the connection strings
+        run: .github/scripts/mask-pooler-urls.sh
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Install PostgreSQL client tools (psql and pgbench)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+          psql --version
+          pgbench --version
+      - name: Run the SQL suite, the pgbench matrix and the leak test with 16 clients
+        run: |
+          mkdir -p out
+          bench/poolers/describe-run.sh | tee "out/$POOLER_LABEL.txt"
+          BENCH_CLIENTS=16 BENCH_SECONDS=10 bench/poolers/run.sh 2>&1 | tee -a "out/$POOLER_LABEL.txt"
+      - name: Run the pgbench matrix and the leak test with ${{ env.MANY_CLIENTS }} clients
+        run: |
+          bench/poolers/describe-run.sh | tee "out/$POOLER_LABEL-$MANY_CLIENTS-clients.txt"
+          bench/poolers/bench.sh "$POOLER_LABEL" "$MANY_CLIENTS" 10 2>&1 | tee -a "out/$POOLER_LABEL-$MANY_CLIENTS-clients.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: poolers-neon
+          path: out/
+          retention-days: 30
+
+  supavisor:
+    name: supavisor
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: cloud-poolers
+    env:
+      ADMIN_URL: ${{ secrets.SUPABASE_ADMIN_URL }}
+      APP_URL: ${{ secrets.SUPABASE_APP_URL }}
+      POOLER_LABEL: supavisor
+      # Supavisor in transaction mode rejects named prepared statements, with or without
+      # Auditstream (`prepared statement "P_0" already exists`).
+      BENCH_MODES: simple extended
+      MANY_CLIENTS: "150"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The tags, so that the outputs name the release they ran on.
+          fetch-depth: 0
+      - name: Check and mask the connection strings
+        run: .github/scripts/mask-pooler-urls.sh
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Install PostgreSQL client tools (psql and pgbench)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+          psql --version
+          pgbench --version
+      - name: Run the SQL suite, the pgbench matrix and the leak test with 16 clients
+        run: |
+          mkdir -p out
+          bench/poolers/describe-run.sh | tee "out/$POOLER_LABEL.txt"
+          BENCH_CLIENTS=16 BENCH_SECONDS=10 bench/poolers/run.sh 2>&1 | tee -a "out/$POOLER_LABEL.txt"
+      - name: Run the pgbench matrix and the leak test with ${{ env.MANY_CLIENTS }} clients
+        run: |
+          bench/poolers/describe-run.sh | tee "out/$POOLER_LABEL-$MANY_CLIENTS-clients.txt"
+          bench/poolers/bench.sh "$POOLER_LABEL" "$MANY_CLIENTS" 10 2>&1 | tee -a "out/$POOLER_LABEL-$MANY_CLIENTS-clients.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: poolers-supavisor
+          path: out/
+          retention-days: 30

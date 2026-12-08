@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
+use auditstream_core::json::to_value;
 use auditstream_core::transport::{DecodedActor, comment, resolve_precedence};
 use auditstream_pg::ddl::{self, DEFAULT_SCHEMA, DdlOptions, quote_ident};
 use auditstream_pg::triggers::{self, TableTriggerSpec, TriggerOptions};
@@ -787,12 +788,13 @@ fn parse_resolved_row(row: &sqlx::postgres::PgRow) -> ResolvedTuple {
     let sql_actor: Option<String> = row.get("actor");
     let sql_context: Option<String> = row.get("context");
     let sql_source: Option<String> = row.get("actor_source");
+    // `to_value` keeps serde_json's reserved keys as the ordinary keys jsonb stored.
     let actor_val = sql_actor
         .as_deref()
-        .map(|s| serde_json::from_str::<Value>(s).expect("valid actor json"));
+        .map(|s| to_value(s).expect("valid actor json"));
     let context_val = sql_context
         .as_deref()
-        .map(|s| serde_json::from_str::<Value>(s).expect("valid context json"));
+        .map(|s| to_value(s).expect("valid context json"));
     (actor_val, context_val, sql_source)
 }
 
@@ -1090,11 +1092,9 @@ async fn assert_precedence_conformance(conn: &mut PgConnection) {
     }
 }
 
-#[tokio::test]
-async fn every_transport_conformance_comment_and_precedence_case_resolves_in_sql_matching_c3() {
-    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
-
-    let db = TestDb::new().await.expect("create TestDb");
+/// Connects to `db` with the DDL, the `public.invoice` capture trigger and the
+/// `resolve_actor()` observer that [`assert_dml_actor_parity`] reads.
+async fn connect_with_invoice_capture(db: &TestDb) -> PgConnection {
     let mut conn = PgConnection::connect(db.url()).await.expect("connect");
 
     let ddl_stmts = ddl::generate(&DdlOptions::default());
@@ -1122,10 +1122,161 @@ async fn every_transport_conformance_comment_and_precedence_case_resolves_in_sql
     // Observe `auditstream.resolve_actor()` directly alongside inlined `auditstream.capture()`
     // on the exact same unmodified SQL statements and transaction GUCs.
     install_resolve_actor_observer(&mut conn, "public.invoice").await;
+    conn
+}
+
+#[tokio::test]
+async fn every_transport_conformance_comment_and_precedence_case_resolves_in_sql_matching_c3() {
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+
+    let db = TestDb::new().await.expect("create TestDb");
+    let mut conn = connect_with_invoice_capture(&db).await;
 
     assert_decode_conformance(&mut conn).await;
     assert_precedence_conformance(&mut conn).await;
     assert_encode_conformance(&mut conn).await;
+
+    conn.close().await.expect("close conn");
+}
+
+/// One statement of [`serde_json_reserved_keys_resolve_in_sql_as_in_resolve_precedence`].
+struct ReservedKeyRun {
+    label: String,
+    gucs: Vec<(&'static str, &'static str)>,
+    sql: String,
+    want: ResolvedTuple,
+}
+
+/// Payloads that use `serde_json`'s reserved keys, on the three sources, with what the trigger
+/// records for them.
+fn reserved_key_runs(dml: &str) -> Vec<ReservedKeyRun> {
+    let user = serde_json::json!({"type": "user", "id": "usr_1"});
+    let invalid: ResolvedTuple = (None, None, Some("invalid".to_owned()));
+    let valid = |source: &str, context: Option<Value>| -> ResolvedTuple {
+        (Some(user.clone()), context, Some(source.to_owned()))
+    };
+    let number_context =
+        |text: &str| Some(serde_json::json!({"extra": {"$serde_json::private::Number": text}}));
+
+    // (actor payload, expected context when valid; `None` when the actor is invalid)
+    let actors: [(&'static str, Option<Option<Value>>); 8] = [
+        (r#"{"type":"user","id":"usr_1"}"#, Some(None)),
+        (
+            r#"{"type":"user","id":{"$serde_json::private::RawValue":"\"usr_1\""}}"#,
+            None,
+        ),
+        (
+            r#"{"type":"user","id":"usr_1","tenant":{"$serde_json::private::RawValue":"\"acme\""}}"#,
+            None,
+        ),
+        (
+            r#"{"$serde_json::private::RawValue":"{\"type\":\"user\",\"id\":\"usr_1\"}"}"#,
+            None,
+        ),
+        (
+            r#"{"type":"user","id":"usr_1","onBehalfOf":{"$serde_json::private::RawValue":"{\"type\":\"user\",\"id\":\"usr_2\"}"}}"#,
+            None,
+        ),
+        (
+            r#"{"type":"user","id":"usr_1","context":{"requestId":{"$serde_json::private::RawValue":"\"r1\""}}}"#,
+            None,
+        ),
+        (
+            r#"{"type":"user","id":"usr_1","context":{"extra":{"$serde_json::private::Number":"1"}}}"#,
+            Some(number_context("1")),
+        ),
+        (
+            r#"{"type":"user","id":"usr_1","context":{"extra":{"$serde_json::private::Number":"x"}}}"#,
+            Some(number_context("x")),
+        ),
+    ];
+
+    let mut runs = Vec::new();
+    for (payload, expected) in actors {
+        let tagged = format!(
+            "{dml} /*auditstream='{}'*/",
+            encode_base64url(payload.as_bytes())
+        );
+        for (source, gucs, sql) in [
+            (
+                "set_config",
+                vec![("auditstream.actor", payload)],
+                dml.to_owned(),
+            ),
+            ("comment", Vec::new(), tagged),
+        ] {
+            let want = expected
+                .clone()
+                .map_or_else(|| invalid.clone(), |ctx| valid(source, ctx));
+            runs.push(ReservedKeyRun {
+                label: format!("{source} {payload}"),
+                gucs,
+                sql,
+                want,
+            });
+        }
+    }
+    for (claims, want) in [
+        (
+            r#"{"sub":{"$serde_json::private::RawValue":"\"usr_1\""}}"#,
+            invalid.clone(),
+        ),
+        (
+            r#"{"$serde_json::private::RawValue":"{\"sub\":\"usr_1\"}"}"#,
+            (None, None, None),
+        ),
+        (
+            r#"{"sub":"usr_1","x":{"$serde_json::private::Number":"x"}}"#,
+            valid("jwt", None),
+        ),
+    ] {
+        runs.push(ReservedKeyRun {
+            label: format!("jwt {claims}"),
+            gucs: vec![("request.jwt.claims", claims)],
+            sql: dml.to_owned(),
+            want,
+        });
+    }
+    runs
+}
+
+/// `serde_json` gives `$serde_json::private::RawValue` and `$serde_json::private::Number` a
+/// meaning of their own. The trigger reads them as ordinary keys, and so must
+/// `resolve_precedence` (#337).
+#[tokio::test]
+async fn serde_json_reserved_keys_resolve_in_sql_as_in_resolve_precedence() {
+    let _lock = TestDb::cluster_lock().await.expect("cluster lock");
+
+    let db = TestDb::new().await.expect("create TestDb");
+    let mut conn = connect_with_invoice_capture(&db).await;
+
+    let seed = "INSERT INTO public.invoice VALUES (1,'seed',10,'s1')";
+    let dml = "UPDATE public.invoice SET total = total + 1 WHERE id = 1";
+    for run in reserved_key_runs(dml) {
+        let label = &run.label;
+        let cap =
+            assert_dml_actor_parity(&mut conn, Some(seed), &run.gucs, &run.sql, &run.want, label)
+                .await;
+
+        let guc = |name: &str| run.gucs.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        let c3 = resolve_precedence(
+            &run.sql,
+            guc("auditstream.actor"),
+            guc("request.jwt.claims"),
+        );
+        let c3_src = c3.actor_source.map(|s| {
+            serde_json::to_value(s)
+                .expect("serialize actor_source")
+                .as_str()
+                .expect("string")
+                .to_owned()
+        });
+        assert_eq!(
+            cap,
+            (c3.actor, c3.context, c3_src),
+            "{label}: SQL vs C3 mismatch"
+        );
+    }
 
     conn.close().await.expect("close conn");
 }

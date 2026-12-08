@@ -36,6 +36,12 @@ split_commits = false
 protect_breaking_commits = true
 filter_commits = true
 tag_pattern = "auditstream-v[0-9].*"
+# GitHub titles the commit that merges a private advisory fork "Merge commit from fork", and
+# release-plz passes only the first line of a non-conventional commit. Without this, the changelog
+# would drop the security fix. Name the advisory in this line of the release pull request.
+commit_preprocessors = [
+  { pattern = "^Merge commit from fork$", replace = "fix: apply the security fix of a private advisory" },
+]
 commit_parsers = [
   { message = "^feat", group = "<!-- 1 -->Features" },
   { message = "^fix", group = "<!-- 2 -->Bug Fixes" },

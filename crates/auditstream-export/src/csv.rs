@@ -41,7 +41,7 @@ pub const CSV_HEADERS: [&str; 15] = [
 /// Streaming RFC 4180 CSV sink writing each [`Event`] as one CRLF-terminated record.
 ///
 /// - JSON-valued columns (`record_id`, `before`, `after`, `actor`, `context`) are taken
-///   directly from [`serde_json::value::RawValue`] without going through `serde_json::Value`,
+///   directly from [`auditstream_core::RawJson`] without going through `serde_json::Value`,
 ///   so arbitrary-precision PostgreSQL `numeric` values and object key order survive
 ///   byte-for-byte.
 /// - SQL `NULL` (`None`) is emitted as an empty unquoted field.
@@ -137,15 +137,15 @@ fn write_event_record<W: io::Write>(
     let op = event.op.as_str();
     let record_id = event
         .record_id
-        .as_deref()
+        .as_ref()
         .map_or(Cow::Borrowed(""), |raw| crate::compact_json(raw.get()));
     let before = event
         .before
-        .as_deref()
+        .as_ref()
         .map_or(Cow::Borrowed(""), |raw| crate::compact_json(raw.get()));
     let after = event
         .after
-        .as_deref()
+        .as_ref()
         .map_or(Cow::Borrowed(""), |raw| crate::compact_json(raw.get()));
     let changed = match &event.changed {
         Some(cols) => serde_json::to_string(cols)?,
@@ -153,11 +153,11 @@ fn write_event_record<W: io::Write>(
     };
     let actor = event
         .actor
-        .as_deref()
+        .as_ref()
         .map_or(Cow::Borrowed(""), |raw| crate::compact_json(raw.get()));
     let context = event
         .context
-        .as_deref()
+        .as_ref()
         .map_or(Cow::Borrowed(""), |raw| crate::compact_json(raw.get()));
     let actor_source = match event.actor_source {
         Some(ActorSource::SetConfig) => "set_config",

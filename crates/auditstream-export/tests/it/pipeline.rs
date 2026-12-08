@@ -6,14 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use auditstream_core::{
-    ActorSource, Batch, CURRENT_SCHEMA_VERSION, Cursor, Event, EventSource, Op, Sink, SinkError,
-    Source, SourceError,
+    ActorSource, Batch, CURRENT_SCHEMA_VERSION, Cursor, Event, EventSource, Op, RawJson, Sink,
+    SinkError, Source, SourceError,
 };
 use auditstream_export::error::ExportError;
 use auditstream_export::jsonl::JsonLinesSink;
 use auditstream_export::pipeline::{Options, run};
 use proptest::prelude::*;
-use serde_json::value::RawValue;
 use time::{Date, Month, PrimitiveDateTime, Time};
 use uuid::Uuid;
 
@@ -33,15 +32,15 @@ fn make_event(seq: usize) -> Event {
         table_name: Some("invoice".to_owned()),
         op: Op::Insert,
         record_id: Some(
-            RawValue::from_string(format!(r#"{{"id":{}}}"#, seq + 1)).expect("record_id"),
+            RawJson::from_string(format!(r#"{{"id":{}}}"#, seq + 1)).expect("record_id"),
         ),
         before: None,
         after: Some(
-            RawValue::from_string(format!(r#"{{"id":{},"total":10.50}}"#, seq + 1)).expect("after"),
+            RawJson::from_string(format!(r#"{{"id":{},"total":10.50}}"#, seq + 1)).expect("after"),
         ),
         changed: None,
         actor: Some(
-            RawValue::from_string(r#"{"type":"user","id":"u_1"}"#.to_owned()).expect("actor"),
+            RawJson::from_string(r#"{"type":"user","id":"u_1"}"#.to_owned()).expect("actor"),
         ),
         context: None,
         actor_source: Some(ActorSource::Comment),
@@ -615,14 +614,14 @@ async fn pipeline_applies_redaction_before_sink_write_and_fails_closed_before_ac
     let mut db_event = make_event(0);
     db_event.op = Op::Update;
     db_event.before = Some(
-        RawValue::from_string(
+        RawJson::from_string(
             r#"{"id":1,"ssn":"111-11-1111","token":"tok_old","total":123456789012345678901234.567890}"#
                 .to_owned(),
         )
         .expect("before"),
     );
     db_event.after = Some(
-        RawValue::from_string(
+        RawJson::from_string(
             r#"{"id":1,"ssn":"222-22-2222","token":"tok_new","total":123456789012345678901234.567890}"#
                 .to_owned(),
         )
@@ -640,7 +639,7 @@ async fn pipeline_applies_redaction_before_sink_write_and_fails_closed_before_ac
     app_event.table_name = None;
     app_event.op = Op::app("invoice.exported").expect("app op");
     app_event.after = Some(
-        RawValue::from_string(r#"{"recipient":"alice@example.com","format":"csv"}"#.to_owned())
+        RawJson::from_string(r#"{"recipient":"alice@example.com","format":"csv"}"#.to_owned())
             .expect("app after"),
     );
 
@@ -693,7 +692,7 @@ async fn pipeline_applies_redaction_before_sink_write_and_fails_closed_before_ac
     // 3. Fail-closed: non-object app payload aborts BEFORE sink.write, flush, or ack.
     let mut bad_app = app_event;
     bad_app.after = Some(
-        RawValue::from_string(r#"[{"recipient":"leak@example.com"}]"#.to_owned()).expect("arr"),
+        RawJson::from_string(r#"[{"recipient":"leak@example.com"}]"#.to_owned()).expect("arr"),
     );
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut bad_source = RecordingSource {
@@ -732,22 +731,22 @@ async fn pipeline_redaction_and_multi_batch_jsonl_compact_pretty_raw_values_and_
 
     let mut pretty_event = make_event(0);
     pretty_event.record_id = Some(
-        RawValue::from_string("{\r\n\t\"email\": \"alice@example.com\"\r\n}".to_owned())
+        RawJson::from_string("{\r\n\t\"email\": \"alice@example.com\"\r\n}".to_owned())
             .expect("pretty record_id"),
     );
     pretty_event.after = Some(
-        RawValue::from_string(
+        RawJson::from_string(
             "{\r\n\t\"email\": \"alice@example.com\",\r\n\t\"nested\": {\r\n\t\t\"amount\": 123456789012345678901234.567890,\r\n\t\t\"note\": \"keep   spaces\"\r\n\t}\r\n}"
                 .to_owned(),
         )
         .expect("pretty after"),
     );
     pretty_event.actor = Some(
-        RawValue::from_string("{\n  \"type\": \"user\",\n  \"id\": \"usr_1\"\n}".to_owned())
+        RawJson::from_string("{\n  \"type\": \"user\",\n  \"id\": \"usr_1\"\n}".to_owned())
             .expect("pretty actor"),
     );
     pretty_event.context = Some(
-        RawValue::from_string("{\r\n  \"source\": \"api gateway\"\r\n}".to_owned())
+        RawJson::from_string("{\r\n  \"source\": \"api gateway\"\r\n}".to_owned())
             .expect("pretty context"),
     );
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # usage: bench/poolers/bench.sh <label> [clients] [seconds]
 # Needs ADMIN_URL (admin, direct) and APP_URL (app_user through the pooler), with psql and pgbench on PATH.
+# Optional BENCH_MODES: the pgbench modes to run (default "simple extended prepared").
 # Use more clients than the pooler's server-side pool size so clients queue for server connections.
 set -euo pipefail
 
@@ -8,6 +9,18 @@ LABEL=${1:-pgbouncer}
 CLIENTS=${2:-16}
 SECONDS_RUN=${3:-5}
 DIR=$(cd "$(dirname "$0")" && pwd)
+# pgbench query modes to run. Supabase Supavisor in transaction mode rejects named prepared
+# statements with or without Auditstream, so run it with BENCH_MODES="simple extended".
+MODES=${BENCH_MODES:-simple extended prepared}
+for MODE in $MODES; do
+  case "$MODE" in
+    simple | extended | prepared) ;;
+    *)
+      echo "FAIL: unknown pgbench mode in BENCH_MODES: $MODE" >&2
+      exit 1
+      ;;
+  esac
+done
 
 extract_num() {
   sed -n "s/.*$1[^0-9]*\([0-9][0-9.]*\).*/\1/p" | head -n 1
@@ -19,7 +32,7 @@ max_id() {
 
 FAILURES=0
 
-for MODE in simple extended prepared; do
+for MODE in $MODES; do
   for SCRIPT in comment setcfg; do
     EXPECTED_SRC="comment"
     if [ "$SCRIPT" = "setcfg" ]; then
