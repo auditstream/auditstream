@@ -142,7 +142,7 @@ When commits wait for the disk, the wait hides most of that. On the disk of this
 | PostgreSQL | Supported & tested | 15 to 19 (14 reached end of life on 2026-11-12) |
 | MySQL | [Demand-gated](https://auditstream.dev/docs/roadmap/#out-of-scope-and-demand-gated) | Not supported yet — PostgreSQL is the only engine today |
 | TypeScript SDK | Supported | Node.js 22.12+ (tested on 22, 24, and 26), `@prisma/client` 7.1+ (7.x; Prisma 8 after stable release), Drizzle 0.45 and 1.x |
-| Python SDK | [Planned for v0.4](https://github.com/auditstream/auditstream/issues/285) | No native SDK yet — works today via [`psycopg` and SQL comments](https://auditstream.dev/docs/python/) |
+| Python SDK | Supported (0.1) | [`auditstream-sdk`](https://pypi.org/project/auditstream-sdk/) on PyPI, imported as `auditstream`: Python 3.11 to 3.14, psycopg 3 and psycopg2, SQLAlchemy 2.0 and 2.1, Flask. asyncpg, FastAPI and Django are [planned](https://github.com/auditstream/auditstream/issues/285) |
 | Plain SQL | Supported | Any language or driver (Go, Ruby, Java, `psql`) via [SQL comments or `set_config`](https://auditstream.dev/docs/plain-sql/) |
 
 ## Limits
