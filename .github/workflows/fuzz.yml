@@ -1,0 +1,49 @@
+name: Fuzz
+
+# Runs the fuzz targets of fuzz/ with ClusterFuzzLite (#155): for 5 minutes on pull requests that
+# change what they fuzz, and for 30 minutes every week or when a maintainer starts it. The weekly
+# runs keep the corpus, as artifacts of this workflow, that pull-request runs start from. A crash
+# fails the job and is uploaded as an artifact with the input that reproduces it.
+on:
+  pull_request:
+    paths:
+      - crates/auditstream-core/**
+      - crates/auditstream/src/commands/sanitize.rs
+      - fuzz/**
+      - spec/conformance/**
+      - .clusterfuzzlite/**
+      - .github/workflows/fuzz.yml
+  schedule:
+    - cron: "41 4 * * 2"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fuzz:
+    name: ClusterFuzzLite
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      # The corpus of earlier runs is an artifact of this workflow.
+      actions: read
+      contents: read
+    steps:
+      - name: Build the fuzz targets
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          sanitizer: address
+          github-token: ${{ github.token }}
+      - name: Run the fuzz targets
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          sanitizer: address
+          github-token: ${{ github.token }}
+          mode: ${{ github.event_name == 'pull_request' && 'code-change' || 'batch' }}
+          fuzz-seconds: ${{ github.event_name == 'pull_request' && 300 || 1800 }}
