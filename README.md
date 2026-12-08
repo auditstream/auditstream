@@ -12,7 +12,7 @@ Auditstream is an open-source database audit trail engine written in Rust.
 Application code never writes audit rows itself.
 Adapters attach the actor to each query, generated triggers record changes in `auditstream.changes`, and the CLI reads and exports history.
 
-**[auditstream.dev](https://auditstream.dev)** · **[Documentation](https://auditstream.dev/docs/)** · **[Quickstart](https://auditstream.dev/docs/getting-started/)** · **[TypeScript SDK](https://auditstream.dev/docs/typescript/)** · **[Benchmarks](https://auditstream.dev/docs/evidence/)**
+**[auditstream.dev](https://auditstream.dev)** · **[Documentation](https://auditstream.dev/docs/)** · **[Quickstart](https://auditstream.dev/docs/getting-started/)** · **[TypeScript SDK](https://auditstream.dev/docs/typescript/)** · **[Benchmarks](https://auditstream.dev/docs/benchmarks/)**
 
 **Status:** CLI v0.2.5 · Spec v0.2.1 (pre-1.0; breaking changes bump minor). See [Version policy](docs/handbook/releases.md#version-policy).
 
@@ -140,7 +140,7 @@ When commits wait for the disk, the wait hides most of that. On the disk of this
 | Target | Status | Details |
 | --- | --- | --- |
 | PostgreSQL | Supported & tested | 15 to 19 (14 reached end of life on 2026-11-12) |
-| MySQL | [Demand-gated](https://auditstream.dev/docs/roadmap/#out-of-scope-and-demand-gated) | Not supported yet — PostgreSQL is the only engine today |
+| MySQL | [Waiting for demand](https://auditstream.dev/docs/roadmap/#waiting-for-demand) | Not supported yet — PostgreSQL is the only engine today |
 | TypeScript SDK | Supported | Node.js 22.12+ (tested on 22, 24, and 26), `@prisma/client` 7.1+ (7.x; Prisma 8 after stable release), Drizzle 0.45 and 1.x |
 | Python SDK | Supported (0.1) | [`auditstream-sdk`](https://pypi.org/project/auditstream-sdk/) on PyPI, imported as `auditstream`: Python 3.11 to 3.14, psycopg 3 and psycopg2, SQLAlchemy 2.0 and 2.1, Flask. asyncpg, FastAPI and Django are [planned](https://github.com/auditstream/auditstream/issues/285) |
 | Plain SQL | Supported | Any language or driver (Go, Ruby, Java, `psql`) via [SQL comments or `set_config`](https://auditstream.dev/docs/plain-sql/) |
