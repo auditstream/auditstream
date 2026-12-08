@@ -5,8 +5,14 @@ FROM gcr.io/oss-fuzz-base/base-builder-rust@sha256:f60111916a200cfa7ec392ffbb2ae
 ENV RUSTUP_TOOLCHAIN=nightly-2026-12-08
 RUN rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src
 
-# The build context is the checkout; Dockerfile.dockerignore, next to this file, replaces the root
-# .dockerignore, which keeps only dist-bin/ for the release image.
-COPY . $SRC/auditstream
-WORKDIR $SRC/auditstream
+# Only what the fuzz targets build from: auditstream-core and the workspace manifest it inherits
+# from, the CLI's sanitizer, fuzz/ and the conformance fixtures of the seed corpora.
+# Dockerfile.dockerignore, next to this file, replaces the root .dockerignore (which keeps only
+# dist-bin/ for the release image) and admits the same paths.
+COPY Cargo.toml $SRC/auditstream/
+COPY crates/auditstream-core $SRC/auditstream/crates/auditstream-core
+COPY crates/auditstream/src/commands/sanitize.rs $SRC/auditstream/crates/auditstream/src/commands/
+COPY fuzz $SRC/auditstream/fuzz
+COPY spec/conformance $SRC/auditstream/spec/conformance
 COPY .clusterfuzzlite/build.sh $SRC/
+WORKDIR $SRC/auditstream

@@ -36,20 +36,20 @@ EDGE_PAIRS = [
     ('{"a":{"b":1}}', '{"a":{"b":2}}'),
     ('{"a":1,"a":2}', '{"a":2}'),
     ('{"$serde_json::private::Number":"1"}', '{"$serde_json::private::Number":"2"}'),
-    ('{"ssn":"1","\\u00e9":2,"0":3}', '{"ssn":"2","é":2}'),
+    ('{"ssn":"1","\\u00e9":2,"0":3}', '{"ssn":"2","\xe9":2}'),
     ('{"s\\u0073n":"1","token":"t"}', '{"ssn":"1"}'),
     ("[]", "{}"),
 ]
 
 EDGE_TERMINAL = [
-    "plain José — €10.50 ✓",
+    "plain Jos\xe9 \u2014 \u20ac10.50 \u2713",
     "\x1b[31mred\x1b[0m",
     "\u009b31mcsi8\u009b0m",
     "\x1b]52;c;YWJj\x07safe",
     "\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\",
     "\u009d0;title\u009cok",
-    "a‮b⁦c⁩",
-    "line\nbreak\r\ttab sep end",
+    "a\u202eb\u2066c\u2069",
+    "line\nbreak\r\ttab\u2028sep\u2029end",
     "prefix\x1b]52;c;unterminated",
 ]
 
@@ -115,7 +115,7 @@ def main(out):
         directory = Path(out) / target
         directory.mkdir(parents=True, exist_ok=True)
         for data in set(inputs):
-            (directory / hashlib.sha1(data).hexdigest()).write_bytes(data)
+            (directory / hashlib.sha256(data).hexdigest()).write_bytes(data)
         print(f"{target}: {len(set(inputs))} inputs")
 
 

@@ -1,6 +1,12 @@
 # Replaces the root .dockerignore (which keeps only dist-bin/) when .clusterfuzzlite/Dockerfile
-# builds: the fuzz targets need the source.
-.git
+# builds, and admits only the paths that it copies.
+*
+!Cargo.toml
+!crates/auditstream-core
+!crates/auditstream/src/commands/sanitize.rs
+!fuzz
+!spec/conformance
+!.clusterfuzzlite/build.sh
 **/target
 fuzz/corpus
 fuzz/artifacts
