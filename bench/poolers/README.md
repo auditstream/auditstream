@@ -48,7 +48,7 @@ cargo run -q -p auditstream-pg --example pooler_schema | head -20
 
 Managed poolers stay outside PR CI. The [`Poolers (cloud)`](../../.github/workflows/poolers-cloud.yml) workflow runs the suite on them when a maintainer starts it. Run it from `main` right after each release, before the evidence pages name that release. Each job runs these steps against one project:
 1. the SQL suite, the `pgbench` matrix and the leak test with 16 clients (`run.sh`);
-2. the matrix and the leak test again with more clients than server sessions (`bench.sh`): 160 on Neon, 150 on Supavisor.
+2. the matrix and the leak test again with more clients (`bench.sh`): 160 on Neon, 150 on Supavisor. How many server sessions the pooler opens for them depends on the project: in [0.2.3](../results/0.2.3/poolers/README.md), each of 160 clients had its own server session on Neon, while Supavisor ran 150 clients over at most 16.
 
 Supavisor runs the `simple` and `extended` modes only (`BENCH_MODES`), because it rejects named prepared statements with or without Auditstream.
 
@@ -63,7 +63,7 @@ Setup, once:
 | `SUPABASE_ADMIN_URL` | Session-mode pooler connection string (port 5432) for `postgres.<ref>`. The direct host of a Supabase project has only an IPv6 address unless the IPv4 add-on is on, and GitHub-hosted runners have no IPv6 |
 | `SUPABASE_APP_URL` | Transaction-mode pooler connection string (port 6543) for `app_user.<ref>` |
 
-Each run uploads the outputs as the `poolers-neon` and `poolers-supavisor` artifacts. Every file starts with the commit, the release tag it describes, the date and the server version, and the job masks the hosts, passwords and project reference in its log. Copy the files to `bench/results/<release>/poolers/` with a README like the one of [0.2.3](../results/0.2.3/poolers/README.md), and update the evidence pages.
+Each run uploads the outputs as the `poolers-neon` and `poolers-supavisor` artifacts. Every file starts with the commit, the release tag it describes, the date and the server version, and the job masks the hosts, passwords and project reference in its log. Copy the files to `bench/results/<release>/poolers/` with a README like the one of [0.2.9](../results/0.2.9/poolers/README.md), and update the evidence pages.
 
 ## Manual run (Neon & Supabase Supavisor)
 

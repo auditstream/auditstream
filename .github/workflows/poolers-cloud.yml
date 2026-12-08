@@ -58,7 +58,7 @@ jobs:
           mkdir -p out
           bench/poolers/describe-run.sh | tee "out/$POOLER_LABEL.txt"
           BENCH_CLIENTS=16 BENCH_SECONDS=10 bench/poolers/run.sh 2>&1 | tee -a "out/$POOLER_LABEL.txt"
-      - name: Run the pgbench matrix and the leak test with more clients than server sessions
+      - name: Run the pgbench matrix and the leak test with ${{ env.MANY_CLIENTS }} clients
         run: |
           bench/poolers/describe-run.sh | tee "out/$POOLER_LABEL-$MANY_CLIENTS-clients.txt"
           bench/poolers/bench.sh "$POOLER_LABEL" "$MANY_CLIENTS" 10 2>&1 | tee -a "out/$POOLER_LABEL-$MANY_CLIENTS-clients.txt"
@@ -107,7 +107,7 @@ jobs:
           mkdir -p out
           bench/poolers/describe-run.sh | tee "out/$POOLER_LABEL.txt"
           BENCH_CLIENTS=16 BENCH_SECONDS=10 bench/poolers/run.sh 2>&1 | tee -a "out/$POOLER_LABEL.txt"
-      - name: Run the pgbench matrix and the leak test with more clients than server sessions
+      - name: Run the pgbench matrix and the leak test with ${{ env.MANY_CLIENTS }} clients
         run: |
           bench/poolers/describe-run.sh | tee "out/$POOLER_LABEL-$MANY_CLIENTS-clients.txt"
           bench/poolers/bench.sh "$POOLER_LABEL" "$MANY_CLIENTS" 10 2>&1 | tee -a "out/$POOLER_LABEL-$MANY_CLIENTS-clients.txt"
